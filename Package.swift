@@ -1,0 +1,24 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+let package = Package(
+    name: "VoiceDraft",
+    platforms: [.macOS(.v14)],
+    products: [.executable(name: "DictationApp", targets: ["DictationApp"])],
+    targets: [
+        .target(name: "DictationContracts"),
+        .target(name: "AudioCapture", dependencies: ["DictationContracts"]),
+        .target(name: "MacIntegration", dependencies: ["DictationContracts"]),
+        .target(name: "GoogleProvider", dependencies: ["DictationContracts"]),
+        .target(name: "OpenAIProvider", dependencies: ["DictationContracts"]),
+        .target(name: "SessionCore", dependencies: ["DictationContracts"]),
+        .target(name: "LocalData", dependencies: ["DictationContracts"]),
+        .target(name: "AppUI", dependencies: ["DictationContracts"]),
+        .executableTarget(name: "DictationApp", dependencies: [
+            "DictationContracts", "AudioCapture", "MacIntegration", "GoogleProvider",
+            "OpenAIProvider", "SessionCore", "LocalData", "AppUI",
+        ]),
+        .testTarget(name: "SessionTests", dependencies: ["DictationContracts", "SessionCore"]),
+        .testTarget(name: "ProviderTests", dependencies: ["DictationContracts", "GoogleProvider", "OpenAIProvider"]),
+    ]
+)

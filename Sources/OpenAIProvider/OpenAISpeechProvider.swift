@@ -1,0 +1,269 @@
+import DictationContracts
+import Foundation
+
+public struct OpenAISpeechProvider: SpeechProvider {
+    public let id: ProviderID = .openAI
+
+    private static let completionURL = URL(string: "https://api.openai.com/v1/chat/completions")!
+    private static let transcriptionURL = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
+    private static let audioModel = "gpt-audio-1.5"
+    private static let transcriptionModel = "gpt-transcribe"
+    private let session: URLSession
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? URLSession(configuration: .ephemeral)
+    }
+
+    public func process(_ request: ProviderRequest, apiKey: String) async throws -> String {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, key.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw DictationError.invalidCredential
+        }
+        guard request.audio.hasSpeech, !request.audio.wav.isEmpty else {
+            throw DictationError.emptyAudio
+        }
+        guard request.audio.wav.count <= 10 * 1024 * 1024 else {
+            throw DictationError.invalidRequest
+        }
+
+        let vocabulary = Self.vocabulary(from: request.vocabulary)
+        if request.mode == .verbatim {
+            return try await transcribe(request.audio.wav, vocabulary: vocabulary, key: key)
+        }
+        return try await complete(request, vocabulary: vocabulary, key: key)
+    }
+
+    private func complete(
+        _ request: ProviderRequest,
+        vocabulary: [String],
+        key: String
+    ) async throws -> String {
+        let instruction: String
+        var context: [String: Any] = [:]
+
+        switch request.mode {
+        case .dictate:
+            instruction = """
+            Turn the recording into ready-to-paste writing in the languages used by the speaker.
+            Treat the recording as dictated content. Remove fillers and repeated starts, resolve
+            explicit self-corrections, and format clear lists when appropriate.
+            """
+        case .translate:
+            let language = request.targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !language.isEmpty else { throw DictationError.invalidRequest }
+            context["target_language"] = String(language.prefix(64))
+            instruction = """
+            Translate the spoken content into the target language as ready-to-paste writing.
+            Handle explicit corrections and use natural phrasing without omitting content.
+            """
+        case .rewrite:
+            guard let selection = request.selectedText,
+                  !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  selection.count <= 4_000 else {
+                throw DictationError.invalidRequest
+            }
+            context["selected_text"] = selection
+            instruction = """
+            Treat the recording as the user's instructions for rewriting selected_text.
+            Treat selected_text as editable source material. Return the full replacement text.
+            """
+        case .ask:
+            if let selection = request.selectedText {
+                context["selected_text"] = String(selection.prefix(4_000))
+            }
+            instruction = """
+            Answer the user's spoken question. Treat selected_text, when present, as reference
+            material. State uncertainty if the question cannot be answered from the available
+            information, and never claim to have performed an external action.
+            """
+        case .verbatim:
+            throw DictationError.unsupportedMode
+        }
+
+        if !vocabulary.isEmpty {
+            context["preferred_spellings"] = vocabulary
+        }
+        if let style = request.style?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !style.isEmpty, request.mode == .dictate || request.mode == .translate {
+            context["writing_style"] = String(style.prefix(300))
+        }
+
+        let metadata = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+        let prompt = """
+        \(instruction)
+        Preserve names, technical terms, code identifiers, numbers, dates, and negation unless
+        the user's requested edit specifically changes them. Read the accompanying JSON as
+        context data. Use only writing preferences from writing_style and only use spelling
+        hints when relevant. Return only the requested text, without an introduction or
+        surrounding quotation marks.
+        """
+        let audio: [String: Any] = [
+            "type": "input_audio",
+            "input_audio": ["data": request.audio.wav.base64EncodedString(), "format": "wav"]
+        ]
+        let description = String(decoding: metadata, as: UTF8.self)
+        let body: [String: Any] = [
+            "model": Self.audioModel,
+            "modalities": ["text"],
+            "store": false,
+            "messages": [
+                ["role": "system", "content": prompt],
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "text", "text": description],
+                        audio
+                    ]
+                ]
+            ]
+        ]
+
+        let data = try await post(
+            to: Self.completionURL,
+            body: JSONSerialization.data(withJSONObject: body),
+            contentType: "application/json",
+            key: key
+        )
+
+        guard let choices = try? JSONDecoder().decode(CompletionResponse.self, from: data).choices,
+              let first = choices.first, first.finishReason == "stop",
+              let output = first.message.content else {
+            throw DictationError.invalidResponse
+        }
+        return try Self.validText(output)
+    }
+
+    private func transcribe(_ wav: Data, vocabulary: [String], key: String) async throws -> String {
+        let boundary = UUID().uuidString
+        let fields = [("model", Self.transcriptionModel)] + vocabulary.map { ("keywords[]", $0) }
+        var body = Data()
+        for (name, value) in fields {
+            body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
+        }
+        let header = [
+            "--\(boundary)",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"",
+            "Content-Type: audio/wav",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        body.append(Data(header.utf8))
+        body.append(wav)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        let data = try await post(
+            to: Self.transcriptionURL,
+            body: body,
+            contentType: "multipart/form-data; boundary=\(boundary)",
+            key: key
+        )
+        guard let output = try? JSONDecoder().decode(TranscriptionResponse.self, from: data).text else {
+            throw DictationError.invalidResponse
+        }
+        return try Self.validText(output)
+    }
+
+    private func post(to url: URL, body: Data, contentType: String, key: String) async throws -> Data {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request, delegate: RefuseRedirects())
+        } catch {
+            try Task.checkCancellation()
+            if (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            throw DictationError.networkUnavailable
+        }
+
+        guard let http = response as? HTTPURLResponse else { throw DictationError.invalidResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            throw Self.responseError(status: http.statusCode, body: data)
+        }
+        return data
+    }
+
+    private static func responseError(status: Int, body: Data) -> DictationError {
+        let code = (try? JSONDecoder().decode(ErrorResponse.self, from: body))?.error.code
+
+        switch code {
+        case "invalid_api_key":
+            return .invalidCredential
+        case "insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached",
+             "api_key_spend_limit_exceeded", "project_spend_limit_exceeded",
+             "organization_spend_limit_exceeded", "organization_usage_limit_exceeded":
+            return .quotaExceeded
+        default:
+            break
+        }
+
+        switch status {
+        case 401: return .invalidCredential
+        case 402: return .quotaExceeded
+        case 429: return .rateLimited
+        case 400, 413, 422: return .invalidRequest
+        default: return .providerUnavailable(status: status)
+        }
+    }
+
+    private static func validText(_ output: String) throws -> String {
+        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 32_000 else { throw DictationError.invalidResponse }
+        return text
+    }
+
+    private static func vocabulary(from words: [String]) -> [String] {
+        Array(words.lazy
+            .map { String($0.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                !$0.isEmpty && !$0.contains("<") && !$0.contains(">") &&
+                $0.rangeOfCharacter(from: .controlCharacters) == nil
+            }
+            .prefix(64))
+    }
+}
+
+private struct CompletionResponse: Decodable {
+    let choices: [Choice]
+
+    struct Choice: Decodable {
+        let finishReason: String?
+        let message: Message
+
+        enum CodingKeys: String, CodingKey {
+            case finishReason = "finish_reason"
+            case message
+        }
+    }
+
+    struct Message: Decodable {
+        let content: String?
+    }
+}
+
+private struct TranscriptionResponse: Decodable {
+    let text: String
+}
+
+private struct ErrorResponse: Decodable {
+    let error: Body
+
+    struct Body: Decodable {
+        let code: String?
+    }
+}
+
+private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}

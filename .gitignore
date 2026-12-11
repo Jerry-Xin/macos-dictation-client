@@ -1,0 +1,10 @@
+.build/
+.swiftpm/
+.DS_Store
+.env
+.env.*
+*.aiff
+*.wav
+*-key.txt
+*.xcuserstate
+xcuserdata/
