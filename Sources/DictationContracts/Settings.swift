@@ -75,6 +75,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var targetLanguage: String = "English"
     public var translationTargets: [String] = ["English"]
     public var vocabulary: [String] = []
+    public var learnDictionaryCorrections = true
     public var style: String = ""
     public var autoPaste = true
     public var useSelectionForAsk = false
@@ -93,7 +94,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case provider, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
-        case shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
+        case learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
 
     public init(from decoder: any Decoder) throws {
@@ -115,6 +116,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
             translationTargets = Array(translationTargets.prefix(3))
         }
         vocabulary = try data.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
+        learnDictionaryCorrections = try data.decodeIfPresent(Bool.self, forKey: .learnDictionaryCorrections) ?? learnDictionaryCorrections
         style = try data.decodeIfPresent(String.self, forKey: .style) ?? style
         autoPaste = try data.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? autoPaste
         useSelectionForAsk = try data.decodeIfPresent(Bool.self, forKey: .useSelectionForAsk) ?? useSelectionForAsk

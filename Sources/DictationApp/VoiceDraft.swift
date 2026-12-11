@@ -6,6 +6,7 @@ import GoogleProvider
 import LocalData
 import MacIntegration
 import OpenAIProvider
+import OSLog
 import SessionCore
 import ServiceManagement
 import SwiftUI
@@ -25,7 +26,13 @@ import SwiftUI
     private let localHistory = LocalHistory()
     private let recorder = MacAudioRecorder()
     private let hotkey = MacHotkeyMonitor()
+    private let textTarget = MacTextTargeting()
+    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "app")
+    private let dictionaryLogger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
+    private var learnedTerm: String?
+    private var dismissLearnedTermTask: Task<Void, Never>?
     private var hotkeyStarted = false
+    private var hotkeyStartFailureReported = false
     private var microphonePromptActive = false
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
@@ -44,7 +51,7 @@ import SwiftUI
     private lazy var preferences = PreferencesModel(settings: storage.load())
     private lazy var coordinator = SessionCoordinator(
         recorder: recorder,
-        target: MacTextTargeting(),
+        target: textTarget,
         providers: [GoogleSpeechProvider(), OpenAISpeechProvider()],
         maximumDuration: MacAudioRecorder.maximumDuration,
         accessibilityAllowed: { MacHotkeyMonitor.isTrusted },
@@ -52,6 +59,8 @@ import SwiftUI
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+        logger.notice("launch version=\(version, privacy: .public) microphone=\(MacAudioRecorder.isMicrophoneAuthorized, privacy: .public) accessibility=\(MacHotkeyMonitor.isTrusted, privacy: .public)")
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Voice Draft")
         item.button?.toolTip = "Voice Draft"
@@ -80,6 +89,8 @@ import SwiftUI
         permissionTimer?.invalidate()
         meterTimer?.invalidate()
         writebackTestTask?.cancel()
+        dismissLearnedTermTask?.cancel()
+        textTarget.stopObservingCorrection()
         hotkey.stop()
         coordinator.cancel()
     }
@@ -147,7 +158,65 @@ import SwiftUI
         if previousSettings?.showInDock != settings.showInDock {
             NSApp.setActivationPolicy(settings.showInDock ? .regular : .accessory)
         }
+        if previousSettings?.learnDictionaryCorrections != settings.learnDictionaryCorrections {
+            if settings.learnDictionaryCorrections {
+                textTarget.onSubmittedCorrection = { [weak self] original, edited in
+                    self?.learnCorrection(original: original, edited: edited)
+                }
+            } else {
+                textTarget.onSubmittedCorrection = nil
+                dismissLearnedTerm()
+            }
+            dictionaryLogger.notice("correction learning enabled=\(settings.learnDictionaryCorrections, privacy: .public)")
+        }
+        if let learnedTerm, !settings.vocabulary.contains(learnedTerm) { dismissLearnedTerm() }
         previousSettings = settings
+    }
+
+    private func learnCorrection(original: String, edited: String) {
+        guard preferences.settings.learnDictionaryCorrections else { return }
+        guard let candidate = DictionaryCorrection.learnedTerm(original: original, edited: edited),
+              let term = DictionaryVocabulary.term(candidate) else {
+            dictionaryLogger.notice("correction skipped: no eligible term")
+            return
+        }
+        let vocabulary = preferences.settings.vocabulary
+        let key = DictionaryVocabulary.matchKey(term)
+        guard !vocabulary.contains(where: { DictionaryVocabulary.term($0).map(DictionaryVocabulary.matchKey) == key }) else {
+            dictionaryLogger.notice("correction skipped: duplicate")
+            return
+        }
+        guard vocabulary.count < DictionaryVocabulary.maxTerms else {
+            dictionaryLogger.notice("correction skipped: dictionary full")
+            return
+        }
+        preferences.settings.vocabulary.append(term)
+        dictionaryLogger.notice("correction added count=\(vocabulary.count + 1, privacy: .public)")
+        guard coordinator.snapshot.phase == .idle else { return }
+        dismissLearnedTerm()
+        learnedTerm = term
+        showPanel(coordinator.snapshot)
+        dismissLearnedTermTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            self?.dismissLearnedTerm()
+        }
+    }
+
+    private func undoLearnedTerm(_ term: String) {
+        guard learnedTerm == term else { return }
+        dismissLearnedTerm()
+        if let index = preferences.settings.vocabulary.firstIndex(of: term) {
+            preferences.settings.vocabulary.remove(at: index)
+            dictionaryLogger.notice("learned correction undone")
+        }
+    }
+
+    private func dismissLearnedTerm() {
+        dismissLearnedTermTask?.cancel()
+        dismissLearnedTermTask = nil
+        guard learnedTerm != nil else { return }
+        learnedTerm = nil
+        statusPanel?.orderOut(nil)
     }
 
     private func setLoginEnabled(_ enabled: Bool) {
@@ -182,6 +251,7 @@ import SwiftUI
         } catch {
             preferences.history = []
             preferences.historyError = error.localizedDescription
+            logger.error("history load failed code=\((error as NSError).code, privacy: .public)")
         }
     }
 
@@ -198,6 +268,7 @@ import SwiftUI
             preferences.historyError = nil
         } catch {
             preferences.historyError = error.localizedDescription
+            logger.error("history save failed code=\((error as NSError).code, privacy: .public)")
         }
     }
 
@@ -209,10 +280,13 @@ import SwiftUI
         let microphoneAllowed = MacAudioRecorder.isMicrophoneAuthorized
         let accessibilityAllowed = MacHotkeyMonitor.isTrusted
         if preferences.microphoneAllowed != microphoneAllowed {
+            logger.notice("microphone permission changed allowed=\(microphoneAllowed, privacy: .public)")
             preferences.microphoneAllowed = microphoneAllowed
         }
         if preferences.accessibilityAllowed != accessibilityAllowed {
+            logger.notice("Accessibility permission changed allowed=\(accessibilityAllowed, privacy: .public)")
             preferences.accessibilityAllowed = accessibilityAllowed
+            if !accessibilityAllowed { textTarget.stopObservingCorrection() }
         }
         if settingsWindow?.isVisible == true { refreshWindowServices() }
         if accessibilityAllowed, !hotkeyStarted {
@@ -220,6 +294,13 @@ import SwiftUI
                 onToggle: { [weak self] mode in self?.performToggle(mode: mode) },
                 onCancel: { [weak self] in self?.coordinator.cancel() }
             )
+            if hotkeyStarted {
+                logger.notice("global shortcut monitor started")
+                hotkeyStartFailureReported = false
+            } else if !hotkeyStartFailureReported {
+                logger.error("global shortcut monitor failed to start")
+                hotkeyStartFailureReported = true
+            }
         } else if !accessibilityAllowed, hotkeyStarted {
             hotkey.stop()
             hotkeyStarted = false
@@ -236,6 +317,7 @@ import SwiftUI
         }
         guard coordinator.snapshot.phase != .processing, coordinator.snapshot.phase != .delivering else { return }
         if !MacAudioRecorder.isMicrophoneAuthorized {
+            logger.notice("recording shortcut blocked: microphone permission missing")
             requestMicrophone()
             return
         }
@@ -312,6 +394,8 @@ import SwiftUI
         }
 
         let sample = language.text("Voice Draft 写回测试。", "Voice Draft writeback test.")
+        textTarget.stopObservingCorrection()
+        logger.notice("writeback test scheduled")
         preferences.writebackTestRunning = true
         preferences.writebackTestMessage = language.text(
             "请在 10 秒内切到测试编辑器并放好光标。将尝试插入「\(sample)」",
@@ -341,7 +425,9 @@ import SwiftUI
                 return
             }
             writebackTestDelivering = true
-            switch await target.deliver(sample, to: anchor, replaceSelection: false) {
+            let result = await target.deliver(sample, to: anchor, replaceSelection: false)
+            logger.notice("writeback test result=\(String(describing: result), privacy: .public)")
+            switch result {
             case .inserted:
                 preferences.writebackTestMessage = language.text("测试文字已写入。", "The test text was inserted.")
             case .pasteRequested:
@@ -497,10 +583,14 @@ import SwiftUI
         preferences.settings.targetLanguage = target
     }
 
-    @objc private func showLatestResult() { showPanel(coordinator.snapshot) }
+    @objc private func showLatestResult() {
+        dismissLearnedTerm()
+        showPanel(coordinator.snapshot)
+    }
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func updateSession(_ snapshot: SessionSnapshot) {
+        dismissLearnedTerm()
         hotkey.cancellationEnabled = snapshot.phase != .idle && snapshot.phase != .delivering
         hudModel.phase = snapshot.phase
         let recording = snapshot.phase == .recording
@@ -552,6 +642,7 @@ import SwiftUI
         let thinking = snapshot.phase == .processing || snapshot.phase == .delivering
         let compact = snapshot.phase == .recording || thinking
         let content: NSView
+        let size: NSSize
 
         if compact {
             if hudContent == nil || hudLanguage != language {
@@ -564,26 +655,42 @@ import SwiftUI
             }
             guard let hudContent else { return }
             content = hudContent
+            size = SessionHUDView.size
+        } else if let learnedTerm {
+            content = HUDHostingView(rootView: DictionaryLearnedHUD(
+                term: learnedTerm, language: language,
+                onUndo: { [weak self] in self?.undoLearnedTerm(learnedTerm) },
+                onDismiss: { [weak self] in self?.dismissLearnedTerm() }
+            ))
+            size = DictionaryLearnedHUD.size
         } else {
-            hudScreen = nil
-            content = NSHostingView(rootView: SessionPanelView(
+            content = HUDHostingView(rootView: SessionPanelView(
                 snapshot: snapshot, language: language,
                 onClose: { [weak self] in self?.coordinator.cancel() },
                 onCopy: { [weak self] in self?.copyResult() },
                 onReplace: { [weak self] in self?.coordinator.confirmReplacement() },
                 onRetry: { [weak self] in self?.coordinator.retry() },
-                onRequestAccessibility: { [weak self] in self?.requestAccessibility() }
+                onRequestAccessibility: { [weak self] in self?.requestAccessibility() },
+                onHeightChange: { [weak self] height in self?.resizePreview(height: height) }
             ))
+            size = content.fittingSize
         }
         if panel.contentView !== content { panel.contentView = content }
         panel.ignoresMouseEvents = thinking
         let anchoredScreen = hudScreen.flatMap { anchor in NSScreen.screens.first { $0.frame == anchor.frame } }
         let bounds = (anchoredScreen ?? screenUnderPointer())?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        let size = compact ? NSSize(width: 144, height: 40) : content.fittingSize
-        let frame = NSRect(x: bounds.midX - size.width / 2, y: bounds.minY + (compact ? 8 : 26),
+        let frame = NSRect(x: bounds.midX - size.width / 2, y: bounds.minY + 8,
                            width: size.width, height: size.height)
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
+    }
+
+    private func resizePreview(height: CGFloat) {
+        guard let panel = statusPanel, panel.isVisible, panel.contentView is HUDHostingView<SessionPanelView>,
+              height.isFinite, height > 0, abs(panel.frame.height - height) >= 1 else { return }
+        var frame = panel.frame
+        frame.size.height = ceil(height)
+        panel.setFrame(frame, display: true)
     }
 }
 
@@ -592,6 +699,6 @@ private final class RecordingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-private final class HUDHostingView: NSHostingView<SessionHUDView> {
+private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

@@ -79,7 +79,9 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
         switch model.page {
         case .home: home
         case .history: HistoryView(model: model)
-        case .dictionary: DictionaryView(terms: $model.settings.vocabulary, language: language)
+        case .dictionary:
+            DictionaryView(terms: $model.settings.vocabulary,
+                           learnsCorrections: $model.settings.learnDictionaryCorrections, language: language)
         default: SettingsPane(model: model)
         }
     }
@@ -199,12 +201,22 @@ private struct HistoryView: View {
             }
         }
         .padding(24)
-        .confirmationDialog(language.text("删除这条历史记录？", "Delete this history entry?"), isPresented: Binding(
-            get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }
-        ), titleVisibility: .visible) {
-            Button(language.text("删除", "Delete"), role: .destructive) {
-                if let pendingDeletion { model.onDeleteHistory(pendingDeletion.id) }
-                pendingDeletion = nil
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            pendingDeletion = nil
+        }
+        .disabled(pendingDeletion != nil)
+        .accessibilityHidden(pendingDeletion != nil)
+        .overlay {
+            if let entry = pendingDeletion {
+                ConfirmationHUD(
+                    title: language.text("删除这条历史记录？", "Delete this history entry?"),
+                    actionTitle: language.text("删除", "Delete"), language: language,
+                    onCancel: { pendingDeletion = nil },
+                    onConfirm: {
+                        pendingDeletion = nil
+                        model.onDeleteHistory(entry.id)
+                    }
+                )
             }
         }
     }

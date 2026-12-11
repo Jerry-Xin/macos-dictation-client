@@ -263,11 +263,13 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(settings.provider, .openAI)
         XCTAssertEqual(settings.translationTargets, ["Japanese"])
         XCTAssertEqual(settings.vocabulary, ["SwiftUI"])
+        XCTAssertTrue(settings.learnDictionaryCorrections)
         XCTAssertFalse(settings.autoPaste)
         XCTAssertEqual(settings.historyRetention, .days30)
         XCTAssertEqual(settings.shortcuts, DictationSettings.defaultShortcuts)
 
         settings.translationTargets = ["English", "Japanese", "Korean"]
+        settings.learnDictionaryCorrections = false
         settings.shortcuts = [:]
         let roundTrip = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
         XCTAssertEqual(roundTrip, settings)

@@ -1,5 +1,6 @@
 import DictationContracts
 import Foundation
+import OSLog
 
 @MainActor public final class SessionCoordinator {
     private struct Session {
@@ -16,6 +17,7 @@ import Foundation
     private let keyForProvider: (ProviderID) throws -> String?
     private let maximumDuration: TimeInterval
     private let accessibilityAllowed: () -> Bool
+    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
     private var session: Session?
     private var starting = false
     private var task: Task<Void, Never>?
@@ -54,6 +56,7 @@ import Foundation
 
     public func cancel() {
         if snapshot.phase == .delivering { return }
+        if let id = session?.id { logger.notice("cancel session=\(id.uuidString, privacy: .public)") }
         clearSession()
         snapshot = SessionSnapshot()
     }
@@ -61,6 +64,7 @@ import Foundation
     public func retry() {
         guard snapshot.phase == .failed, snapshot.canRetry,
               let session, let audio = session.audio else { return }
+        logger.notice("retry session=\(session.id.uuidString, privacy: .public)")
         process(session, audio: audio)
     }
 
@@ -87,6 +91,7 @@ import Foundation
         clearSession()
         language = settings.interfaceLanguage
         if settings.mode == .rewrite, !accessibilityAllowed() {
+            logger.notice("start blocked: rewrite requires Accessibility")
             snapshot = SessionSnapshot(
                 phase: .failed,
                 message: language.text("改写选区需要辅助功能权限。", "Selection rewriting requires Accessibility access."),
@@ -101,6 +106,9 @@ import Foundation
         let anchor = target.capture(includeSelection: includesSelection)
         let pending = Session(settings: settings, anchor: anchor)
         session = pending
+        let id = pending.id.uuidString
+        let anchorID = anchor?.id.uuidString ?? "-"
+        logger.notice("start session=\(id, privacy: .public) focus=\(anchorID, privacy: .public) provider=\(settings.provider.rawValue, privacy: .public) mode=\(settings.mode.rawValue, privacy: .public) editable=\(anchor?.isEditable == true, privacy: .public) protected=\(anchor?.isProtected == true, privacy: .public)")
 
         if anchor?.isProtected == true {
             releaseAnchor()
@@ -108,14 +116,18 @@ import Foundation
             return
         }
         if settings.mode == .rewrite, anchor?.selectedText?.isEmpty != false {
+            logger.notice("start blocked: no readable selection session=\(id, privacy: .public)")
             releaseAnchor()
             snapshot = SessionSnapshot(phase: .failed, message: language.text("请先选中一段可以读取的文字（最多 4,000 字符）。", "Select up to 4,000 readable characters first."))
             return
         }
 
         do {
+            let started = ProcessInfo.processInfo.systemUptime
             let key = try keyForProvider(settings.provider)
             guard session?.id == pending.id else { return }
+            let delay = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+            logger.notice("credential resolved session=\(id, privacy: .public) present=\(key?.isEmpty == false, privacy: .public) duration_ms=\(delay, privacy: .public)")
             guard let key, !key.isEmpty else {
                 releaseAnchor()
                 snapshot = SessionSnapshot(phase: .failed, message: language.text("请先在设置中保存 \(settings.provider.title) API Key。", "Save your \(settings.provider.title) API key in Settings first."))
@@ -123,10 +135,12 @@ import Foundation
             }
             session?.authorizedKey = key
             try recorder.start()
+            logger.notice("recording session=\(id, privacy: .public)")
             snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(settings.provider.title)")
             startTimer(for: maximumDuration) { $0.stop() }
         } catch {
             guard session?.id == pending.id else { return }
+            logger.error("start failed session=\(id, privacy: .public) credential_prepared=\(self.session?.authorizedKey != nil, privacy: .public) code=\((error as NSError).code, privacy: .public)")
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
         }
@@ -137,6 +151,7 @@ import Foundation
         timer?.cancel()
         do {
             let audio = try recorder.stop()
+            logger.notice("recording stopped session=\(session.id.uuidString, privacy: .public) duration_seconds=\(audio.duration, privacy: .public) has_speech=\(audio.hasSpeech, privacy: .public)")
             guard audio.hasSpeech else { throw DictationError.emptyAudio }
             session.audio = audio
             self.session = session
@@ -144,6 +159,7 @@ import Foundation
         } catch DictationError.emptyAudio {
             cancel()
         } catch {
+            logger.error("stop failed session=\(session.id.uuidString, privacy: .public) code=\((error as NSError).code, privacy: .public)")
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
         }
@@ -153,6 +169,7 @@ import Foundation
         timer?.cancel()
         let settings = session.settings
         let sessionID = session.id
+        let id = sessionID.uuidString
         guard let provider = providers[settings.provider] else {
             recoverableFailure(DictationError.unsupportedMode)
             return
@@ -175,10 +192,14 @@ import Foundation
                     throw DictationError.invalidCredential
                 }
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
+                let started = ProcessInfo.processInfo.systemUptime
+                logger.notice("request started session=\(id, privacy: .public) provider=\(settings.provider.rawValue, privacy: .public) vocabulary_count=\(request.vocabulary.count, privacy: .public)")
                 let text = try await provider.process(request, apiKey: key)
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { throw DictationError.noTranscript }
+                let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+                logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
                 self.session?.audio = nil
                 onResult?(HistoryEntry(
                     id: sessionID, mode: settings.mode, provider: settings.provider,
@@ -195,6 +216,7 @@ import Foundation
     private func deliver(_ text: String, from session: Session) async {
         let settings = session.settings
         if settings.mode == .rewrite {
+            logger.notice("preview session=\(session.id.uuidString, privacy: .public) reason=selection_review")
             snapshot = SessionSnapshot(
                 phase: .preview, message: language.text("校对后替换原选区", "Review before replacing the selection"),
                 result: text, sourceText: session.anchor?.selectedText,
@@ -203,11 +225,13 @@ import Foundation
             return
         }
         guard settings.autoPaste, settings.mode != .ask else {
+            logger.notice("preview session=\(session.id.uuidString, privacy: .public) reason=auto_writeback_disabled")
             releaseAnchor()
             snapshot = SessionSnapshot(phase: .preview, message: language.text("成稿已就绪", "Result ready"), result: text)
             return
         }
         guard let anchor = session.anchor, anchor.isEditable else {
+            logger.notice("preview session=\(session.id.uuidString, privacy: .public) reason=no_editable_field")
             releaseAnchor()
             let needsAccessibility = !accessibilityAllowed()
             let message = needsAccessibility
@@ -225,6 +249,9 @@ import Foundation
     }
 
     private func finishDelivery(_ delivery: DeliveryResult, text: String, replacing: Bool) {
+        if let id = session?.id {
+            logger.notice("writeback session=\(id.uuidString, privacy: .public) result=\(String(describing: delivery), privacy: .public) replacing=\(replacing, privacy: .public)")
+        }
         releaseAnchor()
         switch delivery {
         case .inserted:
@@ -247,9 +274,17 @@ import Foundation
     }
 
     private func recoverableFailure(_ error: Error) {
+        let id = session?.id.uuidString ?? "-"
         if let error = error as? DictationError, error == .emptyAudio || error == .noTranscript {
+            logger.notice("request ended without transcript session=\(id, privacy: .public)")
             cancel()
             return
+        }
+        let errorCode = (error as NSError).code
+        if case .providerUnavailable(let status) = error as? DictationError {
+            logger.error("request failed session=\(id, privacy: .public) http_status=\(status, privacy: .public)")
+        } else {
+            logger.error("request failed session=\(id, privacy: .public) code=\(errorCode, privacy: .public) retryable=\(self.session?.audio != nil, privacy: .public)")
         }
         snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription, canRetry: session?.audio != nil)
         startTimer(for: 120) {

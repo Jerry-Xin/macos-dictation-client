@@ -1,7 +1,6 @@
 import Foundation
 
 enum DictionaryCSV {
-    static let maxTerms = 64
     private static let maximumBytes = 1_048_576
     private static let literalColumn = "voice_draft_literal"
     private static let wordHeaders: Set<String> = [
@@ -11,17 +10,6 @@ enum DictionaryCSV {
 
     enum ImportError: Error {
         case fileTooLarge, invalidEncoding, malformedCSV
-    }
-
-    static func term(_ raw: String) -> String? {
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, clean.count <= 96,
-              clean.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-        return clean
-    }
-
-    static func matchKey(_ term: String) -> String {
-        term.precomposedStringWithCanonicalMapping.lowercased()
     }
 
     static func read(_ url: URL) throws -> [String] {

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 public struct DictionaryView: View {
     @Binding private var terms: [String]
+    @Binding private var learnsCorrections: Bool
     private let language: InterfaceLanguage
     @State private var draft = ""
     @State private var query = ""
@@ -12,8 +13,9 @@ public struct DictionaryView: View {
     @State private var exporting = false
     @State private var exportDocument: DictionaryDocument?
 
-    public init(terms: Binding<[String]>, language: InterfaceLanguage) {
+    public init(terms: Binding<[String]>, learnsCorrections: Binding<Bool>, language: InterfaceLanguage) {
         _terms = terms
+        _learnsCorrections = learnsCorrections
         self.language = language
     }
 
@@ -25,6 +27,13 @@ public struct DictionaryView: View {
                     "Save names, product names, and technical terms to improve recognition."
                 ))
                 .foregroundStyle(.secondary)
+                Toggle(isOn: $learnsCorrections) {
+                    Text(language.text("提交后学习手动纠正", "Learn corrections after submitting"))
+                    Text(language.text(
+                        "从刚写入的听写文字中识别你修改的词。入词典后会用于后续听写。",
+                        "Learn words you correct in freshly dictated text. Added words are used in future dictation."
+                    ))
+                }
                 editor
                 toolbar
                 termList
@@ -94,12 +103,12 @@ public struct DictionaryView: View {
             HStack {
                 Text(language.text("词条", "Terms")).font(.headline)
                 Spacer()
-                Text("\(matches.count) / \(DictionaryCSV.maxTerms)")
+                Text("\(matches.count) / \(DictionaryVocabulary.maxTerms)")
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .accessibilityLabel(language.text(
-                        "\(matches.count) 个结果，上限 \(DictionaryCSV.maxTerms)",
-                        "\(matches.count) results, limit \(DictionaryCSV.maxTerms)"
+                        "\(matches.count) 个结果，上限 \(DictionaryVocabulary.maxTerms)",
+                        "\(matches.count) results, limit \(DictionaryVocabulary.maxTerms)"
                     ))
             }
             .padding(.horizontal, 16)
@@ -142,21 +151,21 @@ public struct DictionaryView: View {
     }
 
     private func addTerm() {
-        guard let term = DictionaryCSV.term(draft) else {
+        guard let term = DictionaryVocabulary.term(draft) else {
             feedback = .init(
                 message: language.text("请输入 1 到 96 个字符的词条。", "Enter a term with 1 to 96 characters."),
                 isError: true
             )
             return
         }
-        let key = DictionaryCSV.matchKey(term)
-        guard !terms.contains(where: { DictionaryCSV.term($0).map(DictionaryCSV.matchKey) == key }) else {
+        let key = DictionaryVocabulary.matchKey(term)
+        guard !terms.contains(where: { DictionaryVocabulary.term($0).map(DictionaryVocabulary.matchKey) == key }) else {
             feedback = .init(message: language.text("这个词条已存在。", "This term is already in your dictionary."), isError: true)
             return
         }
-        guard terms.count < DictionaryCSV.maxTerms else {
+        guard terms.count < DictionaryVocabulary.maxTerms else {
             feedback = .init(
-                message: language.text("词典已达 \(DictionaryCSV.maxTerms) 条上限。", "The dictionary is limited to \(DictionaryCSV.maxTerms) terms."),
+                message: language.text("词典已达 \(DictionaryVocabulary.maxTerms) 条上限。", "The dictionary is limited to \(DictionaryVocabulary.maxTerms) terms."),
                 isError: true
             )
             return
@@ -170,11 +179,11 @@ public struct DictionaryView: View {
     private func importTerms(_ result: Result<URL, any Error>) {
         do {
             let imported = try DictionaryCSV.read(result.get())
-            var seen = Set(terms.compactMap(DictionaryCSV.term).map(DictionaryCSV.matchKey))
+            var seen = Set(terms.compactMap(DictionaryVocabulary.term).map(DictionaryVocabulary.matchKey))
             var updated = terms
             for raw in imported {
-                guard updated.count < DictionaryCSV.maxTerms else { break }
-                guard let term = DictionaryCSV.term(raw), seen.insert(DictionaryCSV.matchKey(term)).inserted else { continue }
+                guard updated.count < DictionaryVocabulary.maxTerms else { break }
+                guard let term = DictionaryVocabulary.term(raw), seen.insert(DictionaryVocabulary.matchKey(term)).inserted else { continue }
                 updated.append(term)
             }
             let added = updated.count - terms.count

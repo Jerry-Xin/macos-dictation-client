@@ -1,0 +1,44 @@
+import DictationContracts
+import XCTest
+
+final class DictionaryCorrectionTests: XCTestCase {
+    func testReturnsAnEntireReplacementWord() {
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Cloud", edited: "Claude"), "Claude")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Use ‘Cloud’.", edited: "Use ‘Claude’."), "Claude")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Use claude.", edited: "Use Claude."), "Claude")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Cloud Cloud", edited: "Cloud Claude"), "Claude")
+    }
+
+    func testRecognizesUnicodeWordsAndMixedScripts() {
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Naive café", edited: "Naïve café"), "Naïve")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "我推荐谷歌。", edited: "我推荐微软。"), "微软")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "请打开Cloud。", edited: "请打开Claude。"), "Claude")
+    }
+
+    func testRejectsOtherChangesInTheSameEdit() {
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Try Claude."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude!"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use  Claude."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude.\n"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude Code."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use."))
+    }
+
+    func testRejectsPunctuationDigitsAndPartialIdentifiers() {
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud!", edited: "Use Cloud?"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Version 2", edited: "Version 3"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude3."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use cloud3.", edited: "Use claude3."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Ｃｌｏｕｄ３.", edited: "Use Ｃｌａｕｄｅ３."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use cloud-cli.", edited: "Use claude-cli."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Visit cloud.dev", edited: "Visit claude.dev"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use #cloud.", edited: "Use #claude."))
+    }
+
+    func testRejectsEmptyUnchangedAndCanonicallyEquivalentEdits() {
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "", edited: "Claude"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Cloud", edited: ""))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Cloud", edited: "Cloud"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "café", edited: "cafe\u{301}"))
+    }
+}

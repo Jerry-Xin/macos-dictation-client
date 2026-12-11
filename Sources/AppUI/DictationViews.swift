@@ -36,6 +36,8 @@ import SwiftUI
 }
 
 public struct SessionPanelView: View {
+    public static let width: CGFloat = 344
+
     let snapshot: SessionSnapshot
     let language: InterfaceLanguage
     let onClose: () -> Void
@@ -43,11 +45,12 @@ public struct SessionPanelView: View {
     let onReplace: () -> Void
     let onRetry: () -> Void
     let onRequestAccessibility: () -> Void
+    let onHeightChange: (CGFloat) -> Void
 
     public init(
         snapshot: SessionSnapshot, language: InterfaceLanguage = .chinese, onClose: @escaping () -> Void,
         onCopy: @escaping () -> Void, onReplace: @escaping () -> Void, onRetry: @escaping () -> Void,
-        onRequestAccessibility: @escaping () -> Void = {}
+        onRequestAccessibility: @escaping () -> Void = {}, onHeightChange: @escaping (CGFloat) -> Void = { _ in }
     ) {
         self.snapshot = snapshot
         self.language = language
@@ -56,50 +59,100 @@ public struct SessionPanelView: View {
         self.onReplace = onReplace
         self.onRetry = onRetry
         self.onRequestAccessibility = onRequestAccessibility
+        self.onHeightChange = onHeightChange
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 9) {
-                Image(systemName: snapshot.phase == .failed ? "exclamationmark.circle" : "waveform")
-                    .foregroundStyle(snapshot.phase == .failed ? Color.orange : Color.accentColor)
-                Text(snapshot.message)
-                    .font(.headline)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-                Button(action: onClose) { Image(systemName: "xmark") }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel(language.text("关闭", "Close"))
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            header
             if let source = snapshot.sourceText {
                 DisclosureGroup(language.text("查看原选区", "Show original selection")) {
-                    ScrollView { Text(source).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                        .frame(maxHeight: 95)
+                    textPreview(source, maxHeight: 80, tint: HUDStyle.secondaryText)
+                        .padding(.top, 5)
                 }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(HUDStyle.secondaryText)
+                .tint(HUDStyle.secondaryText)
             }
             if let result = snapshot.result {
-                ScrollView {
-                    Text(result)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(minHeight: 55, maxHeight: 170)
+                textPreview(result, maxHeight: 144, tint: HUDStyle.primaryText)
+                    .padding(8)
+                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
             }
-            HStack {
-                if snapshot.needsAccessibility {
-                    Button(language.text("开启辅助功能", "Grant Accessibility"), action: onRequestAccessibility)
-                        .buttonStyle(.borderedProminent)
-                }
-                if snapshot.canRetry { Button(language.text("重试", "Retry"), action: onRetry).buttonStyle(.borderedProminent) }
-                if snapshot.canReplace { Button(language.text("替换原选区", "Replace selection"), action: onReplace).buttonStyle(.borderedProminent) }
-                if snapshot.result != nil {
-                    Button(language.text("复制", "Copy"), action: onCopy).buttonStyle(.bordered)
-                }
+            if snapshot.needsAccessibility || snapshot.canRetry || snapshot.canReplace || snapshot.result != nil {
+                actions
             }
         }
-        .padding(14)
-        .frame(width: 360)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15))
+        .padding(9)
+        .frame(width: Self.width)
+        .fixedSize(horizontal: false, vertical: true)
+        .modifier(HUDSurface())
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: PanelHeightKey.self, value: geometry.size.height)
+            }
+        }
+        .onPreferenceChange(PanelHeightKey.self, perform: onHeightChange)
     }
 
+    private var header: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: snapshot.phase == .failed ? "exclamationmark.circle" : "text.alignleft")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(snapshot.phase == .failed ? HUDStyle.warning : HUDStyle.accent)
+                .frame(width: 16, height: 28)
+                .accessibilityHidden(true)
+
+            Text(snapshot.message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(HUDStyle.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+
+            Spacer(minLength: 0)
+            HUDIconButton(icon: "xmark", title: language.text("关闭", "Close"), action: onClose)
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 6) {
+            if snapshot.needsAccessibility {
+                HUDActionButton(
+                    language.text("开启辅助功能", "Grant Accessibility"),
+                    emphasized: true, action: onRequestAccessibility
+                )
+            }
+            if snapshot.canRetry {
+                HUDActionButton(language.text("重试", "Retry"), emphasized: true, action: onRetry)
+            }
+            if snapshot.canReplace {
+                HUDActionButton(language.text("替换原选区", "Replace selection"), emphasized: true, action: onReplace)
+            }
+            if snapshot.result != nil {
+                HUDActionButton(language.text("复制", "Copy"), action: onCopy)
+            }
+        }
+    }
+
+    private func textPreview(_ text: String, maxHeight: CGFloat, tint: Color) -> some View {
+        let content = Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(tint)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        return ViewThatFits(in: .vertical) {
+            content
+            ScrollView { content }.frame(height: maxHeight)
+        }
+        .frame(maxHeight: maxHeight)
+    }
+}
+
+private struct PanelHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
 }

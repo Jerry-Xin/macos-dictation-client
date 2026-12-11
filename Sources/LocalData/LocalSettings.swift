@@ -1,11 +1,13 @@
 import DictationContracts
 import Foundation
+import OSLog
 import Security
 
 @MainActor public final class LocalSettings {
     private let defaults: UserDefaults
     private let settingsKey = "dictation.settings.v1"
     private let keychainService = "com.jerryxin.voicedraft.providers"
+    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "keychain")
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -36,7 +38,7 @@ import Security
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        try check(status)
+        try check(status, operation: "read", provider: provider)
         guard let data = result as? Data, let key = String(data: data, encoding: .utf8) else {
             throw CredentialError.invalid
         }
@@ -55,15 +57,15 @@ import Security
         if status == errSecItemNotFound {
             var newItem = match
             newItem[kSecValueData as String] = Data(cleaned.utf8)
-            try check(SecItemAdd(newItem as CFDictionary, nil))
+            try check(SecItemAdd(newItem as CFDictionary, nil), operation: "add", provider: provider)
         } else {
-            try check(status)
+            try check(status, operation: "update", provider: provider)
         }
     }
 
     public func removeKey(_ provider: ProviderID) throws {
         let status = SecItemDelete(query(provider) as CFDictionary)
-        if status != errSecItemNotFound { try check(status) }
+        if status != errSecItemNotFound { try check(status, operation: "remove", provider: provider) }
     }
 
     private func query(_ provider: ProviderID) -> [String: Any] {
@@ -74,8 +76,11 @@ import Security
         ]
     }
 
-    private func check(_ status: OSStatus) throws {
-        if status != errSecSuccess { throw CredentialError.keychain(status) }
+    private func check(_ status: OSStatus, operation: String, provider: ProviderID) throws {
+        guard status == errSecSuccess else {
+            logger.error("keychain operation failed operation=\(operation, privacy: .public) provider=\(provider.rawValue, privacy: .public) status=\(status, privacy: .public)")
+            throw CredentialError.keychain(status)
+        }
     }
 }
 

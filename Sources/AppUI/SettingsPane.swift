@@ -27,12 +27,29 @@ import SwiftUI
             clearKeyDraft()
             model.credentialMessage = nil
         }
-        .onChange(of: model.page) { clearKeyDraft() }
+        .onChange(of: model.page) {
+            confirmKeyRemoval = false
+            clearKeyDraft()
+        }
         .onDisappear(perform: clearKeyDraft)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in clearKeyDraft() }
-        .confirmationDialog(l.text("移除所选供应商在这台 Mac 上的密钥？", "Remove this provider’s key from this Mac?"), isPresented: $confirmKeyRemoval, titleVisibility: .visible) {
-            Button(l.text("移除密钥", "Remove Key"), role: .destructive) { model.onRemoveKey(model.settings.provider) }
-            Button(l.text("取消", "Cancel"), role: .cancel) {}
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            confirmKeyRemoval = false
+            clearKeyDraft()
+        }
+        .disabled(confirmKeyRemoval)
+        .accessibilityHidden(confirmKeyRemoval)
+        .overlay {
+            if confirmKeyRemoval {
+                ConfirmationHUD(
+                    title: l.text("移除这台 Mac 上的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key from this Mac?"),
+                    actionTitle: l.text("移除密钥", "Remove Key"), language: l,
+                    onCancel: { confirmKeyRemoval = false },
+                    onConfirm: {
+                        confirmKeyRemoval = false
+                        model.onRemoveKey(model.settings.provider)
+                    }
+                )
+            }
         }
     }
 

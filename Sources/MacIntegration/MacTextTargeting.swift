@@ -11,10 +11,17 @@ public final class MacTextTargeting: TextTargeting {
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "writeback")
     private var snapshot: Snapshot?
     private var delivering = false
+    private var correctionObservation: MacCorrectionObservation?
+
+    /// Only confirmed ordinary insertions can produce these term candidates.
+    public var onSubmittedCorrection: ((String, String) -> Void)? {
+        didSet { if onSubmittedCorrection == nil { stopObservingCorrection() } }
+    }
 
     public init() {}
 
     public func capture(includeSelection: Bool) -> FocusAnchor? {
+        stopObservingCorrection()
         snapshot = nil
         guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
 
@@ -64,7 +71,7 @@ public final class MacTextTargeting: TextTargeting {
         let webTextAtCapture = web ? (state.editorContents ?? boundedEditorContents(in: focus.field)) : nil
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
                             webTextAtCapture: webTextAtCapture)
-        logger.info("capture ready: web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
+        logger.info("capture ready: anchor=\(anchor.id.uuidString, privacy: .public) web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
         return anchor
     }
 
@@ -104,7 +111,8 @@ public final class MacTextTargeting: TextTargeting {
             let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, text as CFString)
             logger.info("dispatch: selected-text status=\(status.rawValue, privacy: .public)")
             if status == .success {
-                return await observeDelivery(text, target: target, transport: .selectedText)
+                return await observeDelivery(text, target: target, transport: .selectedText,
+                                             observeCorrection: !replaceSelection)
             }
             guard canUsePasteAfterSelectedTextError(status) else { return .unknown }
         }
@@ -152,6 +160,7 @@ public final class MacTextTargeting: TextTargeting {
             // through the observation window and never post a second command.
             if status == .success || status == .cannotComplete {
                 return await observeDelivery(text, target: target, transport: .menu,
+                                             observeCorrection: !replaceSelection,
                                              unverifiedResult: status == .success ? .pasteRequested : .unknown)
             }
             guard canUseKeyPasteAfterMenuError(status) else { return .unknown }
@@ -176,7 +185,8 @@ public final class MacTextTargeting: TextTargeting {
         events.down.postToPid(target.focus.pid)
         events.up.postToPid(target.focus.pid)
         logger.info("dispatch: processKey")
-        return await observeDelivery(text, target: target, transport: .processKey)
+        return await observeDelivery(text, target: target, transport: .processKey,
+                                     observeCorrection: !replaceSelection)
     }
 
     private func canDispatchPaste(
@@ -196,7 +206,8 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func observeDelivery(
-        _ text: String, target: Snapshot, transport: WritebackTransport, unverifiedResult: DeliveryResult = .unknown
+        _ text: String, target: Snapshot, transport: WritebackTransport, observeCorrection: Bool,
+        unverifiedResult: DeliveryResult = .unknown
     ) async -> DeliveryResult {
         // A browser may consume the clipboard on a later run-loop turn. Keep it until
         // confirmed or until the bounded observation window ends, even if canceled.
@@ -204,11 +215,12 @@ public final class MacTextTargeting: TextTargeting {
         for interval in intervals {
             if interval > 0 { await waitForDelivery(milliseconds: interval) }
             if confirmInsertion(text, into: target, maySelectInsertedText: transport == .selectedText) {
-                logger.info("confirm: \(transport.rawValue, privacy: .public) verified")
+                logger.info("confirm: \(transport.rawValue, privacy: .public) verified anchor=\(target.id.uuidString, privacy: .public)")
+                if observeCorrection, !Task.isCancelled { armCorrectionObservation(for: text, in: target) }
                 return .inserted
             }
         }
-        logger.notice("confirm: \(transport.rawValue, privacy: .public) \(String(describing: unverifiedResult), privacy: .public)")
+        logger.notice("confirm: \(transport.rawValue, privacy: .public) \(String(describing: unverifiedResult), privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
         return unverifiedResult
     }
 
@@ -222,6 +234,153 @@ public final class MacTextTargeting: TextTargeting {
 
     public func discard(_ anchor: FocusAnchor) {
         if snapshot?.id == anchor.id { snapshot = nil }
+    }
+
+    public func stopObservingCorrection() {
+        let observer = correctionObservation
+        correctionObservation = nil
+        observer?.stop()
+    }
+
+    private func armCorrectionObservation(for text: String, in target: Snapshot) {
+        guard onSubmittedCorrection != nil else { return }
+        guard let baseline = correctionDraft(at: target),
+              let offset = correctionOffset(of: text, in: baseline, target: target),
+              let span = DictatedCorrectionSpan(insertedText: target.web ? normalizeWebLineEndings(text) : text,
+                                                 in: baseline, at: offset)
+        else {
+            logger.info("correction baseline unavailable anchor=\(target.id.uuidString, privacy: .public)")
+            return
+        }
+        let observer = MacCorrectionObservation(
+            anchorID: target.id, pid: target.focus.pid, span: span,
+            readDraft: { [weak self] in self?.correctionDraft(at: target, allowingFocusOn: $0) },
+            submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: target) },
+            keyboardSearch: target.web && attribute(kAXSubroleAttribute, in: target.focus.field) as? String == "AXSearchField",
+            readPageState: { [weak self] in self?.correctionPageState(in: target, includeURL: $0) ?? (false, nil) },
+            onCorrection: { [weak self] in self?.onSubmittedCorrection?($0, $1) },
+            onEnd: { [weak self] observer in
+                if self?.correctionObservation === observer { self?.correctionObservation = nil }
+            }
+        )
+        if observer.start() { correctionObservation = observer }
+    }
+
+    private func correctionOffset(of text: String, in baseline: String, target: Snapshot) -> Int? {
+        guard target.web else { return target.state.selection?.location }
+        let inserted = normalizeWebLineEndings(text)
+        guard let before = target.webTextAtCapture ?? completeCorrectionContext(target.state) else { return nil }
+        guard let range = target.state.selection else {
+            return uniqueWebInsertionOffset(inserted, before: before, after: baseline)
+        }
+        guard range.length == 0, confirmsWebReplacement(inserted, before: before, after: baseline, in: range) else {
+            return nil
+        }
+        let prefix = String(decoding: before.utf16.prefix(range.location), as: UTF16.self)
+        return normalizeWebLineEndings(prefix).utf16.count
+    }
+
+    private func completeCorrectionContext(_ state: FieldState) -> String? {
+        guard let range = state.selection, range.length == 0,
+              let count = state.characterCount, count >= range.location,
+              let prefix = state.beforeCaret, prefix.utf16.count == range.location,
+              let suffix = state.afterCaret, suffix.utf16.count == count - range.location
+        else { return nil }
+        return prefix + suffix
+    }
+
+    private func correctionDraft(at target: Snapshot, allowingFocusOn button: AXUIElement? = nil) -> String? {
+        guard
+            AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+            let application = NSWorkspace.shared.frontmostApplication,
+            application.processIdentifier == target.focus.pid,
+            let current = focusedField(in: application),
+            current.pid == target.focus.pid, CFEqual(current.window, target.focus.window),
+            CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true,
+            !isSecureField(target.focus.field),
+            writebackCapability(of: target.focus.field, web: target.web) != .denied,
+            let contents = boundedEditorContents(in: target.focus.field)
+        else { return nil }
+        return target.web ? normalizeWebLineEndings(contents) : contents
+    }
+
+    private func correctionSubmitButton(at point: CGPoint, in target: Snapshot) -> MacCorrectionObservation.SubmitButton? {
+        guard let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier == target.focus.pid,
+              let current = focusedField(in: application), CFEqual(current.window, target.focus.window)
+        else { return nil }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.12)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              var candidate = hit else { return nil }
+
+        for _ in 0..<6 {
+            guard belongsToWindow(candidate, pid: target.focus.pid, window: target.focus.window) else { break }
+            if attribute(kAXRoleAttribute, in: candidate) as? String == kAXButtonRole {
+                guard
+                    CFEqual(current.field, target.focus.field) || CFEqual(current.field, candidate),
+                    let kind = correctionSubmitButtonKind(candidate),
+                    !target.web || sharesWebArea(target.focus.field, candidate, window: target.focus.window),
+                    let frame = correctionButtonFrame(candidate), frame.contains(point)
+                else { return nil }
+                return MacCorrectionObservation.SubmitButton(element: candidate, frame: frame, kind: kind)
+            }
+            guard let parent = element(kAXParentAttribute, in: candidate),
+                  !CFEqual(parent, candidate), !CFEqual(parent, target.focus.window) else { break }
+            candidate = parent
+        }
+        return nil
+    }
+
+    private func correctionSubmitButtonKind(_ element: AXUIElement) -> CorrectionSubmitKind? {
+        guard attribute(kAXEnabledAttribute, in: element) as? Bool == true else { return nil }
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let title = attribute(name, in: element) as? String, let kind = correctionSubmitKind(title) {
+                return kind
+            }
+        }
+        return nil
+    }
+
+    private func correctionPageState(in target: Snapshot, includeURL: Bool) -> (sameWindow: Bool, url: URL?) {
+        guard
+            !IsSecureEventInputEnabled(),
+            let application = NSWorkspace.shared.frontmostApplication,
+            application.processIdentifier == target.focus.pid
+        else { return (false, nil) }
+        let app = AXUIElementCreateApplication(target.focus.pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        guard let window = element(kAXFocusedWindowAttribute, in: app), CFEqual(window, target.focus.window) else {
+            return (false, nil)
+        }
+        guard includeURL, target.web else { return (true, nil) }
+        guard let focus = focusedField(in: application), CFEqual(focus.window, window) else { return (true, nil) }
+        let area = attribute(kAXRoleAttribute, in: focus.field) as? String == "AXWebArea"
+            ? focus.field : webArea(above: focus.field, window: window)
+        guard let area, let value = attribute(kAXURLAttribute, in: area) else { return (true, nil) }
+        let url = value as? URL ?? (value as? String).flatMap { URL(string: $0) }
+        guard let url, url.absoluteString.utf8.count <= 8_192 else { return (true, nil) }
+        return (true, url)
+    }
+
+    private func correctionButtonFrame(_ element: AXUIElement) -> CGRect? {
+        guard let position = attribute(kAXPositionAttribute, in: element), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = attribute(kAXSizeAttribute, in: element), CFGetTypeID(size) == AXValueGetTypeID()
+        else { return nil }
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+              origin.x.isFinite, origin.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite,
+              dimensions.width > 0, dimensions.height > 0 else { return nil }
+        return CGRect(origin: origin, size: dimensions)
+    }
+
+    private func sharesWebArea(_ field: AXUIElement, _ button: AXUIElement, window: AXUIElement) -> Bool {
+        guard let fieldArea = webArea(above: field, window: window),
+              let buttonArea = webArea(above: button, window: window) else { return false }
+        return CFEqual(fieldArea, buttonArea)
     }
 
     private struct Snapshot {
@@ -451,14 +610,18 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func hasWebAreaAncestor(of focus: Focus) -> Bool {
-        var current = focus.field
+        webArea(above: focus.field, window: focus.window) != nil
+    }
+
+    private func webArea(above field: AXUIElement, window: AXUIElement) -> AXUIElement? {
+        var current = field
         for _ in 0..<12 {
             guard let parent = element(kAXParentAttribute, in: current),
-                  !CFEqual(current, parent), !CFEqual(parent, focus.window) else { return false }
-            if attribute(kAXRoleAttribute, in: parent) as? String == "AXWebArea" { return true }
+                  !CFEqual(current, parent), !CFEqual(parent, window) else { return nil }
+            if attribute(kAXRoleAttribute, in: parent) as? String == "AXWebArea" { return parent }
             current = parent
         }
-        return false
+        return nil
     }
 
     private func pasteMenuItem(pid: pid_t) -> AXUIElement? {
@@ -796,21 +959,36 @@ func confirmsWebReplacement(_ text: String, before: String, after: String, in ra
 }
 
 func confirmsOnlyInsertion(_ text: String, before: String, after: String) -> Bool {
+    uniqueWebInsertionOffset(text, before: before, after: after) != nil
+}
+
+func uniqueWebInsertionOffset(_ text: String, before: String, after: String) -> Int? {
     let original = Array(normalizeWebLineEndings(before).utf16)
     let updated = Array(normalizeWebLineEndings(after).utf16)
     let insertion = Array(text.utf16)
-    guard !insertion.isEmpty, updated.count - original.count == insertion.count else { return false }
+    guard !insertion.isEmpty, updated.count - original.count == insertion.count else { return nil }
 
     let prefix = zip(original, updated).prefix { $0 == $1 }.count
     let suffix = zip(original.reversed(), updated.reversed()).prefix { $0 == $1 }.count
     let first = original.count - suffix
-    guard first <= prefix else { return false }
-    var matched = false
+    guard first <= prefix else { return nil }
+    var matched: Int?
     for start in first...prefix where updated[start..<(start + insertion.count)].elementsEqual(insertion) {
-        if matched { return false }
-        matched = true
+        if matched != nil { return nil }
+        matched = start
     }
     return matched
+}
+
+func correctionSubmitKind(_ label: String) -> CorrectionSubmitKind? {
+    switch label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "send", "send message", "send prompt", "发送", "发送消息", "发送提示词", "传送", "傳送", "傳送訊息":
+        return .send
+    case "search", "搜索", "搜尋", "搜索一下":
+        return .search
+    default:
+        return nil
+    }
 }
 
 private enum WritebackTransport: String {
