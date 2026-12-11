@@ -75,6 +75,61 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.deliveries.first?.1, false)
     }
 
+    @MainActor func testRetryRetainsAudioAndInsertsOnlyAfterSuccess() async {
+        let recorder = RecorderDouble()
+        let target = TargetDouble()
+        let probe = RetryProbe()
+        let session = makeSession(recorder, target, ProviderDouble { try await probe.process($0) })
+
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        await waitUntil { session.snapshot.phase == .failed && session.snapshot.canRetry }
+        XCTAssertTrue(target.deliveries.isEmpty)
+        session.retry()
+        await waitUntil { session.snapshot.phase == .idle && target.deliveries.count == 1 }
+
+        let submitted = await probe.audioInputs
+        XCTAssertEqual(submitted, [Data([1]), Data([1])])
+        XCTAssertEqual(recorder.starts, 1)
+        XCTAssertEqual(target.deliveries.first?.0, "重试成稿")
+    }
+
+    @MainActor func testSilenceDoesNotCallModelOrKeepRetryAudio() {
+        let recorder = RecorderDouble()
+        recorder.hasSpeech = false
+        let target = TargetDouble()
+        let session = makeSession(recorder, target, ProviderDouble { _ in
+            XCTFail("Silence must not start a network request.")
+            return ""
+        })
+
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+
+        XCTAssertEqual(session.snapshot.phase, .failed)
+        XCTAssertFalse(session.snapshot.canRetry)
+        XCTAssertTrue(target.deliveries.isEmpty)
+        XCTAssertEqual(target.discarded, 1)
+    }
+
+    @MainActor func testQuestionResultStaysInPreviewWhenAutoPasteIsOn() async {
+        let target = TargetDouble()
+        let session = makeSession(RecorderDouble(), target, ProviderDouble { request in
+            XCTAssertEqual(request.mode, .ask)
+            return "回答"
+        })
+        var settings = DictationSettings()
+        settings.mode = .ask
+
+        session.toggle(settings: settings)
+        session.toggle(settings: settings)
+        await waitUntil { session.snapshot.phase == .preview }
+
+        XCTAssertEqual(session.snapshot.result, "回答")
+        XCTAssertTrue(target.deliveries.isEmpty)
+        XCTAssertEqual(target.discarded, 1)
+    }
+
     @MainActor private func makeSession(
         _ recorder: RecorderDouble, _ target: TargetDouble, _ provider: ProviderDouble
     ) -> SessionCoordinator {
@@ -92,10 +147,11 @@ final class SessionTests: XCTestCase {
 
 @MainActor private final class RecorderDouble: AudioRecorder {
     var starts = 0
+    var hasSpeech = true
 
     func start() throws { starts += 1 }
     func stop() throws -> AudioRecording {
-        AudioRecording(wav: Data([1]), duration: 1, hasSpeech: true)
+        AudioRecording(wav: Data([1]), duration: 1, hasSpeech: hasSpeech)
     }
     func cancel() {}
 }
@@ -116,10 +172,20 @@ final class SessionTests: XCTestCase {
 
 private struct ProviderDouble: SpeechProvider {
     let id: ProviderID = .google
-    let operation: @Sendable (ProviderRequest) async -> String
-    init(_ operation: @escaping @Sendable (ProviderRequest) async -> String) { self.operation = operation }
+    let operation: @Sendable (ProviderRequest) async throws -> String
+    init(_ operation: @escaping @Sendable (ProviderRequest) async throws -> String) { self.operation = operation }
     func process(_ request: ProviderRequest, apiKey: String) async throws -> String {
-        await operation(request)
+        try await operation(request)
+    }
+}
+
+private actor RetryProbe {
+    private(set) var audioInputs = [Data]()
+
+    func process(_ request: ProviderRequest) throws -> String {
+        audioInputs.append(request.audio.wav)
+        if audioInputs.count == 1 { throw DictationError.networkUnavailable }
+        return "重试成稿"
     }
 }
 

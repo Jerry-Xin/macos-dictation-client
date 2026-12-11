@@ -78,8 +78,8 @@ public final class MacTextTargeting: TextTargeting {
 
         guard
             validate(target, includeSelection: replaceSelection),
-            let down = makePasteEvent(keyDown: true),
-            let up = makePasteEvent(keyDown: false)
+            let keyCode = PasteShortcut.currentKeyCode(),
+            let events = makePasteEvents(keyCode: keyCode)
         else { return .previewRequired }
 
         let pasteboard = NSPasteboard.general
@@ -102,14 +102,16 @@ public final class MacTextTargeting: TextTargeting {
         let ownedCount = pasteboard.changeCount
         defer { saved.restore(on: pasteboard, ifUnchanged: ownedCount) }
         guard
-            !Task.isCancelled,
+            PasteShortcut.currentKeyCode() == keyCode,
+            validate(target, includeSelection: replaceSelection),
             NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid,
             !IsSecureEventInputEnabled(),
+            !Task.isCancelled,
             pasteboard.changeCount == ownedCount
         else { return .previewRequired }
 
-        down.postToPid(target.focus.pid)
-        up.postToPid(target.focus.pid)
+        events.down.postToPid(target.focus.pid)
+        events.up.postToPid(target.focus.pid)
 
         // The target reads the pasteboard asynchronously. Preserve the data even if
         // the calling task is canceled after the events have already been sent.
@@ -324,14 +326,15 @@ public final class MacTextTargeting: TextTargeting {
         return AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success && settable.boolValue
     }
 
-    private func makePasteEvent(keyDown: Bool) -> CGEvent? {
-        guard let event = CGEvent(
-            keyboardEventSource: CGEventSource(stateID: .privateState),
-            virtualKey: CGKeyCode(kVK_ANSI_V),
-            keyDown: keyDown
-        ) else { return nil }
-        event.flags = .maskCommand
-        return event
+    private func makePasteEvents(keyCode: CGKeyCode) -> (down: CGEvent, up: CGEvent)? {
+        guard
+            let source = CGEventSource(stateID: .privateState),
+            let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+        else { return nil }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        return (down, up)
     }
 
     private static func isTerminal(_ identifier: String?) -> Bool {

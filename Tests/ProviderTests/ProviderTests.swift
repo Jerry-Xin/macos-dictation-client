@@ -126,6 +126,95 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(result, "提醒 Slack。")
     }
 
+    func testInvalidInputDoesNotStartARequest() async {
+        let session = makeSession { _ in
+            XCTFail("Invalid input reached the API")
+            throw URLError(.badURL)
+        }
+        let providers: [any SpeechProvider] = [
+            GoogleSpeechProvider(session: session),
+            OpenAISpeechProvider(session: session)
+        ]
+        let silent = AudioRecording(wav: audio.wav, duration: audio.duration, hasSpeech: false)
+
+        for provider in providers {
+            await assertError(.invalidCredential) {
+                try await provider.process(ProviderRequest(audio: audio, mode: .dictate), apiKey: "key\ninvalid")
+            }
+            await assertError(.emptyAudio) {
+                try await provider.process(ProviderRequest(audio: silent, mode: .dictate), apiKey: "test-key")
+            }
+            await assertError(.invalidRequest) {
+                let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: " ")
+                return try await provider.process(request, apiKey: "test-key")
+            }
+            await assertError(.invalidRequest) {
+                try await provider.process(ProviderRequest(audio: audio, mode: .rewrite), apiKey: "test-key")
+            }
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 0)
+    }
+
+    func testGoogleTranslationTranscribesBeforeTextGeneration() async throws {
+        let session = makeSession { request in
+            let payload = try Self.jsonBody(request)
+            XCTAssertEqual(request.url?.path, "/v1beta/interactions")
+            XCTAssertEqual(payload["store"] as? Bool, false)
+            if payload["model"] as? String == "gemini-transcribe-1" {
+                let config = try XCTUnwrap(payload["generation_config"] as? [String: [String: Any]])
+                XCTAssertEqual(config["transcription_config"]?["mode"] as? String, "verbatim")
+                return (200, Self.interactionText("下午好"))
+            }
+            XCTAssertEqual(payload["model"] as? String, "gemini-3.5-flash-lite")
+            let input = try XCTUnwrap(payload["input"] as? String)
+            let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String])
+            XCTAssertEqual(context["spoken_text"], "下午好")
+            XCTAssertEqual(context["target_language"], "Japanese")
+            return (200, Self.interactionText("こんにちは"))
+        }
+        let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: "Japanese")
+        let result = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+
+        XCTAssertEqual(result, "こんにちは")
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+    }
+
+    func testOpenAITranslationUsesOneAudioCompletion() async throws {
+        let session = makeSession { request in
+            let payload = try Self.jsonBody(request)
+            let messages = try XCTUnwrap(payload["messages"] as? [[String: Any]])
+            let userParts = try XCTUnwrap(messages.last?["content"] as? [[String: Any]])
+            let input = try XCTUnwrap(userParts.first?["text"] as? String)
+            let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String])
+
+            XCTAssertEqual(request.url?.path, "/v1/chat/completions")
+            XCTAssertEqual(payload["model"] as? String, "gpt-audio-1.5")
+            XCTAssertEqual(context["target_language"], "Japanese")
+            XCTAssertEqual(userParts.last?["type"] as? String, "input_audio")
+            return (200, """
+            {"choices":[{"finish_reason":"stop","message":{"content":"こんにちは"}}]}
+            """)
+        }
+        let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: "Japanese")
+        let result = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+
+        XCTAssertEqual(result, "こんにちは")
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testOpenAIRejectsTruncatedOutput() async {
+        let session = makeSession { _ in
+            (200, """
+            {"choices":[{"finish_reason":"length","message":{"content":"不完整的内容"}}]}
+            """)
+        }
+        await assertError(.invalidResponse) {
+            let request = ProviderRequest(audio: audio, mode: .dictate)
+            return try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
     func testProviderErrorDoesNotExposeRemoteBody() async throws {
         let session = makeSession { _ in
             (429, """
@@ -147,6 +236,30 @@ final class ProviderTests: XCTestCase {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]
         return URLSession(configuration: configuration)
+    }
+
+    private func assertError(
+        _ expected: DictationError,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () async throws -> String
+    ) async {
+        do {
+            _ = try await operation()
+            XCTFail("Expected \(expected)", file: file, line: line)
+        } catch let error as DictationError {
+            XCTAssertEqual(error, expected, file: file, line: line)
+        } catch {
+            XCTFail("Unexpected error: \(error)", file: file, line: line)
+        }
+    }
+
+    private static func interactionText(_ text: String) -> String {
+        """
+        {"status":"completed","steps":[{"type":"model_output","content":[
+          {"type":"text","text":"\(text)"}
+        ]}]}
+        """
     }
 
     private static func jsonBody(_ request: URLRequest) throws -> [String: Any] {
@@ -174,11 +287,19 @@ private final class StubURLProtocol: URLProtocol {
     typealias Handler = (URLRequest) throws -> (Int, String)
     private static let lock = NSLock()
     private static var handler: Handler?
+    private static var requests = 0
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return requests
+    }
 
     static func install(_ newHandler: Handler?) {
         lock.lock()
         defer { lock.unlock() }
         handler = newHandler
+        requests = 0
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -187,6 +308,7 @@ private final class StubURLProtocol: URLProtocol {
     override func startLoading() {
         Self.lock.lock()
         let handler = Self.handler
+        Self.requests += 1
         Self.lock.unlock()
 
         do {
