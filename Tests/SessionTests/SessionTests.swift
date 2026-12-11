@@ -66,6 +66,72 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.discarded, 1)
     }
 
+    @MainActor func testFirstKeychainApprovalKeepsTheOriginalEditorAndDoesNotPromptAgain() async {
+        let recorder = RecorderDouble()
+        let target = TargetDouble()
+        let originalEditor = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
+        target.anchor = originalEditor
+        var reads = 0
+        let session = SessionCoordinator(
+            recorder: recorder, target: target, providers: [ProviderDouble { _ in "Original target text" }]
+        ) { _ in
+            reads += 1
+            guard reads == 1 else { throw DictationError.invalidCredential }
+            XCTAssertEqual(target.captureCount, 1)
+            XCTAssertEqual(recorder.starts, 0)
+            target.anchor = FocusAnchor(appName: "SecurityAgent", bundleIdentifier: "com.apple.SecurityAgent", isEditable: false)
+            return "test-one-time-authorization"
+        }
+
+        session.toggle(settings: DictationSettings())
+        XCTAssertEqual(session.snapshot.phase, .recording)
+        target.anchor = originalEditor
+        session.toggle(settings: DictationSettings())
+        await waitUntil { session.snapshot.phase == .idle }
+
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(target.captureCount, 1)
+        XCTAssertEqual(target.deliveryAnchorIDs, [originalEditor.id])
+        XCTAssertEqual(target.deliveries.map { $0.0 }, ["Original target text"])
+    }
+
+    @MainActor func testKeychainReadFailureDiscardsTheCapturedEditor() {
+        let recorder = RecorderDouble()
+        let target = TargetDouble()
+        let session = SessionCoordinator(
+            recorder: recorder, target: target, providers: [ProviderDouble { _ in "Unused" }]
+        ) { _ in throw DictationError.invalidCredential }
+
+        session.toggle(settings: DictationSettings())
+
+        XCTAssertEqual(session.snapshot.phase, .failed)
+        XCTAssertEqual(target.captureCount, 1)
+        XCTAssertEqual(target.discarded, 1)
+        XCTAssertEqual(recorder.starts, 0)
+        XCTAssertTrue(target.deliveries.isEmpty)
+    }
+
+    @MainActor func testDeletingTheKeyBeforeQueuedDispatchInvalidatesPreparedAuthorization() async {
+        let target = TargetDouble()
+        var key: String? = "test-prepared-key"
+        let session = SessionCoordinator(
+            recorder: RecorderDouble(), target: target, providers: [ProviderDouble { _ in
+                XCTFail("The provider must not receive a request authenticated with a deleted key.")
+                return ""
+            }]
+        ) { _ in key }
+
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        key = nil
+        session.invalidatePreparedCredential(for: .google)
+        await waitUntil { session.snapshot.phase == .failed }
+
+        XCTAssertTrue(session.snapshot.canRetry)
+        XCTAssertTrue(target.deliveries.isEmpty)
+        XCTAssertEqual(target.captureCount, 1)
+    }
+
     @MainActor func testOrdinaryDictationDeliversOnlyItsFinalText() async {
         let target = TargetDouble()
         let session = makeSession(RecorderDouble(), target, ProviderDouble { _ in "  成稿  " })
@@ -96,7 +162,13 @@ final class SessionTests: XCTestCase {
         let recorder = RecorderDouble()
         let target = TargetDouble()
         let probe = RetryProbe()
-        let session = makeSession(recorder, target, ProviderDouble { try await probe.process($0) })
+        var reads = 0
+        let session = SessionCoordinator(
+            recorder: recorder, target: target, providers: [ProviderDouble { try await probe.process($0) }]
+        ) { _ in
+            reads += 1
+            return "test-credential"
+        }
 
         session.toggle(settings: DictationSettings())
         session.toggle(settings: DictationSettings())
@@ -107,6 +179,7 @@ final class SessionTests: XCTestCase {
 
         let submitted = await probe.audioInputs
         XCTAssertEqual(submitted, [Data([1]), Data([1])])
+        XCTAssertEqual(reads, 2)
         XCTAssertEqual(recorder.starts, 1)
         XCTAssertEqual(target.deliveries.first?.0, "重试成稿")
     }
@@ -294,10 +367,16 @@ final class SessionTests: XCTestCase {
     var anchor: FocusAnchor? = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
     var deliveries: [(String, Bool)] = []
     var discarded = 0
+    var captureCount = 0
+    var deliveryAnchorIDs: [UUID] = []
     var result: DeliveryResult = .inserted
 
-    func capture(includeSelection: Bool) -> FocusAnchor? { anchor }
+    func capture(includeSelection: Bool) -> FocusAnchor? {
+        captureCount += 1
+        return anchor
+    }
     func deliver(_ text: String, to anchor: FocusAnchor, replaceSelection: Bool) async -> DeliveryResult {
+        deliveryAnchorIDs.append(anchor.id)
         deliveries.append((text, replaceSelection))
         return result
     }

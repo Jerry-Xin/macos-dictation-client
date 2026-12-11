@@ -6,6 +6,7 @@ import Foundation
         let id = UUID()
         let settings: DictationSettings
         let anchor: FocusAnchor?
+        var authorizedKey: String?
         var audio: AudioRecording?
     }
 
@@ -16,6 +17,7 @@ import Foundation
     private let maximumDuration: TimeInterval
     private let accessibilityAllowed: () -> Bool
     private var session: Session?
+    private var starting = false
     private var task: Task<Void, Never>?
     private var timer: Task<Void, Never>?
 
@@ -74,39 +76,57 @@ import Foundation
         }
     }
 
+    public func invalidatePreparedCredential(for provider: ProviderID) {
+        if session?.settings.provider == provider { session?.authorizedKey = nil }
+    }
+
     private func start(settings: DictationSettings) {
+        guard !starting else { return }
+        starting = true
+        defer { starting = false }
         clearSession()
         language = settings.interfaceLanguage
+        if settings.mode == .rewrite, !accessibilityAllowed() {
+            snapshot = SessionSnapshot(
+                phase: .failed,
+                message: language.text("改写选区需要辅助功能权限。", "Selection rewriting requires Accessibility access."),
+                needsAccessibility: true
+            )
+            return
+        }
+
+        // The system's Keychain authorization dialog can temporarily become
+        // frontmost. Remember the editor before requesting Keychain data.
+        let includesSelection = settings.mode == .rewrite || (settings.mode == .ask && settings.useSelectionForAsk)
+        let anchor = target.capture(includeSelection: includesSelection)
+        let pending = Session(settings: settings, anchor: anchor)
+        session = pending
+
+        if anchor?.isProtected == true {
+            releaseAnchor()
+            snapshot = SessionSnapshot(phase: .failed, message: language.text("当前输入框处于受保护状态。", "The current field is protected."))
+            return
+        }
+        if settings.mode == .rewrite, anchor?.selectedText?.isEmpty != false {
+            releaseAnchor()
+            snapshot = SessionSnapshot(phase: .failed, message: language.text("请先选中一段可以读取的文字（最多 4,000 字符）。", "Select up to 4,000 readable characters first."))
+            return
+        }
+
         do {
-            if settings.mode == .rewrite, !accessibilityAllowed() {
-                snapshot = SessionSnapshot(
-                    phase: .failed,
-                    message: language.text("改写选区需要辅助功能权限。", "Selection rewriting requires Accessibility access."),
-                    needsAccessibility: true
-                )
-                return
-            }
-            guard let key = try keyForProvider(settings.provider), !key.isEmpty else {
+            let key = try keyForProvider(settings.provider)
+            guard session?.id == pending.id else { return }
+            guard let key, !key.isEmpty else {
+                releaseAnchor()
                 snapshot = SessionSnapshot(phase: .failed, message: language.text("请先在设置中保存 \(settings.provider.title) API Key。", "Save your \(settings.provider.title) API key in Settings first."))
                 return
             }
-            let includesSelection = settings.mode == .rewrite || (settings.mode == .ask && settings.useSelectionForAsk)
-            let anchor = target.capture(includeSelection: includesSelection)
-            if anchor?.isProtected == true {
-                if let anchor { target.discard(anchor) }
-                snapshot = SessionSnapshot(phase: .failed, message: language.text("当前输入框处于受保护状态。", "The current field is protected."))
-                return
-            }
-            if settings.mode == .rewrite, anchor?.selectedText?.isEmpty != false {
-                if let anchor { target.discard(anchor) }
-                snapshot = SessionSnapshot(phase: .failed, message: language.text("请先选中一段可以读取的文字（最多 4,000 字符）。", "Select up to 4,000 readable characters first."))
-                return
-            }
-            session = Session(settings: settings, anchor: anchor)
+            session?.authorizedKey = key
             try recorder.start()
             snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(settings.provider.title)")
             startTimer(for: maximumDuration) { $0.stop() }
         } catch {
+            guard session?.id == pending.id else { return }
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
         }
@@ -131,39 +151,44 @@ import Foundation
 
     private func process(_ session: Session, audio: AudioRecording) {
         timer?.cancel()
-        do {
-            let settings = session.settings
-            guard let provider = providers[settings.provider] else { throw DictationError.unsupportedMode }
-            guard let key = try keyForProvider(settings.provider), !key.isEmpty else {
-                throw DictationError.invalidCredential
-            }
-            let style = settings.style.trimmingCharacters(in: .whitespacesAndNewlines)
-            let request = ProviderRequest(
-                audio: audio, mode: settings.mode, vocabulary: settings.vocabulary,
-                targetLanguage: settings.targetLanguage, selectedText: session.anchor?.selectedText,
-                style: style.isEmpty ? nil : style,
-                languageHint: settings.languageHint, writingVariant: settings.writingVariant
-            )
-            snapshot = SessionSnapshot(phase: .processing, message: language.text("\(settings.provider.title) 正在处理…", "\(settings.provider.title) is processing…"))
-            task = Task { [weak self] in
-                do {
-                    let text = try await provider.process(request, apiKey: key)
-                    guard let self, !Task.isCancelled, self.session?.id == session.id else { return }
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { throw DictationError.noTranscript }
-                    self.session?.audio = nil
-                    onResult?(HistoryEntry(
-                        id: session.id, mode: settings.mode, provider: settings.provider,
-                        appName: session.anchor?.appName, text: trimmed, audioDuration: audio.duration
-                    ))
-                    await deliver(trimmed, from: session)
-                } catch {
-                    guard let self, !Task.isCancelled, self.session?.id == session.id else { return }
-                    recoverableFailure(error)
+        let settings = session.settings
+        let sessionID = session.id
+        guard let provider = providers[settings.provider] else {
+            recoverableFailure(DictationError.unsupportedMode)
+            return
+        }
+        let style = settings.style.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = ProviderRequest(
+            audio: audio, mode: settings.mode, vocabulary: settings.vocabulary,
+            targetLanguage: settings.targetLanguage, selectedText: session.anchor?.selectedText,
+            style: style.isEmpty ? nil : style,
+            languageHint: settings.languageHint, writingVariant: settings.writingVariant
+        )
+        snapshot = SessionSnapshot(phase: .processing, message: language.text("\(settings.provider.title) 正在处理…", "\(settings.provider.title) is processing…"))
+        task = Task { [weak self] in
+            guard let self, !Task.isCancelled, let current = self.session, current.id == sessionID else { return }
+            do {
+                // Take the prepared key at dispatch time so a queued request
+                // still honors a credential change. A retry reads it fresh.
+                self.session?.authorizedKey = nil
+                guard let key = try current.authorizedKey ?? keyForProvider(settings.provider), !key.isEmpty else {
+                    throw DictationError.invalidCredential
                 }
+                guard !Task.isCancelled, self.session?.id == sessionID else { return }
+                let text = try await provider.process(request, apiKey: key)
+                guard !Task.isCancelled, self.session?.id == sessionID else { return }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw DictationError.noTranscript }
+                self.session?.audio = nil
+                onResult?(HistoryEntry(
+                    id: sessionID, mode: settings.mode, provider: settings.provider,
+                    appName: current.anchor?.appName, text: trimmed, audioDuration: audio.duration
+                ))
+                await deliver(trimmed, from: current)
+            } catch {
+                guard !Task.isCancelled, self.session?.id == sessionID else { return }
+                recoverableFailure(error)
             }
-        } catch {
-            recoverableFailure(error)
         }
     }
 

@@ -104,6 +104,7 @@ import SwiftUI
             guard let self else { return false }
             do {
                 try storage.saveKey(key, for: provider)
+                coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
                 preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已保存 \(provider.title) 的密钥。", "Saved the \(provider.title) key.")
                 return true
@@ -116,6 +117,7 @@ import SwiftUI
             guard let self else { return }
             do {
                 try storage.removeKey(provider)
+                coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
                 preferences.credentialMessage = preferences.settings.interfaceLanguage.text("本机密钥已移除。", "Removed the key from this Mac.")
             } catch {
