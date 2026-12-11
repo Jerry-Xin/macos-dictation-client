@@ -34,6 +34,8 @@ import SwiftUI
     private var meterTimer: Timer?
     private var wasRecording = false
     private var previousSettings: DictationSettings?
+    private var writebackTestTask: Task<Void, Never>?
+    private var writebackTestDelivering = false
 
     private lazy var preferences = PreferencesModel(settings: storage.load())
     private lazy var coordinator = SessionCoordinator(
@@ -74,13 +76,14 @@ import SwiftUI
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
         meterTimer?.invalidate()
+        writebackTestTask?.cancel()
         hotkey.stop()
         coordinator.cancel()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Let an in-flight paste finish its clipboard restoration.
-        coordinator.snapshot.phase == .delivering ? .terminateCancel : .terminateNow
+        coordinator.snapshot.phase == .delivering || writebackTestDelivering ? .terminateCancel : .terminateNow
     }
 
     private func bindPreferences() {
@@ -118,6 +121,7 @@ import SwiftUI
         }
         preferences.onRequestMicrophone = { [weak self] in self?.requestMicrophone() }
         preferences.onRequestAccessibility = { [weak self] in self?.requestAccessibility() }
+        preferences.onTestWriteback = { [weak self] in self?.testWriteback() }
         preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
         preferences.onSetLoginEnabled = { [weak self] in self?.setLoginEnabled($0) }
         preferences.onDeleteHistory = { [weak self] id in
@@ -220,6 +224,7 @@ import SwiftUI
     @objc private func toggleRecording() { performToggle(mode: nil) }
 
     private func performToggle(mode: DictationMode?) {
+        guard writebackTestTask == nil else { return }
         if coordinator.snapshot.phase == .recording {
             coordinator.toggle(settings: preferences.settings)
             return
@@ -259,6 +264,54 @@ import SwiftUI
             refreshPermissions()
             if !allowed {
                 openSystemSettings("Privacy_Microphone")
+            }
+        }
+    }
+
+    private func testWriteback() {
+        let language = preferences.settings.interfaceLanguage
+        if let writebackTestTask {
+            if !writebackTestDelivering { writebackTestTask.cancel() }
+            return
+        }
+        guard MacHotkeyMonitor.isTrusted else { return }
+        switch coordinator.snapshot.phase {
+        case .recording, .processing, .delivering:
+            preferences.writebackTestMessage = language.text("请先结束当前听写。", "Finish the current dictation first.")
+            return
+        default: break
+        }
+
+        let sample = language.text("Voice Draft 写回测试。", "Voice Draft writeback test.")
+        preferences.writebackTestRunning = true
+        preferences.writebackTestMessage = language.text(
+            "请在 6 秒内切到测试编辑器并放好光标。将尝试插入「\(sample)」",
+            "Place the cursor in your test editor within 6 seconds. The app will try to insert “\(sample)”"
+        )
+        writebackTestTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                preferences.writebackTestRunning = false
+                writebackTestDelivering = false
+                writebackTestTask = nil
+            }
+            do { try await Task.sleep(for: .seconds(6)) } catch {
+                preferences.writebackTestMessage = language.text("测试已取消。", "Test canceled.")
+                return
+            }
+            let target = MacTextTargeting()
+            guard let anchor = target.capture(includeSelection: false), anchor.isEditable else {
+                preferences.writebackTestMessage = language.text("未找到可写入的输入框。", "No editable field was found.")
+                return
+            }
+            writebackTestDelivering = true
+            switch await target.deliver(sample, to: anchor, replaceSelection: false) {
+            case .inserted:
+                preferences.writebackTestMessage = language.text("测试文字已写入。", "The test text was inserted.")
+            case .previewRequired:
+                preferences.writebackTestMessage = language.text("目标已改变或无法写入。", "The target changed or could not be edited.")
+            case .unknown:
+                preferences.writebackTestMessage = language.text("请查看目标输入框里的测试结果。", "Check the target field for the test text.")
             }
         }
     }

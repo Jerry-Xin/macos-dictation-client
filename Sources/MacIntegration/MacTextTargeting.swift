@@ -2,11 +2,13 @@ import AppKit
 import ApplicationServices
 import Carbon
 import DictationContracts
+import OSLog
 
 @MainActor
 public final class MacTextTargeting: TextTargeting {
     private let maximumSelectionLength = 4_000
     private let observationLength = 48
+    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "writeback")
     private var snapshot: Snapshot?
     private var delivering = false
 
@@ -25,11 +27,17 @@ public final class MacTextTargeting: TextTargeting {
             isEditable: false,
             isProtected: secured
         )
-        guard !secured, AXIsProcessTrusted(), let focus = focusedField(in: application) else {
+        guard !secured, AXIsProcessTrusted() else {
+            logger.notice("capture skipped: permission or protected input")
+            return unidentified
+        }
+        guard let focus = focusedField(in: application) else {
+            logger.notice("capture skipped: focused field or window unavailable")
             return unidentified
         }
 
         if isSecureField(focus.field) {
+            logger.notice("capture skipped: protected field")
             return FocusAnchor(appName: appName, bundleIdentifier: bundle, isEditable: false, isProtected: true)
         }
         guard
@@ -37,17 +45,25 @@ public final class MacTextTargeting: TextTargeting {
             !Self.isTerminal(bundle),
             isEditable(focus.field),
             let selection = selectionRange(in: focus.field)
-        else { return unidentified }
+        else {
+            logger.notice("capture skipped: editable field or caret unavailable")
+            return unidentified
+        }
 
         guard let state = fieldState(in: focus.field, selection: selection, includeSelection: includeSelection)
-        else { return unidentified }
+        else {
+            logger.notice("capture skipped: field offsets unavailable")
+            return unidentified
+        }
         let anchor = FocusAnchor(
             appName: appName,
             bundleIdentifier: bundle,
             isEditable: true,
             selectedText: state.selectionText
         )
-        snapshot = Snapshot(id: anchor.id, focus: focus, state: state)
+        let web = prefersWebPaste(bundleIdentifier: bundle, hasWebAreaAncestor: hasWebAreaAncestor(of: focus))
+        snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web)
+        logger.info("capture ready: web=\(web, privacy: .public)")
         return anchor
     }
 
@@ -78,16 +94,15 @@ public final class MacTextTargeting: TextTargeting {
         }
 
         guard let focus = validatedFocus(target, includeSelection: replaceSelection) else { return .previewRequired }
-        if target.state.hasReadableContext, isSettable(kAXSelectedTextAttribute, in: focus.field) {
+        if !target.web, target.state.hasReadableContext, isSettable(kAXSelectedTextAttribute, in: focus.field) {
             guard
                 let current = validatedFocus(target, includeSelection: replaceSelection),
                 !Task.isCancelled
             else { return .previewRequired }
             let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, text as CFString)
+            logger.info("dispatch: selected-text status=\(status.rawValue, privacy: .public)")
             if status == .success {
-                if confirmInsertion(text, into: target, maySelectInsertedText: true) { return .inserted }
-                await waitForDelivery(milliseconds: 120)
-                return confirmInsertion(text, into: target, maySelectInsertedText: true) ? .inserted : .unknown
+                return await observeDelivery(text, target: target, transport: .selectedText)
             }
             guard canUsePasteAfterSelectedTextError(status) else { return .unknown }
         }
@@ -96,20 +111,22 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func paste(_ text: String, into target: Snapshot, replaceSelection: Bool) async -> DeliveryResult {
-        guard
-            !Task.isCancelled,
-            CGPreflightPostEventAccess(),
-            let keyCode = PasteShortcut.currentKeyCode(),
-            let events = makePasteEvents(keyCode: keyCode)
-        else { return .previewRequired }
+        let menuItem = target.web ? pasteMenuItem(pid: target.focus.pid) : nil
+        if target.web, menuItem == nil { logger.info("prepare: standard Paste menu item unavailable") }
+        if menuItem == nil, target.web {
+            for _ in 0..<8 {
+                if Task.isCancelled || !physicalPasteModifiersHeld() { break }
+                await waitForDelivery(milliseconds: 25)
+            }
+        }
 
         let pasteboard = NSPasteboard.general
-        guard
-            let saved = ClipboardSnapshot.capture(pasteboard),
-            validatedFocus(target, includeSelection: replaceSelection) != nil,
-            !Task.isCancelled,
-            pasteboard.changeCount == saved.changeCount
-        else { return .previewRequired }
+        guard let saved = ClipboardSnapshot.capture(pasteboard) else {
+            logger.notice("prepare skipped: clipboard snapshot unavailable")
+            return .previewRequired
+        }
+        guard canDispatchPaste(to: target, replaceSelection: replaceSelection, clipboard: pasteboard,
+                               ownedCount: saved.changeCount) else { return .previewRequired }
 
         let pending = NSPasteboardItem()
         guard pending.setString(text, forType: .string) else { return .previewRequired }
@@ -122,22 +139,63 @@ public final class MacTextTargeting: TextTargeting {
 
         let ownedCount = pasteboard.changeCount
         defer { saved.restore(on: pasteboard, ifUnchanged: ownedCount) }
+
+        if let menuItem, attribute(kAXEnabledAttribute, in: menuItem) as? Bool == true {
+            guard canDispatchPaste(to: target, replaceSelection: replaceSelection, clipboard: pasteboard,
+                                   ownedCount: ownedCount) else { return .previewRequired }
+            let status = AXUIElementPerformAction(menuItem, kAXPressAction as CFString)
+            logger.info("dispatch: menu status=\(status.rawValue, privacy: .public)")
+            if status == .success { return await observeDelivery(text, target: target, transport: .menu) }
+            guard canUseKeyPasteAfterMenuError(status) else { return .unknown }
+        }
+
         guard
-            PasteShortcut.currentKeyCode() == keyCode,
-            validatedFocus(target, includeSelection: replaceSelection) != nil,
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid,
-            !IsSecureEventInputEnabled(),
-            !Task.isCancelled,
-            pasteboard.changeCount == ownedCount
-        else { return .previewRequired }
+            CGPreflightPostEventAccess(),
+            !target.web || !physicalPasteModifiersHeld(),
+            let keyCode = PasteShortcut.currentKeyCode(),
+            let events = makePasteEvents(keyCode: keyCode)
+        else {
+            logger.notice("dispatch skipped: key injection unavailable")
+            return .previewRequired
+        }
+        guard canDispatchPaste(to: target, replaceSelection: replaceSelection, clipboard: pasteboard,
+                               ownedCount: ownedCount) else { return .previewRequired }
 
         events.down.postToPid(target.focus.pid)
         events.up.postToPid(target.focus.pid)
+        logger.info("dispatch: processKey")
+        return await observeDelivery(text, target: target, transport: .processKey)
+    }
 
-        // The target reads the pasteboard asynchronously. Preserve the data even if
-        // the calling task is canceled after the events have already been sent.
-        await waitForDelivery(milliseconds: 450)
-        return confirmInsertion(text, into: target, maySelectInsertedText: false) ? .inserted : .unknown
+    private func canDispatchPaste(
+        to target: Snapshot, replaceSelection: Bool, clipboard: NSPasteboard, ownedCount: Int
+    ) -> Bool {
+        guard validatedFocus(target, includeSelection: replaceSelection) != nil else { return false }
+        guard
+            !Task.isCancelled,
+            clipboard.changeCount == ownedCount,
+            !IsSecureEventInputEnabled(),
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid
+        else {
+            logger.notice("dispatch skipped: foreground, secure input, clipboard, or cancellation changed")
+            return false
+        }
+        return true
+    }
+
+    private func observeDelivery(_ text: String, target: Snapshot, transport: WritebackTransport) async -> DeliveryResult {
+        // A browser may consume the clipboard on a later run-loop turn. Keep it until
+        // confirmed or until the bounded observation window ends, even if canceled.
+        let intervals = transport == .selectedText ? [0, 120] : target.web ? [180, 250, 400] : [450]
+        for interval in intervals {
+            if interval > 0 { await waitForDelivery(milliseconds: interval) }
+            if confirmInsertion(text, into: target, maySelectInsertedText: transport == .selectedText) {
+                logger.info("confirm: \(transport.rawValue, privacy: .public) verified")
+                return .inserted
+            }
+        }
+        logger.notice("confirm: \(transport.rawValue, privacy: .public) unknown")
+        return .unknown
     }
 
     private func waitForDelivery(milliseconds: Int) async {
@@ -156,6 +214,7 @@ public final class MacTextTargeting: TextTargeting {
         let id: UUID
         let focus: Focus
         let state: FieldState
+        let web: Bool
     }
 
     private struct Focus {
@@ -192,15 +251,28 @@ public final class MacTextTargeting: TextTargeting {
             AXIsProcessTrusted(),
             !IsSecureEventInputEnabled(),
             let application = NSWorkspace.shared.frontmostApplication,
-            application.processIdentifier == target.focus.pid,
+            application.processIdentifier == target.focus.pid
+        else {
+            logger.notice("validation failed: permission, secure input, or frontmost application changed")
+            return nil
+        }
+        guard
             let current = focusedField(in: application),
             target.focus.matches(current),
             !isSecureField(current.field),
-            isEditable(current.field),
+            isEditable(current.field)
+        else {
+            logger.notice("validation failed: focused window or editable field changed")
+            return nil
+        }
+        guard
             let range = selectionRange(in: current.field),
             let state = fieldState(in: current.field, selection: range, includeSelection: includeSelection),
             target.state.matches(state)
-        else { return nil }
+        else {
+            logger.notice("validation failed: caret or field state changed")
+            return nil
+        }
         return current
     }
 
@@ -215,7 +287,10 @@ public final class MacTextTargeting: TextTargeting {
             let selection = selectionRange(in: current.field)
         else { return false }
 
-        let length = text.utf16.count
+        // Web editors normalize line endings on paste. Native controls continue
+        // to be verified against the exact supplied text and UTF-16 offsets.
+        let expected = target.web ? normalizeWebLineEndings(text) : text
+        let length = expected.utf16.count
         let original = target.state
         let start = original.selection.location
         guard
@@ -239,7 +314,7 @@ public final class MacTextTargeting: TextTargeting {
            readText(in: current.field, range: CFRange(location: start + length, length: after.utf16.count), info: info) != after {
             return false
         }
-        return readText(in: current.field, range: CFRange(location: start, length: length), info: info) == text
+        return readText(in: current.field, range: CFRange(location: start, length: length), info: info) == expected
     }
 
     private func focusedField(in application: NSRunningApplication) -> Focus? {
@@ -255,6 +330,94 @@ public final class MacTextTargeting: TextTargeting {
             ?? element(kAXFocusedWindowAttribute, in: applicationElement)
         else { return nil }
         return Focus(pid: pid, field: field, window: window)
+    }
+
+    private func hasWebAreaAncestor(of focus: Focus) -> Bool {
+        var current = focus.field
+        for _ in 0..<12 {
+            guard let parent = element(kAXParentAttribute, in: current),
+                  !CFEqual(current, parent), !CFEqual(parent, focus.window) else { return false }
+            if attribute(kAXRoleAttribute, in: parent) as? String == "AXWebArea" { return true }
+            current = parent
+        }
+        return false
+    }
+
+    private func pasteMenuItem(pid: pid_t) -> AXUIElement? {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.12)
+        guard let bar = element(kAXMenuBarAttribute, in: application) else { return nil }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(300)
+        let menus = children(of: bar, limit: 16)
+        var remaining: [AXUIElement] = []
+
+        for menu in menus where clock.now < deadline {
+            let title = attribute(kAXTitleAttribute, in: menu) as? String
+            if ["Edit", "编辑", "編輯"].contains(title) {
+                return pasteMenuItem(in: menu, pid: pid, requireCutAndCopy: false, before: deadline)
+            }
+            remaining.append(menu)
+        }
+
+        var result: AXUIElement?
+        for menu in remaining {
+            guard clock.now < deadline else { return nil }
+            if let candidate = pasteMenuItem(in: menu, pid: pid, requireCutAndCopy: true, before: deadline) {
+                guard result == nil else { return nil }
+                result = candidate
+            }
+        }
+        return result
+    }
+
+    private func pasteMenuItem(
+        in menuBarItem: AXUIElement, pid: pid_t, requireCutAndCopy: Bool, before deadline: ContinuousClock.Instant
+    ) -> AXUIElement? {
+        let clock = ContinuousClock()
+        guard let menu = children(of: menuBarItem, limit: 2).first(where: {
+            attribute(kAXRoleAttribute, in: $0) as? String == kAXMenuRole
+        }) else { return nil }
+
+        var cut = false
+        var copy = false
+        var paste: AXUIElement?
+        for item in children(of: menu, limit: 32) {
+            guard clock.now < deadline else { return nil }
+            guard let character = attribute(kAXMenuItemCmdCharAttribute, in: item) as? String,
+                  let shortcut = standardEditShortcut(character,
+                      modifiers: attribute(kAXMenuItemCmdModifiersAttribute, in: item) as? Int)
+            else { continue }
+            switch shortcut {
+            case .cut: cut = true
+            case .copy: copy = true
+            case .paste:
+                guard attribute(kAXRoleAttribute, in: item) as? String == kAXMenuItemRole else { continue }
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(item, &owner) == .success, owner == pid, paste == nil, isLeafMenuItem(item)
+                else { return nil }
+                paste = item
+            }
+        }
+        return !requireCutAndCopy || (cut && copy) ? paste : nil
+    }
+
+    private func isLeafMenuItem(_ item: AXUIElement) -> Bool {
+        var count: CFIndex = 0
+        let status = AXUIElementGetAttributeValueCount(item, kAXChildrenAttribute as CFString, &count)
+        return (status == .success && count == 0) || status == .attributeUnsupported || status == .noValue
+    }
+
+    private func children(of element: AXUIElement, limit: Int) -> [AXUIElement] {
+        var children: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit, &children) == .success
+        else { return [] }
+        return children as? [AXUIElement] ?? []
+    }
+
+    private func physicalPasteModifiersHeld() -> Bool {
+        let mask: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
+        return !CGEventSource.flagsState(.hidSystemState).intersection(mask).isEmpty
     }
 
     private func isEditable(_ field: AXUIElement) -> Bool {
@@ -384,6 +547,8 @@ public final class MacTextTargeting: TextTargeting {
         else { return nil }
         down.flags = .maskCommand
         up.flags = .maskCommand
+        WritebackEvent.markPaste(down)
+        WritebackEvent.markPaste(up)
         return (down, up)
     }
 
@@ -402,6 +567,50 @@ public final class MacTextTargeting: TextTargeting {
             || identifier.hasPrefix("com.1password.") || identifier.hasPrefix("com.agilebits.")
             || identifier.hasPrefix("com.bitwarden.")
     }
+}
+
+private enum WritebackTransport: String {
+    case selectedText, menu, processKey
+}
+
+enum WritebackEvent {
+    private static let marker = Int64.random(in: 1...Int64.max)
+
+    static func markPaste(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: marker)
+    }
+
+    static func isOwnPaste(_ event: CGEvent) -> Bool {
+        event.getIntegerValueField(.eventSourceUserData) == marker
+    }
+}
+
+enum StandardEditShortcut: Equatable {
+    case cut, copy, paste
+}
+
+func standardEditShortcut(_ character: String, modifiers: Int?) -> StandardEditShortcut? {
+    // In AX menu attributes Command is implicit; zero means Command alone.
+    guard modifiers == 0 else { return nil }
+    switch character.lowercased() {
+    case "x": return .cut
+    case "c": return .copy
+    case "v": return .paste
+    default: return nil
+    }
+}
+
+func prefersWebPaste(bundleIdentifier: String?, hasWebAreaAncestor: Bool) -> Bool {
+    // Codex's Chromium composer can be exposed without its renderer ancestors.
+    hasWebAreaAncestor || bundleIdentifier?.lowercased() == "com.openai.codex"
+}
+
+func normalizeWebLineEndings(_ text: String) -> String {
+    text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+}
+
+func canUseKeyPasteAfterMenuError(_ error: AXError) -> Bool {
+    error == .actionUnsupported || error == .notImplemented
 }
 
 func canUsePasteAfterSelectedTextError(_ error: AXError) -> Bool {

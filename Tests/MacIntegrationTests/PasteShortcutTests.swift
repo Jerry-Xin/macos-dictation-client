@@ -45,6 +45,37 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertFalse(matchesInsertedSelection(original, replacing: original, length: 1, maySelectInsertedText: false))
     }
 
+    func testStandardMenuShortcutsMatchCommandAlone() {
+        XCTAssertEqual(standardEditShortcut("V", modifiers: 0), .paste)
+        XCTAssertEqual(standardEditShortcut("x", modifiers: 0), .cut)
+        XCTAssertEqual(standardEditShortcut("c", modifiers: 0), .copy)
+        XCTAssertNil(standardEditShortcut("v", modifiers: 1))
+        XCTAssertNil(standardEditShortcut("v", modifiers: 8))
+        XCTAssertNil(standardEditShortcut("v", modifiers: nil))
+        XCTAssertNil(standardEditShortcut("b", modifiers: 0))
+    }
+
+    func testWebRoutingUsesFieldAncestryAndKnownCodexBundle() {
+        XCTAssertTrue(prefersWebPaste(bundleIdentifier: "com.openai.codex", hasWebAreaAncestor: false))
+        XCTAssertTrue(prefersWebPaste(bundleIdentifier: "com.apple.Safari", hasWebAreaAncestor: true))
+        XCTAssertFalse(prefersWebPaste(bundleIdentifier: "com.apple.Safari", hasWebAreaAncestor: false))
+        XCTAssertFalse(prefersWebPaste(bundleIdentifier: "com.apple.TextEdit", hasWebAreaAncestor: false))
+        XCTAssertFalse(prefersWebPaste(bundleIdentifier: "com.openai.codex-unrelated", hasWebAreaAncestor: false))
+    }
+
+    func testMenuPasteOnlyFallsBackAfterExplicitUnsupportedError() {
+        XCTAssertTrue(canUseKeyPasteAfterMenuError(.actionUnsupported))
+        XCTAssertTrue(canUseKeyPasteAfterMenuError(.notImplemented))
+        XCTAssertFalse(canUseKeyPasteAfterMenuError(.success))
+        XCTAssertFalse(canUseKeyPasteAfterMenuError(.cannotComplete))
+        XCTAssertFalse(canUseKeyPasteAfterMenuError(.failure))
+        XCTAssertFalse(canUseKeyPasteAfterMenuError(.invalidUIElement))
+    }
+
+    func testWebPasteVerificationNormalizesLineEndings() {
+        XCTAssertEqual(normalizeWebLineEndings("一\r\n🌱\r三\n四"), "一\n🌱\n三\n四")
+    }
+
     private func layoutData(id: String) throws -> CFData {
         let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
         let sources = TISCreateInputSourceList(filter, true).takeRetainedValue() as NSArray

@@ -218,6 +218,14 @@ import SwiftUI
             if !model.accessibilityAllowed {
                 Text(l.text("允许 Voice Draft 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow Voice Draft in Accessibility to use global shortcuts and insert text in other apps."))
                     .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Button(
+                    model.writebackTestRunning ? l.text("取消写回测试", "Cancel Writeback Test") : l.text("测试写回", "Test Writeback"),
+                    action: model.onTestWriteback
+                )
+                if let message = model.writebackTestMessage {
+                    Text(message).font(.callout).foregroundStyle(.secondary)
+                }
             }
         }
         Section(l.text("个人文风", "Writing Style")) {

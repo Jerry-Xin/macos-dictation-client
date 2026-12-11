@@ -295,6 +295,7 @@ public final class MacHotkeyMonitor {
             if let tap, Self.isTrusted { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass
         }
+        if WritebackEvent.isOwnPaste(event) { return pass }
         guard let key = UInt16(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return pass }
         if IsSecureEventInputEnabled() {
             resetEventState()

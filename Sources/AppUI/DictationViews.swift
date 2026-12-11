@@ -7,6 +7,8 @@ import SwiftUI
     }
     @Published public var microphoneAllowed = false
     @Published public var accessibilityAllowed = false
+    @Published public var writebackTestMessage: String?
+    @Published public var writebackTestRunning = false
     @Published public var configuredProviders = Set<ProviderID>()
     @Published public var credentialMessage: String?
 
@@ -25,6 +27,7 @@ import SwiftUI
     public var onRemoveKey: (ProviderID) -> Void = { _ in }
     public var onRequestMicrophone: () -> Void = {}
     public var onRequestAccessibility: () -> Void = {}
+    public var onTestWriteback: () -> Void = {}
     public var onSettingsChange: (DictationSettings) -> Void = { _ in }
 
     public init(settings: DictationSettings) {
