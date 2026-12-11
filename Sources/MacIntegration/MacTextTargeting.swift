@@ -323,7 +323,7 @@ public final class MacTextTargeting: TextTargeting {
             CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true,
             !isSecureField(target.focus.field),
             writebackCapability(of: target.focus.field, web: target.web) != .denied,
-            let contents = boundedEditorContents(in: target.focus.field)
+            let contents = boundedEditorContents(in: target.focus.field, readWebChildren: target.web)
         else { return nil }
         return target.web ? normalizeWebLineEndings(contents) : contents
     }
@@ -799,10 +799,10 @@ public final class MacTextTargeting: TextTargeting {
         return bytes == Data(bytes: endBytes, count: length) ? bytes : nil
     }
 
-    private func boundedEditorContents(in field: AXUIElement) -> String? {
+    private func boundedEditorContents(in field: AXUIElement, readWebChildren: Bool = false) -> String? {
         let value = shortValue(in: field)
         let count = attribute(kAXNumberOfCharactersAttribute, in: field) as? Int
-        if let value, count == value.length || (count == nil && value.length > 0) { return value as String }
+        if let value, value.length > 0, count == value.length || count == nil { return value as String }
         if let count, count > 0 {
             guard count <= maximumSelectionLength else { return nil }
             let info = FieldText(count: count, shortValue: value)
@@ -824,10 +824,46 @@ public final class MacTextTargeting: TextTargeting {
               (0...maximumSelectionLength).contains(count),
               let text = parameterizedAttribute("AXStringForTextMarkerRange", in: field, parameter: range) as? String,
               text.utf16.count == count else {
+            if readWebChildren, let text = editorChildText(in: field) { return text }
             if let value, value.length > 0 { return value as String }
             return count == 0 || (count == nil && value?.length == 0) ? "" : nil
         }
+        if text.isEmpty, readWebChildren, let childText = editorChildText(in: field) { return childText }
         return text
+    }
+
+    private func editorChildText(in field: AXUIElement) -> String? {
+        // A renderer may expose the draft as text nodes beneath the editor
+        // while leaving the editor's own AXValue empty. Keep the read strictly
+        // inside the captured editor and stop at any nested control.
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.08
+        var count = 0
+        var text = ""
+        func visit(_ parent: AXUIElement) -> Bool {
+            var childCount: CFIndex = 0
+            guard AXUIElementGetAttributeValueCount(parent, kAXChildrenAttribute as CFString, &childCount) == .success,
+                  childCount >= 0, childCount <= 32 - count else { return false }
+            if childCount == 0 { return true }
+            let nodes = children(of: parent, limit: childCount)
+            guard nodes.count == childCount else { return false }
+            for child in nodes {
+                count += 1
+                guard count <= 32, ProcessInfo.processInfo.systemUptime <= deadline,
+                      let role = attribute(kAXRoleAttribute, in: child) as? String else { return false }
+                switch role {
+                case kAXStaticTextRole, "AXInlineTextBox":
+                    guard let value = shortValue(in: child), text.utf16.count + value.length <= maximumSelectionLength
+                    else { return false }
+                    text += value as String
+                case kAXGroupRole, "AXParagraph":
+                    guard !isSecureField(child), visit(child) else { return false }
+                default:
+                    return false
+                }
+            }
+            return true
+        }
+        return visit(field) && !text.isEmpty ? text : nil
     }
 
     private func parameterizedAttribute(_ name: String, in field: AXUIElement, parameter: CFTypeRef) -> CFTypeRef? {

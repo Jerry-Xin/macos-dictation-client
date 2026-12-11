@@ -17,6 +17,19 @@ final class DictionaryCorrectionTests: XCTestCase {
         XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "请打开Cloud。", edited: "请打开Claude。"), "Claude")
     }
 
+    func testKeepsTheWholeChineseNameWhenSegmentationChanges() {
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "周梦琳", edited: "周梦林"), "周梦林")
+        XCTAssertEqual(
+            DictionaryCorrection.learnedTerm(
+                original: "我同事的名字叫周梦琳。",
+                edited: "我同事的名字叫周梦林。"
+            ), "周梦林"
+        )
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "姓名： 王晓琳。", edited: "姓名： 王晓林。"), "王晓林")
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "朋友的名字叫周梦琳。", edited: "同事的名字叫周梦林。"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "名字叫周梦琳。", edited: "名字叫周梦林！"))
+    }
+
     func testRejectsOtherChangesInTheSameEdit() {
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Try Claude."))
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude!"))

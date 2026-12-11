@@ -50,13 +50,18 @@ struct DictatedCorrectionSpan {
         return String(decoding: contents, as: UTF16.self)
     }
 
-    func matchesDelayedBaseline(_ draft: String, mayContainCaseEdit: Bool) -> Bool {
+    func matchesDelayedBaseline(_ draft: String, mayContainUserEdit: Bool) -> Bool {
         guard let edited = editedText(in: draft) else { return false }
         if edited == insertedText { return true }
-        // A case-only correction may arrive before the AX renderer exposes the original paste.
-        return mayContainCaseEdit
-            && edited.lowercased() == insertedText.lowercased()
-            && DictionaryCorrection.learnedTerm(original: insertedText, edited: edited) != nil
+        // An edit can arrive before the AX renderer exposes the original paste.
+        // Require independent evidence from the same draft around the edited term.
+        guard mayContainUserEdit,
+              DictionaryCorrection.learnedTerm(original: insertedText, edited: edited) != nil else { return false }
+        if edited.lowercased() == insertedText.lowercased() { return true }
+        let head = zip(insertedText, edited).prefix { $0 == $1 }.count
+        let tail = zip(insertedText.dropFirst(head).reversed(), edited.dropFirst(head).reversed())
+            .prefix { $0 == $1 }.count
+        return head + tail >= 10
     }
 }
 
@@ -124,6 +129,7 @@ final class MacCorrectionObservation {
     private let anchorID: String
     private let expiry: TimeInterval
     private var baselineDeadline: TimeInterval?
+    private var sawNonemptyDraft = false
     private var monitor: Any?
     private var activationObserver: NSObjectProtocol?
     private var timer: Timer?
@@ -225,15 +231,18 @@ final class MacCorrectionObservation {
 
         if let deadline = baselineDeadline {
             if now > deadline {
-                stop(reason: "acknowledged paste readback unavailable")
-            } else if readPageState(false).sameWindow,
-                      let contents = readDraft(nil),
-                      span.matchesDelayedBaseline(contents, mayContainCaseEdit: lastEditInputAt > 0),
-                      let edited = span.editedText(in: contents) {
-                baselineDeadline = nil
-                observedText = edited
-                if edited != span.insertedText { changedAt = now }
-                logger.notice("acknowledged paste readback verified anchor=\(self.anchorID, privacy: .public)")
+                stop(reason: sawNonemptyDraft ? "paste readback did not match dictated span" : "original editor reported no readable draft")
+            } else if !readPageState(false).sameWindow {
+                stop(reason: "paste readback window changed")
+            } else if let contents = readDraft(nil), !contents.isEmpty {
+                sawNonemptyDraft = true
+                if span.matchesDelayedBaseline(contents, mayContainUserEdit: lastEditInputAt > 0),
+                   let edited = span.editedText(in: contents) {
+                    baselineDeadline = nil
+                    observedText = edited
+                    if edited != span.insertedText { changedAt = now }
+                    logger.notice("acknowledged paste readback verified anchor=\(self.anchorID, privacy: .public)")
+                }
             }
             return
         }
@@ -305,7 +314,7 @@ final class MacCorrectionObservation {
                 let contents = readDraft(button.element)
                 if baselineDeadline != nil {
                     guard let contents,
-                          span.matchesDelayedBaseline(contents, mayContainCaseEdit: lastEditInputAt > 0) else {
+                          span.matchesDelayedBaseline(contents, mayContainUserEdit: lastEditInputAt > 0) else {
                         stop(reason: "submit control clicked before paste readback")
                         return
                     }

@@ -29,13 +29,22 @@ final class CorrectionObservationTests: XCTestCase {
         let span = try XCTUnwrap(DictatedCorrectionSpan(
             inserting: "用 Octo ", into: original, at: prefix.utf16.count
         ))
-        XCTAssertTrue(span.matchesDelayedBaseline("准备用 Octo 提交。", mayContainCaseEdit: false))
-        XCTAssertTrue(span.matchesDelayedBaseline("准备用 OCTO 提交。", mayContainCaseEdit: true))
-        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OCTO 提交。", mayContainCaseEdit: false))
-        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OTHER 提交。", mayContainCaseEdit: true))
-        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OCTO 提交了。", mayContainCaseEdit: true))
-        XCTAssertFalse(span.matchesDelayedBaseline(original, mayContainCaseEdit: true))
+        XCTAssertTrue(span.matchesDelayedBaseline("准备用 Octo 提交。", mayContainUserEdit: false))
+        XCTAssertTrue(span.matchesDelayedBaseline("准备用 OCTO 提交。", mayContainUserEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OCTO 提交。", mayContainUserEdit: false))
+        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OTHER 提交。", mayContainUserEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OCTO 提交了。", mayContainUserEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline(original, mayContainUserEdit: true))
         XCTAssertNil(DictatedCorrectionSpan(inserting: "Octo", into: "😀", at: 1))
+    }
+
+    func testDelayedPasteAcceptsANameCorrectionWithAnUnchangedSurroundingSentence() throws {
+        let span = try XCTUnwrap(DictatedCorrectionSpan(
+            inserting: "我新来的同事，她的名字叫周梦琳。", into: "", at: 0
+        ))
+        XCTAssertTrue(span.matchesDelayedBaseline("我新来的同事，她的名字叫周梦林。", mayContainUserEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline("我新来的同事，她的名字叫周梦林。", mayContainUserEdit: false))
+        XCTAssertFalse(span.matchesDelayedBaseline("她的名字叫周梦林。", mayContainUserEdit: true))
     }
 
     func testSearchProofRequiresANewMatchingQueryOnTheSameOrigin() throws {

@@ -1,9 +1,16 @@
+import Foundation
 import NaturalLanguage
 
 public enum DictionaryCorrection {
-    /// Returns the new term when the edit replaces exactly one word.
+    private static let namedPerson = try! NSRegularExpression(
+        pattern: #"(?:名字(?:叫|是)|姓名(?:叫|是)?[：:]?|名叫|全名(?:叫|是))[\p{Zs}]*([\p{Unified_Ideograph}]{2,4})(?=[\p{Zs}]*(?:$|[\p{P}\r\n]))"#
+    )
+    private static let standaloneHan = try! NSRegularExpression(pattern: #"\A[\p{Unified_Ideograph}]{2,4}\z"#)
+
+    /// Returns the new term when the edit corrects one word or a short Chinese name.
     public static func learnedTerm(original: String, edited: String) -> String? {
         guard !original.isEmpty, !edited.isEmpty, original != edited else { return nil }
+        if let name = chineseNameCorrection(original: original, edited: edited) { return name }
         let originalWords = wordRanges(in: original)
         let editedWords = wordRanges(in: edited)
         guard originalWords.count == editedWords.count else { return nil }
@@ -27,6 +34,34 @@ public enum DictionaryCorrection {
 
         guard original[originalEnd...] == edited[editedEnd...] else { return nil }
         return correction
+    }
+
+    private static func chineseNameCorrection(original: String, edited: String) -> String? {
+        let oldRange = NSRange(original.startIndex..., in: original)
+        let newRange = NSRange(edited.startIndex..., in: edited)
+        if standaloneHan.firstMatch(in: original, range: oldRange) != nil,
+           standaloneHan.firstMatch(in: edited, range: newRange) != nil,
+           differsByOneCharacter(original[...], edited[...]) {
+            return edited
+        }
+
+        let oldNames = namedPerson.matches(in: original, range: oldRange)
+        let newNames = namedPerson.matches(in: edited, range: newRange)
+        guard oldNames.count == newNames.count else { return nil }
+        for (oldMatch, newMatch) in zip(oldNames, newNames) {
+            guard let oldName = Range(oldMatch.range(at: 1), in: original),
+                  let newName = Range(newMatch.range(at: 1), in: edited),
+                  original[..<oldName.lowerBound] == edited[..<newName.lowerBound],
+                  original[oldName.upperBound...] == edited[newName.upperBound...],
+                  differsByOneCharacter(original[oldName], edited[newName])
+            else { continue }
+            return String(edited[newName])
+        }
+        return nil
+    }
+
+    private static func differsByOneCharacter(_ original: Substring, _ edited: Substring) -> Bool {
+        original.count == edited.count && zip(original, edited).filter { $0 != $1 }.count == 1
     }
 
     private static func wordRanges(in text: String) -> [Range<String.Index>] {
