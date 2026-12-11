@@ -202,6 +202,10 @@ import Foundation
         switch delivery {
         case .inserted:
             snapshot = SessionSnapshot(message: replacing ? language.text("已替换原选区", "Selection replaced") : language.text("已粘贴", "Pasted"), result: text)
+        case .pasteRequested:
+            snapshot = SessionSnapshot(
+                message: language.text("已发出粘贴指令", "Paste requested"), result: text
+            )
         case .previewRequired:
             let needsAccessibility = !accessibilityAllowed()
             let message = needsAccessibility

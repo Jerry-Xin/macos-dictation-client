@@ -94,7 +94,10 @@ public struct ProviderRequest: Sendable {
 }
 
 public enum DeliveryResult: Equatable, Sendable {
-    case inserted, previewRequired, unknown
+    case inserted
+    // The target's Paste menu accepted the action, but its text could not be read back.
+    case pasteRequested
+    case previewRequired, unknown
 }
 
 @MainActor public protocol AudioRecorder: AnyObject {

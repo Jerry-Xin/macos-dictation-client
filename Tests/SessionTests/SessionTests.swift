@@ -75,6 +75,22 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.deliveries.first?.1, false)
     }
 
+    @MainActor func testAcknowledgedPasteClosesPanelWhileKeepingLastResult() async {
+        let target = TargetDouble()
+        target.result = .pasteRequested
+        let session = makeSession(RecorderDouble(), target, ProviderDouble { _ in "测试成稿" })
+        var history = [HistoryEntry]()
+        session.onResult = { history.append($0) }
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        await waitUntil { session.snapshot.phase == .idle }
+
+        XCTAssertEqual(target.deliveries.map { $0.0 }, ["测试成稿"])
+        XCTAssertEqual(session.snapshot.result, "测试成稿")
+        XCTAssertEqual(session.snapshot.message, "已发出粘贴指令")
+        XCTAssertEqual(history.map(\.text), ["测试成稿"])
+    }
+
     @MainActor func testRetryRetainsAudioAndInsertsOnlyAfterSuccess() async {
         let recorder = RecorderDouble()
         let target = TargetDouble()

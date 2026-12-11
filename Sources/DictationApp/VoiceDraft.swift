@@ -315,6 +315,8 @@ import SwiftUI
             switch await target.deliver(sample, to: anchor, replaceSelection: false) {
             case .inserted:
                 preferences.writebackTestMessage = language.text("测试文字已写入。", "The test text was inserted.")
+            case .pasteRequested:
+                preferences.writebackTestMessage = language.text("已发出粘贴指令，请查看测试输入框。", "Paste requested. Check the test field.")
             case .previewRequired:
                 preferences.writebackTestMessage = language.text("目标已改变或无法写入。", "The target changed or could not be edited.")
             case .unknown:

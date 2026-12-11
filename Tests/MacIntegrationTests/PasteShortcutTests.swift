@@ -99,6 +99,15 @@ final class PasteShortcutTests: XCTestCase {
                                              collapsedMarker: nil))
     }
 
+    func testWebReceiptCanConfirmTextWhenCaretReadbackIsStale() {
+        let caret = CFRange(location: "左🙂".utf16.count, length: 0)
+        XCTAssertTrue(confirmsWebReplacement("中文\n", before: "左🙂右", after: "左🙂中文\r\n右", in: caret))
+        XCTAssertFalse(confirmsWebReplacement("中文", before: "左🙂右", after: "左🙂右中文", in: caret))
+        XCTAssertFalse(confirmsWebReplacement("中文", before: "左🙂右", after: "左🙂中文中文右", in: caret))
+        XCTAssertFalse(confirmsWebReplacement("右", before: "左🙂右", after: "左🙂右",
+                                             in: CFRange(location: caret.location, length: 1)))
+    }
+
     func testMarkerOnlyReceiptRequiresOneExactInsertionAndPreservesExistingText() {
         XCTAssertTrue(confirmsOnlyInsertion("说🌱", before: "", after: "说🌱"))
         XCTAssertTrue(confirmsOnlyInsertion("说🌱", before: "left right", after: "left 说🌱right"))
