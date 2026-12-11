@@ -234,7 +234,6 @@ extension HistoryRetention {
 struct BorderedEntry: View {
     let prompt: String
     @Binding var text: String
-    var secure = false
     var symbol: String?
     @FocusState private var focused: Bool
 
@@ -243,12 +242,9 @@ struct BorderedEntry: View {
             if let symbol {
                 Image(systemName: symbol).foregroundStyle(.secondary).accessibilityHidden(true)
             }
-            Group {
-                if secure { SecureField(prompt, text: $text) }
-                else { TextField(prompt, text: $text) }
-            }
-            .textFieldStyle(.plain)
-            .focused($focused)
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .focused($focused)
         }
         .padding(.horizontal, 10)
         .frame(height: 34)

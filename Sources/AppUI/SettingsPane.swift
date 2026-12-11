@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor struct SettingsPane: View {
     @ObservedObject var model: PreferencesModel
     @State private var key = ""
+    @State private var clipboardMessage: String?
     @State private var confirmKeyRemoval = false
     @State private var targetToAdd = ""
 
@@ -22,9 +23,13 @@ import SwiftUI
             }
         }
         .formStyle(.grouped)
-        .onChange(of: model.settings.provider) { key = ""; model.credentialMessage = nil }
-        .onChange(of: model.page) { key = "" }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in key = "" }
+        .onChange(of: model.settings.provider) {
+            clearKeyDraft()
+            model.credentialMessage = nil
+        }
+        .onChange(of: model.page) { clearKeyDraft() }
+        .onDisappear(perform: clearKeyDraft)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in clearKeyDraft() }
         .confirmationDialog(l.text("移除所选供应商在这台 Mac 上的密钥？", "Remove this provider’s key from this Mac?"), isPresented: $confirmKeyRemoval, titleVisibility: .visible) {
             Button(l.text("移除密钥", "Remove Key"), role: .destructive) { model.onRemoveKey(model.settings.provider) }
             Button(l.text("取消", "Cancel"), role: .cancel) {}
@@ -49,18 +54,25 @@ import SwiftUI
             VStack(alignment: .leading, spacing: 9) {
                 Text(l.text("粘贴 \(model.settings.provider.title) API Key", "Paste your \(model.settings.provider.title) API key"))
                     .font(.headline)
-                BorderedEntry(prompt: model.settings.provider == .openAI ? "sk-…" : l.text("粘贴 Google API Key", "Paste Google API Key"), text: $key, secure: true)
-                    .accessibilityLabel("\(model.settings.provider.title) API Key")
-                    .onSubmit(saveKey)
+                SecureKeyField(
+                    text: $key, label: "\(model.settings.provider.title) API Key",
+                    prompt: model.settings.provider == .openAI ? "sk-…" : l.text("在这里输入或粘贴", "Type or paste here"),
+                    onSubmit: saveKey
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 31)
+                .onChange(of: key) { clipboardMessage = nil }
                 HStack {
                     Button(l.text("保存密钥", "Save Key"), action: saveKey)
                         .buttonStyle(.borderedProminent)
                         .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(l.text("从剪贴板粘贴", "Paste from Clipboard"), action: pasteKey)
+                        .buttonStyle(.bordered)
                     if model.configuredProviders.contains(model.settings.provider) {
                         Button(l.text("移除密钥…", "Remove Key…")) { confirmKeyRemoval = true }
                     }
                 }
-                if let message = model.credentialMessage {
+                if let message = clipboardMessage ?? model.credentialMessage {
                     Text(message).font(.callout).foregroundStyle(.secondary)
                 }
             }
@@ -252,8 +264,24 @@ import SwiftUI
         }
     }
 
+    private func pasteKey() {
+        guard let copied = SecureKeyField.clipboardText(from: .general) else {
+            clipboardMessage = l.text("剪贴板没有文字。请先复制 API Key。", "The clipboard has no text. Copy the API key first.")
+            return
+        }
+        key = copied
+        clipboardMessage = nil
+        model.credentialMessage = nil
+    }
+
     private func saveKey() {
-        if model.onSaveKey(key, model.settings.provider) { key = "" }
+        guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if model.onSaveKey(key, model.settings.provider) { clearKeyDraft() }
+    }
+
+    private func clearKeyDraft() {
+        key = ""
+        clipboardMessage = nil
     }
 
     private func localeName(_ identifier: String) -> String {
