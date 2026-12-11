@@ -160,8 +160,8 @@ import SwiftUI
         }
         if previousSettings?.learnDictionaryCorrections != settings.learnDictionaryCorrections {
             if settings.learnDictionaryCorrections {
-                textTarget.onSubmittedCorrection = { [weak self] original, edited in
-                    self?.learnCorrection(original: original, edited: edited)
+                textTarget.onSubmittedCorrection = { [weak self] original, edited, anchor in
+                    self?.learnCorrection(original: original, edited: edited, anchor: anchor)
                 }
             } else {
                 textTarget.onSubmittedCorrection = nil
@@ -173,25 +173,29 @@ import SwiftUI
         previousSettings = settings
     }
 
-    private func learnCorrection(original: String, edited: String) {
-        guard preferences.settings.learnDictionaryCorrections else { return }
+    private func learnCorrection(original: String, edited: String, anchor: UUID) {
+        let id = anchor.uuidString
+        guard preferences.settings.learnDictionaryCorrections else {
+            dictionaryLogger.notice("correction skipped: disabled anchor=\(id, privacy: .public)")
+            return
+        }
         guard let candidate = DictionaryCorrection.learnedTerm(original: original, edited: edited),
               let term = DictionaryVocabulary.term(candidate) else {
-            dictionaryLogger.notice("correction skipped: no eligible term")
+            dictionaryLogger.notice("correction skipped: no eligible term anchor=\(id, privacy: .public)")
             return
         }
         let vocabulary = preferences.settings.vocabulary
         let key = DictionaryVocabulary.matchKey(term)
         guard !vocabulary.contains(where: { DictionaryVocabulary.term($0).map(DictionaryVocabulary.matchKey) == key }) else {
-            dictionaryLogger.notice("correction skipped: duplicate")
+            dictionaryLogger.notice("correction skipped: duplicate anchor=\(id, privacy: .public)")
             return
         }
         guard vocabulary.count < DictionaryVocabulary.maxTerms else {
-            dictionaryLogger.notice("correction skipped: dictionary full")
+            dictionaryLogger.notice("correction skipped: dictionary full anchor=\(id, privacy: .public)")
             return
         }
         preferences.settings.vocabulary.append(term)
-        dictionaryLogger.notice("correction added count=\(vocabulary.count + 1, privacy: .public)")
+        dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(vocabulary.count + 1, privacy: .public)")
         guard coordinator.snapshot.phase == .idle else { return }
         dismissLearnedTerm()
         learnedTerm = term

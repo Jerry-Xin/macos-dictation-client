@@ -14,7 +14,7 @@ public final class MacTextTargeting: TextTargeting {
     private var correctionObservation: MacCorrectionObservation?
 
     /// Only confirmed ordinary insertions can produce these term candidates.
-    public var onSubmittedCorrection: ((String, String) -> Void)? {
+    public var onSubmittedCorrection: ((String, String, UUID) -> Void)? {
         didSet { if onSubmittedCorrection == nil { stopObservingCorrection() } }
     }
 
@@ -251,7 +251,7 @@ public final class MacTextTargeting: TextTargeting {
         let span: DictatedCorrectionSpan?
         if awaitingPasteReadback {
             span = expectedCorrectionSpan(inserting: inserted, in: target)
-        } else if let baseline = correctionDraft(at: target),
+        } else if let baseline = correctionDraft(at: target).text,
                   let offset = correctionOffset(of: inserted, in: baseline, target: target) {
             span = DictatedCorrectionSpan(insertedText: inserted, in: baseline, at: offset)
         } else {
@@ -263,12 +263,16 @@ public final class MacTextTargeting: TextTargeting {
         }
         let observer = MacCorrectionObservation(
             anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: awaitingPasteReadback,
-            readDraft: { [weak self] in self?.correctionDraft(at: target, allowingFocusOn: $0) },
-            readSubmittedDraft: { [weak self] in self?.correctionDraft(at: target, afterSubmission: true) },
+            readDraft: { [weak self] in
+                self?.correctionDraft(at: target, allowingFocusOn: $0) ?? CorrectionEditorRead(failure: .ownerUnavailable)
+            },
+            readSubmittedDraft: { [weak self] in
+                self?.correctionDraft(at: target, afterSubmission: true) ?? CorrectionEditorRead(failure: .ownerUnavailable)
+            },
             submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: target) },
             keyboardSearch: target.web && attribute(kAXSubroleAttribute, in: target.focus.field) as? String == "AXSearchField",
             readPageState: { [weak self] in self?.correctionPageState(in: target, includeURL: $0) ?? (false, nil) },
-            onCorrection: { [weak self] in self?.onSubmittedCorrection?($0, $1) },
+            onCorrection: { [weak self] in self?.onSubmittedCorrection?($0, $1, target.id) },
             onEnd: { [weak self] observer in
                 if self?.correctionObservation === observer { self?.correctionObservation = nil }
             }
@@ -316,25 +320,33 @@ public final class MacTextTargeting: TextTargeting {
 
     private func correctionDraft(
         at target: Snapshot, allowingFocusOn button: AXUIElement? = nil, afterSubmission: Bool = false
-    ) -> String? {
-        guard
-            AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-            let application = NSWorkspace.shared.frontmostApplication,
-            application.processIdentifier == target.focus.pid,
-            !isSecureField(target.focus.field)
-        else { return nil }
+    ) -> CorrectionEditorRead {
+        guard AXIsProcessTrusted() else { return CorrectionEditorRead(failure: .permissionDenied) }
+        guard !IsSecureEventInputEnabled() else { return CorrectionEditorRead(failure: .secure) }
+        guard let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier == target.focus.pid else {
+            return CorrectionEditorRead(failure: .differentApplication)
+        }
+        guard !isSecureField(target.focus.field) else { return CorrectionEditorRead(failure: .secure) }
         if afterSubmission {
             // The submit handler may move focus off the composer. The caller
             // already verified that the original window is still active.
             guard belongsToWindow(target.focus.field, pid: target.focus.pid, window: target.focus.window),
-                  looksLikeEditor(target.focus.field) else { return nil }
+                  looksLikeEditor(target.focus.field) else { return CorrectionEditorRead(failure: .editorIneligible) }
         } else {
-            guard let current = focusedField(in: application), CFEqual(current.window, target.focus.window),
-                  CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true,
-                  writebackCapability(of: target.focus.field, web: target.web) != .denied else { return nil }
+            guard let current = focusedField(in: application) else { return CorrectionEditorRead(failure: .focusUnavailable) }
+            guard CFEqual(current.window, target.focus.window) else { return CorrectionEditorRead(failure: .differentWindow) }
+            guard CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true else {
+                return CorrectionEditorRead(failure: .differentField)
+            }
+            guard writebackCapability(of: target.focus.field, web: target.web) != .denied else {
+                return CorrectionEditorRead(failure: .editorIneligible)
+            }
         }
-        guard let contents = boundedEditorContents(in: target.focus.field, readWebChildren: target.web) else { return nil }
-        return target.web ? normalizeWebLineEndings(contents) : contents
+        guard let contents = boundedEditorContents(in: target.focus.field, readWebChildren: target.web) else {
+            return CorrectionEditorRead(failure: .textUnavailable)
+        }
+        return CorrectionEditorRead(text: target.web ? normalizeWebLineEndings(contents) : contents)
     }
 
     private func correctionSubmitButton(at point: CGPoint, in target: Snapshot) -> MacCorrectionObservation.SubmitButton? {

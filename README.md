@@ -46,6 +46,8 @@ swift test
 
 使用 macOS 统一日志查看权限、录音、钥匙串读取状态、模型请求、文本写回及词典学习的诊断事件。日志不包含密钥、录音、转写正文或词条内容。
 
+词典诊断使用同一个 `anchor` 关联听写目标。一条 `submit attempt` 记录发送信号、即时回读状态、改稿来源和候选结果。`post-submit read` 和 `submit result` 使用 `attempt` 关联应用清空输入框、切换窗口或等待超时等后续结果。`correction added` 表示词条已加入本机词典。
+
 ```sh
 /usr/bin/log show --last 30m --info --predicate 'subsystem == "com.jerryxin.voicedraft"'
 ```

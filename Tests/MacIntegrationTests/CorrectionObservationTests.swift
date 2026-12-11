@@ -80,6 +80,30 @@ final class CorrectionObservationTests: XCTestCase {
         XCTAssertEqual(DictionaryCorrection.learnedTerm(original: spokenDraft, edited: editedDraft), "邵熙琳")
     }
 
+    func testDiagnosticsDistinguishEmptyMismatchedStaleAndEditedDrafts() throws {
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: "Cloud", into: "前 后", at: 2))
+        var state = CorrectionDraftState(span: span, awaitingPasteReadback: true)
+        XCTAssertEqual(state.recentSnapshotStatus(before: 1), .missing)
+
+        XCTAssertNil(state.observe("改 Cloud后", at: 1))
+        XCTAssertEqual(state.readback, .outsideSpan)
+        XCTAssertNil(state.observe("前 Claude后", at: 1.1))
+        XCTAssertEqual(state.readback, .baselineMismatch)
+        XCTAssertEqual(state.observe("前 Cloud后", at: 1.2), "Cloud")
+        XCTAssertEqual(state.readback, .original)
+        XCTAssertEqual(state.recentSnapshotStatus(before: 1.1), .afterEvent)
+        XCTAssertEqual(state.recentSnapshotStatus(before: 1.3), .available)
+        XCTAssertEqual(state.recentSnapshotStatus(before: 1.7), .stale)
+
+        state.noteEditInput(at: 1.3)
+        XCTAssertEqual(state.recentSnapshotStatus(before: 1.4), .beforeLastEdit)
+        XCTAssertEqual(state.observe("前 Claude后", at: 1.4), "Claude")
+        XCTAssertEqual(state.readback, .edited)
+        XCTAssertNil(state.observe("", at: 1.5))
+        XCTAssertEqual(state.readback, .empty)
+        XCTAssertEqual(state.recentDraft(before: 1.5), "Claude")
+    }
+
     func testSearchProofRequiresANewMatchingQueryOnTheSameOrigin() throws {
         let source = try XCTUnwrap(URL(string: "https://example.test/"))
         let valid = try XCTUnwrap(URL(string: "https://example.test/search?q=Claude+Code"))
