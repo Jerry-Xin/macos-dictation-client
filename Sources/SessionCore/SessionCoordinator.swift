@@ -22,6 +22,8 @@ import Foundation
         didSet { onChange?(snapshot) }
     }
     public var onChange: ((SessionSnapshot) -> Void)?
+    public var onResult: ((HistoryEntry) -> Void)?
+    private var language: InterfaceLanguage = .chinese
 
     public init(
         recorder: any AudioRecorder,
@@ -60,7 +62,7 @@ import Foundation
     public func confirmReplacement() {
         guard snapshot.phase == .preview, snapshot.canReplace, let session,
               let anchor = session.anchor, let result = snapshot.result else { return }
-        snapshot = SessionSnapshot(phase: .delivering, message: "正在校验选区…", result: result)
+        snapshot = SessionSnapshot(phase: .delivering, message: language.text("正在校验选区…", "Checking selection…"), result: result)
         task = Task { [weak self] in
             guard let self else { return }
             let delivery = await target.deliver(result, to: anchor, replaceSelection: true)
@@ -71,30 +73,31 @@ import Foundation
 
     private func start(settings: DictationSettings) {
         clearSession()
+        language = settings.interfaceLanguage
         do {
             guard let key = try keyForProvider(settings.provider), !key.isEmpty else {
-                snapshot = SessionSnapshot(phase: .failed, message: "请先在设置中保存 \(settings.provider.title) API Key。")
+                snapshot = SessionSnapshot(phase: .failed, message: language.text("请先在设置中保存 \(settings.provider.title) API Key。", "Save your \(settings.provider.title) API key in Settings first."))
                 return
             }
             let includesSelection = settings.mode == .rewrite || (settings.mode == .ask && settings.useSelectionForAsk)
             let anchor = target.capture(includeSelection: includesSelection)
             if anchor?.isProtected == true {
                 if let anchor { target.discard(anchor) }
-                snapshot = SessionSnapshot(phase: .failed, message: "当前输入框处于受保护状态。")
+                snapshot = SessionSnapshot(phase: .failed, message: language.text("当前输入框处于受保护状态。", "The current field is protected."))
                 return
             }
             if settings.mode == .rewrite, anchor?.selectedText?.isEmpty != false {
                 if let anchor { target.discard(anchor) }
-                snapshot = SessionSnapshot(phase: .failed, message: "请先选中一段可以读取的文字（最多 4,000 字符）。")
+                snapshot = SessionSnapshot(phase: .failed, message: language.text("请先选中一段可以读取的文字（最多 4,000 字符）。", "Select up to 4,000 readable characters first."))
                 return
             }
             session = Session(settings: settings, anchor: anchor)
             try recorder.start()
-            snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title) · \(settings.provider.title)")
+            snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(settings.provider.title)")
             startTimer(for: maximumDuration) { $0.stop() }
         } catch {
             clearSession()
-            snapshot = SessionSnapshot(phase: .failed, message: error.localizedDescription)
+            snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
         }
     }
 
@@ -109,7 +112,7 @@ import Foundation
             process(session, audio: audio)
         } catch {
             clearSession()
-            snapshot = SessionSnapshot(phase: .failed, message: error.localizedDescription)
+            snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
         }
     }
 
@@ -125,9 +128,10 @@ import Foundation
             let request = ProviderRequest(
                 audio: audio, mode: settings.mode, vocabulary: settings.vocabulary,
                 targetLanguage: settings.targetLanguage, selectedText: session.anchor?.selectedText,
-                style: style.isEmpty ? nil : style
+                style: style.isEmpty ? nil : style,
+                languageHint: settings.languageHint, writingVariant: settings.writingVariant
             )
-            snapshot = SessionSnapshot(phase: .processing, message: "\(settings.provider.title) 正在处理…")
+            snapshot = SessionSnapshot(phase: .processing, message: language.text("\(settings.provider.title) 正在处理…", "\(settings.provider.title) is processing…"))
             task = Task { [weak self] in
                 do {
                     let text = try await provider.process(request, apiKey: key)
@@ -135,6 +139,10 @@ import Foundation
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { throw DictationError.invalidResponse }
                     self.session?.audio = nil
+                    onResult?(HistoryEntry(
+                        id: session.id, mode: settings.mode, provider: settings.provider,
+                        appName: session.anchor?.appName, text: trimmed, audioDuration: audio.duration
+                    ))
                     await deliver(trimmed, from: session)
                 } catch {
                     guard let self, !Task.isCancelled, self.session?.id == session.id else { return }
@@ -150,7 +158,7 @@ import Foundation
         let settings = session.settings
         if settings.mode == .rewrite {
             snapshot = SessionSnapshot(
-                phase: .preview, message: "校对后替换原选区",
+                phase: .preview, message: language.text("校对后替换原选区", "Review before replacing the selection"),
                 result: text, sourceText: session.anchor?.selectedText,
                 canReplace: session.anchor?.isEditable == true
             )
@@ -158,10 +166,10 @@ import Foundation
         }
         guard settings.autoPaste, settings.mode != .ask, let anchor = session.anchor, anchor.isEditable else {
             releaseAnchor()
-            snapshot = SessionSnapshot(phase: .preview, message: "成稿已就绪", result: text)
+            snapshot = SessionSnapshot(phase: .preview, message: language.text("成稿已就绪", "Result ready"), result: text)
             return
         }
-        snapshot = SessionSnapshot(phase: .delivering, message: "正在校验输入位置…", result: text)
+        snapshot = SessionSnapshot(phase: .delivering, message: language.text("正在校验输入位置…", "Checking the input location…"), result: text)
         let result = await target.deliver(text, to: anchor, replaceSelection: false)
         guard self.session?.id == session.id else { return }
         finishDelivery(result, text: text, replacing: false)
@@ -171,16 +179,16 @@ import Foundation
         releaseAnchor()
         switch delivery {
         case .inserted:
-            snapshot = SessionSnapshot(message: replacing ? "已替换原选区" : "已粘贴", result: text)
+            snapshot = SessionSnapshot(message: replacing ? language.text("已替换原选区", "Selection replaced") : language.text("已粘贴", "Pasted"), result: text)
         case .previewRequired:
-            snapshot = SessionSnapshot(phase: .preview, message: "目标已变化或无法安全写入，请手动复制。", result: text)
+            snapshot = SessionSnapshot(phase: .preview, message: language.text("目标已变化或无法安全写入，请手动复制。", "The target changed or could not be safely edited. Copy the result to insert it."), result: text)
         case .unknown:
-            snapshot = SessionSnapshot(phase: .preview, message: "粘贴结果未确认，请先检查目标字段。", result: text)
+            snapshot = SessionSnapshot(phase: .preview, message: language.text("粘贴结果未确认，请先检查目标字段。", "Paste could not be confirmed. Check the target field."), result: text)
         }
     }
 
     private func recoverableFailure(_ error: Error) {
-        snapshot = SessionSnapshot(phase: .failed, message: error.localizedDescription, canRetry: session?.audio != nil)
+        snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription, canRetry: session?.audio != nil)
         startTimer(for: 120) {
             $0.releaseAnchor()
             $0.snapshot.canRetry = false

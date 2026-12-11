@@ -7,6 +7,7 @@ import LocalData
 import MacIntegration
 import OpenAIProvider
 import SessionCore
+import ServiceManagement
 import SwiftUI
 
 @main enum VoiceDraft {
@@ -21,6 +22,8 @@ import SwiftUI
 
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let storage = LocalSettings()
+    private let localHistory = LocalHistory()
+    private let recorder = MacAudioRecorder()
     private let hotkey = MacHotkeyMonitor()
     private var hotkeyStarted = false
     private var microphonePromptActive = false
@@ -28,10 +31,13 @@ import SwiftUI
     private var settingsWindow: NSWindow?
     private var statusPanel: RecordingPanel?
     private var permissionTimer: Timer?
+    private var meterTimer: Timer?
+    private var wasRecording = false
+    private var previousSettings: DictationSettings?
 
     private lazy var preferences = PreferencesModel(settings: storage.load())
     private lazy var coordinator = SessionCoordinator(
-        recorder: MacAudioRecorder(),
+        recorder: recorder,
         target: MacTextTargeting(),
         providers: [GoogleSpeechProvider(), OpenAISpeechProvider()],
         maximumDuration: MacAudioRecorder.maximumDuration,
@@ -46,18 +52,27 @@ import SwiftUI
 
         bindPreferences()
         coordinator.onChange = { [weak self] in self?.updateSession($0) }
+        coordinator.onResult = { [weak self] in self?.appendHistory($0) }
+        applySettings(preferences.settings)
+        loadHistory()
         refreshPermissions()
         refreshCredentials()
         rebuildMenu()
+        rebuildMainMenu()
         permissionTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refreshPermissions), userInfo: nil, repeats: true)
+        meterTimer = Timer.scheduledTimer(timeInterval: 0.15, target: self, selector: #selector(refreshMeter), userInfo: nil, repeats: true)
 
-        if preferences.configuredProviders.isEmpty {
-            showSettings()
-        }
+        openPage(preferences.configuredProviders.isEmpty ? .connection : .home)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { openPage(.home) }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionTimer?.invalidate()
+        meterTimer?.invalidate()
         hotkey.stop()
         coordinator.cancel()
     }
@@ -69,15 +84,21 @@ import SwiftUI
 
     private func bindPreferences() {
         preferences.onSettingsChange = { [weak self] settings in
-            self?.storage.save(settings)
-            self?.rebuildMenu()
+            guard let self else { return }
+            let retentionChanged = previousSettings?.historyRetention != settings.historyRetention
+            let languageChanged = previousSettings?.interfaceLanguage != settings.interfaceLanguage
+            storage.save(settings)
+            applySettings(settings)
+            if retentionChanged { loadHistory() }
+            if languageChanged { rebuildMainMenu() }
+            rebuildMenu()
         }
         preferences.onSaveKey = { [weak self] key, provider in
             guard let self else { return false }
             do {
                 try storage.saveKey(key, for: provider)
                 refreshCredentials()
-                preferences.credentialMessage = "已保存 \(provider.title) 的密钥。"
+                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已保存 \(provider.title) 的密钥。", "Saved the \(provider.title) key.")
                 return true
             } catch {
                 preferences.credentialMessage = error.localizedDescription
@@ -89,13 +110,85 @@ import SwiftUI
             do {
                 try storage.removeKey(provider)
                 refreshCredentials()
-                preferences.credentialMessage = "本机密钥已移除。"
+                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("本机密钥已移除。", "Removed the key from this Mac.")
             } catch {
                 preferences.credentialMessage = error.localizedDescription
             }
         }
         preferences.onRequestMicrophone = { [weak self] in self?.requestMicrophone() }
         preferences.onRequestAccessibility = { [weak self] in self?.requestAccessibility() }
+        preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
+        preferences.onSetLoginEnabled = { [weak self] in self?.setLoginEnabled($0) }
+        preferences.onDeleteHistory = { [weak self] id in
+            guard let self else { return }
+            saveHistory(preferences.history.filter { $0.id != id })
+        }
+    }
+
+    private func applySettings(_ settings: DictationSettings) {
+        if previousSettings?.shortcuts != settings.shortcuts { hotkey.bindings = settings.shortcuts }
+        if previousSettings?.appearance != settings.appearance {
+            switch settings.appearance {
+            case .system: NSApp.appearance = nil
+            case .light: NSApp.appearance = NSAppearance(named: .aqua)
+            case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+            }
+        }
+        if previousSettings?.showInDock != settings.showInDock {
+            NSApp.setActivationPolicy(settings.showInDock ? .regular : .accessory)
+        }
+        previousSettings = settings
+    }
+
+    private func setLoginEnabled(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled { try service.register() }
+            else { try service.unregister() }
+            preferences.loginMessage = nil
+        } catch {
+            preferences.loginMessage = error.localizedDescription
+        }
+        refreshLoginStatus()
+    }
+
+    private func refreshLoginStatus() {
+        let status = SMAppService.mainApp.status
+        let enabled = status == .enabled || status == .requiresApproval
+        if preferences.loginEnabled != enabled { preferences.loginEnabled = enabled }
+        if status == .requiresApproval {
+            let message = preferences.settings.interfaceLanguage.text(
+                "请在系统设置的「登录项」中允许 Voice Draft。",
+                "Allow Voice Draft in Login Items in System Settings."
+            )
+            if preferences.loginMessage != message { preferences.loginMessage = message }
+        }
+    }
+
+    private func loadHistory() {
+        do {
+            preferences.history = try localHistory.load(retention: preferences.settings.historyRetention)
+            preferences.historyError = nil
+        } catch {
+            preferences.history = []
+            preferences.historyError = error.localizedDescription
+        }
+    }
+
+    private func appendHistory(_ entry: HistoryEntry) {
+        guard preferences.settings.historyRetention != .disabled else { return }
+        if preferences.historyError != nil { loadHistory() }
+        guard preferences.historyError == nil else { return }
+        saveHistory([entry] + preferences.history)
+    }
+
+    private func saveHistory(_ entries: [HistoryEntry]) {
+        do {
+            preferences.history = try localHistory.save(entries, retention: preferences.settings.historyRetention)
+            preferences.historyError = nil
+        } catch {
+            preferences.historyError = error.localizedDescription
+        }
     }
 
     private func refreshCredentials() {
@@ -111,9 +204,10 @@ import SwiftUI
         if preferences.accessibilityAllowed != accessibilityAllowed {
             preferences.accessibilityAllowed = accessibilityAllowed
         }
+        if settingsWindow?.isVisible == true { refreshWindowServices() }
         if accessibilityAllowed, !hotkeyStarted {
             hotkeyStarted = hotkey.start(
-                onToggle: { [weak self] in self?.toggleRecording() },
+                onToggle: { [weak self] mode in self?.performToggle(mode: mode) },
                 onCancel: { [weak self] in self?.coordinator.cancel() }
             )
         } else if !accessibilityAllowed, hotkeyStarted {
@@ -122,7 +216,9 @@ import SwiftUI
         }
     }
 
-    @objc private func toggleRecording() {
+    @objc private func toggleRecording() { performToggle(mode: nil) }
+
+    private func performToggle(mode: DictationMode?) {
         if coordinator.snapshot.phase == .recording {
             coordinator.toggle(settings: preferences.settings)
             return
@@ -132,7 +228,24 @@ import SwiftUI
             requestMicrophone()
             return
         }
-        coordinator.toggle(settings: preferences.settings)
+        var settings = preferences.settings
+        if let mode { settings.mode = mode }
+        recorder.preferredInputDeviceID = settings.microphoneID
+        coordinator.toggle(settings: settings)
+    }
+
+    private func refreshWindowServices() {
+        if preferences.page == .audio {
+            let devices = MacAudioRecorder.availableInputDevices()
+            if preferences.availableMicrophones != devices { preferences.availableMicrophones = devices }
+        }
+        if preferences.page == .general { refreshLoginStatus() }
+    }
+
+    @objc private func refreshMeter() {
+        guard settingsWindow?.isVisible == true, preferences.page == .audio else { return }
+        let level = recorder.inputLevel
+        if preferences.inputLevel != level { preferences.inputLevel = level }
     }
 
     private func requestMicrophone() {
@@ -159,15 +272,24 @@ import SwiftUI
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func showSettings() {
+    @objc private func showSettings() { openPage(.connection) }
+    @objc private func showHome() { openPage(.home) }
+    @objc private func showHistory() { openPage(.history) }
+    @objc private func showDictionary() { openPage(.dictionary) }
+
+    private func openPage(_ page: WorkspacePage) {
+        preferences.page = page
+        loadHistory()
         refreshPermissions()
+        refreshWindowServices()
         refreshCredentials()
         if settingsWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 530, height: 510),
-                styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false
+                contentRect: NSRect(x: 0, y: 0, width: 805, height: 605),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
             )
-            window.title = "Voice Draft 设置"
+            window.title = "Voice Draft"
+            window.contentMinSize = NSSize(width: 735, height: 530)
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: PreferencesView(model: preferences))
             window.center()
@@ -177,20 +299,50 @@ import SwiftUI
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
+    private func rebuildMainMenu() {
+        let language = preferences.settings.interfaceLanguage
+        let root = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let settings = menuItem(language.text("设置…", "Settings…"), #selector(showSettings))
+        settings.keyEquivalent = ","
+        appMenu.addItem(settings)
+        appMenu.addItem(.separator())
+        let quit = menuItem(language.text("退出 Voice Draft", "Quit Voice Draft"), #selector(quit))
+        quit.keyEquivalent = "q"
+        appMenu.addItem(quit)
+        appItem.submenu = appMenu
+        root.addItem(appItem)
+
+        let editTitle = language.text("编辑", "Edit")
+        let editItem = NSMenuItem(title: editTitle, action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: editTitle)
+        edit.addItem(withTitle: language.text("撤销", "Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: language.text("重做", "Redo"), action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: language.text("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: language.text("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: language.text("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: language.text("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        root.addItem(editItem)
+        NSApp.mainMenu = root
+    }
+
     private func rebuildMenu() {
         let snapshot = coordinator.snapshot
         let menu = NSMenu()
-        let title = snapshot.phase == .recording ? "停止听写" : "开始听写"
+        let language = preferences.settings.interfaceLanguage
+        let title = snapshot.phase == .recording ? language.text("停止录音", "Stop Recording") : language.text("开始录音", "Start Recording")
         let toggle = menuItem(title, #selector(toggleRecording))
-        toggle.keyEquivalent = " "
-        toggle.keyEquivalentModifierMask = [.control, .option]
         toggle.isEnabled = snapshot.phase != .processing && snapshot.phase != .delivering
         menu.addItem(toggle)
 
-        let modeItem = NSMenuItem(title: "模式 · \(preferences.settings.mode.title)", action: nil, keyEquivalent: "")
+        let modeItem = NSMenuItem(title: language.text("模式 · \(preferences.settings.mode.title(in: language))", "Mode · \(preferences.settings.mode.title(in: language))"), action: nil, keyEquivalent: "")
         let modeMenu = NSMenu()
         for mode in DictationMode.allCases {
-            let item = menuItem(mode.title, #selector(selectMode(_:)))
+            let item = menuItem(mode.title(in: language), #selector(selectMode(_:)))
             item.representedObject = mode.rawValue
             item.state = mode == preferences.settings.mode ? .on : .off
             modeMenu.addItem(item)
@@ -198,7 +350,7 @@ import SwiftUI
         modeItem.submenu = modeMenu
         menu.addItem(modeItem)
 
-        let providerItem = NSMenuItem(title: "供应商 · \(preferences.settings.provider.title)", action: nil, keyEquivalent: "")
+        let providerItem = NSMenuItem(title: language.text("供应商 · \(preferences.settings.provider.title)", "Provider · \(preferences.settings.provider.title)"), action: nil, keyEquivalent: "")
         let providerMenu = NSMenu()
         for provider in ProviderID.allCases {
             let item = menuItem(provider.title, #selector(selectProvider(_:)))
@@ -209,12 +361,25 @@ import SwiftUI
         providerItem.submenu = providerMenu
         menu.addItem(providerItem)
 
+        let targetItem = NSMenuItem(title: language.text("翻译目标", "Translation Target"), action: nil, keyEquivalent: "")
+        let targetMenu = NSMenu()
+        for target in preferences.settings.translationTargets {
+            let item = menuItem(target, #selector(selectTarget(_:)))
+            item.representedObject = target
+            item.state = preferences.settings.targetLanguage == target ? .on : .off
+            targetMenu.addItem(item)
+        }
+        targetItem.submenu = targetMenu
+        menu.addItem(targetItem)
         if snapshot.result != nil {
-            menu.addItem(menuItem("查看最近成稿", #selector(showLatestResult)))
+            menu.addItem(menuItem(language.text("查看最近成稿", "Show Last Result"), #selector(showLatestResult)))
         }
         menu.addItem(.separator())
-        menu.addItem(menuItem("设置…", #selector(showSettings)))
-        menu.addItem(menuItem("退出 Voice Draft", #selector(quit)))
+        menu.addItem(menuItem(language.text("打开 Voice Draft", "Open Voice Draft"), #selector(showHome)))
+        menu.addItem(menuItem(language.text("历史记录", "History"), #selector(showHistory)))
+        menu.addItem(menuItem(language.text("词典", "Dictionary"), #selector(showDictionary)))
+        menu.addItem(menuItem(language.text("设置…", "Settings…"), #selector(showSettings)))
+        menu.addItem(menuItem(language.text("退出 Voice Draft", "Quit Voice Draft"), #selector(quit)))
         menu.autoenablesItems = false
         statusItem?.menu = menu
     }
@@ -235,12 +400,22 @@ import SwiftUI
         preferences.settings.provider = provider
     }
 
+    @objc private func selectTarget(_ item: NSMenuItem) {
+        guard let target = item.representedObject as? String, preferences.settings.translationTargets.contains(target) else { return }
+        preferences.settings.targetLanguage = target
+    }
+
     @objc private func showLatestResult() { showPanel(coordinator.snapshot) }
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func updateSession(_ snapshot: SessionSnapshot) {
         hotkey.cancellationEnabled = snapshot.phase != .idle && snapshot.phase != .delivering
-        let symbol = snapshot.phase == .recording ? "mic.fill" : "waveform"
+        let recording = snapshot.phase == .recording
+        if recording != wasRecording, preferences.settings.interactionSounds {
+            NSSound(named: NSSound.Name(recording ? "Tink" : "Pop"))?.play()
+        }
+        wasRecording = recording
+        let symbol = recording ? "mic.fill" : "waveform"
         statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Voice Draft")
         rebuildMenu()
         if snapshot.phase == .idle {
@@ -274,7 +449,7 @@ import SwiftUI
         }
         guard let panel = statusPanel else { return }
         let content = NSHostingView(rootView: SessionPanelView(
-            snapshot: snapshot,
+            snapshot: snapshot, language: preferences.settings.interfaceLanguage,
             onStop: { [weak self] in self?.toggleRecording() },
             onClose: { [weak self] in self?.coordinator.cancel() },
             onCopy: { [weak self] in self?.copyResult() },

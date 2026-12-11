@@ -7,10 +7,23 @@ import Foundation
 public final class MacAudioRecorder: AudioRecorder {
     public static let maximumDuration: TimeInterval = 120
 
+    /// A Core Audio device UID, or nil to follow the system input for each recording.
+    public var preferredInputDeviceID: String?
+
     private var engine: AVAudioEngine?
     private var capture: CaptureBuffer?
 
     public init() {}
+
+    public static func availableInputDevices() -> [MicrophoneDevice] {
+        MicrophoneHardware.availableDevices()
+    }
+
+    /// The most recent level, scaled from approximately -60 dBFS to 0 dBFS.
+    public var inputLevel: Double {
+        guard let power = capture?.latestPower(), power > 0 else { return 0 }
+        return min(max((10 * log10(power) + 60) / 60, 0), 1)
+    }
 
     public static var isMicrophoneAuthorized: Bool {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
@@ -37,6 +50,10 @@ public final class MacAudioRecorder: AudioRecorder {
 
         let newEngine = AVAudioEngine()
         let input = newEngine.inputNode
+        if let preferredInputDeviceID,
+           !MicrophoneHardware.selectInput(withUID: preferredInputDeviceID, audioUnit: input.audioUnit) {
+            throw DictationError.audioUnavailable
+        }
         let hardwareFormat = input.inputFormat(forBus: 0)
         let tapFormat = input.outputFormat(forBus: 0)
         guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0,
@@ -103,6 +120,7 @@ private final class CaptureBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     private var finished = false
+    private var power = 0.0
 
     init(sampleRate: Double, capacity: Int) {
         self.sampleRate = sampleRate
@@ -138,6 +156,24 @@ private final class CaptureBuffer: @unchecked Sendable {
             }
         }
         count += frames
+
+        // Bound the work done on the audio tap thread regardless of buffer length.
+        let sampleStep = max(1, (frames + 127) / 128)
+        var total = 0.0
+        var sampled = 0
+        for frame in Swift.stride(from: 0, to: frames, by: sampleStep) {
+            let sample = Double(destination[frame])
+            total += sample * sample
+            sampled += 1
+        }
+        let meanPower = total / Double(sampled)
+        power = meanPower.isFinite ? meanPower : 0
+    }
+
+    func latestPower() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return power
     }
 
     func withFinishedSamples<T>(_ body: (UnsafeBufferPointer<Float>) throws -> T) rethrows -> T {

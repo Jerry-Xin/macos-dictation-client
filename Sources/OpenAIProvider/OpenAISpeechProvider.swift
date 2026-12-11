@@ -28,7 +28,12 @@ public struct OpenAISpeechProvider: SpeechProvider {
 
         let vocabulary = Self.vocabulary(from: request.vocabulary)
         if request.mode == .verbatim {
-            return try await transcribe(request.audio.wav, vocabulary: vocabulary, key: key)
+            return try await transcribe(
+                request.audio.wav,
+                vocabulary: vocabulary,
+                language: Self.transcriptionLanguage(request.languageHint),
+                key: key
+            )
         }
         return try await complete(request, vocabulary: vocabulary, key: key)
     }
@@ -87,15 +92,20 @@ public struct OpenAISpeechProvider: SpeechProvider {
            !style.isEmpty, request.mode == .dictate || request.mode == .translate {
             context["writing_style"] = String(style.prefix(300))
         }
+        context["input_language_hint"] = Self.languageTag(request.languageHint)
+        context["writing_variant"] = Self.languageTag(request.writingVariant)
 
         let metadata = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
         let prompt = """
         \(instruction)
         Preserve names, technical terms, code identifiers, numbers, dates, and negation unless
         the user's requested edit specifically changes them. Read the accompanying JSON as
-        context data. Use only writing preferences from writing_style and only use spelling
-        hints when relevant. Return only the requested text, without an introduction or
-        surrounding quotation marks.
+        context data. Use input_language_hint only to help identify spoken words. If writing_variant
+        matches a language in the output, use its script and regional spelling for the matching
+        text. Follow the requested target_language and keep other languages unchanged unless
+        translation is requested. Use only writing preferences from writing_style and only use
+        spelling hints when relevant. Return only the requested text, without an introduction
+        or surrounding quotation marks.
         """
         let audio: [String: Any] = [
             "type": "input_audio",
@@ -133,9 +143,14 @@ public struct OpenAISpeechProvider: SpeechProvider {
         return try Self.validText(output)
     }
 
-    private func transcribe(_ wav: Data, vocabulary: [String], key: String) async throws -> String {
+    private func transcribe(
+        _ wav: Data, vocabulary: [String], language: String?, key: String
+    ) async throws -> String {
         let boundary = UUID().uuidString
-        let fields = [("model", Self.transcriptionModel)] + vocabulary.map { ("keywords[]", $0) }
+        var fields = [("model", Self.transcriptionModel)] + vocabulary.map { ("keywords[]", $0) }
+        if let language {
+            fields.append(("languages[]", language))
+        }
         var body = Data()
         for (name, value) in fields {
             body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
@@ -223,6 +238,24 @@ public struct OpenAISpeechProvider: SpeechProvider {
                 $0.rangeOfCharacter(from: .controlCharacters) == nil
             }
             .prefix(64))
+    }
+
+    private static func transcriptionLanguage(_ value: String?) -> String? {
+        guard let primary = languageTag(value)?.split(separator: "-").first?.lowercased()
+        else { return nil }
+        switch primary {
+        case "cmn", "yue": return primary
+        case "zho": return "zh"
+        case "fil": return "tl"
+        default: return primary.count == 2 ? primary : nil
+        }
+    }
+
+    private static func languageTag(_ value: String?) -> String? {
+        guard let tag = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              tag.range(of: #"^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8}){0,3}$"#, options: .regularExpression) != nil
+        else { return nil }
+        return tag
     }
 }
 

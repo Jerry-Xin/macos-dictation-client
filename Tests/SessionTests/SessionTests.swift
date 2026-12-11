@@ -130,6 +130,46 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.discarded, 1)
     }
 
+    func testSavedSettingsMigrationAndTranslationPresetOrder() throws {
+        let legacy = Data(#"{"provider":"openai","targetLanguage":"Japanese","vocabulary":["SwiftUI"],"autoPaste":false}"#.utf8)
+        var settings = try JSONDecoder().decode(DictationSettings.self, from: legacy)
+        XCTAssertEqual(settings.provider, .openAI)
+        XCTAssertEqual(settings.translationTargets, ["Japanese"])
+        XCTAssertEqual(settings.vocabulary, ["SwiftUI"])
+        XCTAssertFalse(settings.autoPaste)
+        XCTAssertEqual(settings.historyRetention, .days30)
+        XCTAssertEqual(settings.shortcuts, DictationSettings.defaultShortcuts)
+
+        settings.translationTargets = ["English", "Japanese", "Korean"]
+        settings.shortcuts = [:]
+        let roundTrip = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(roundTrip, settings)
+    }
+
+    @MainActor func testLanguageAndVocabularyReachProviderAndHistoryReceivesOneCleanResult() async {
+        let session = makeSession(RecorderDouble(), TargetDouble(), ProviderDouble { request in
+            XCTAssertEqual(request.languageHint, "yue-Hant-HK")
+            XCTAssertEqual(request.writingVariant, "zh-Hant-HK")
+            XCTAssertEqual(request.vocabulary, ["Voice Draft"])
+            return "  語音稿  "
+        })
+        var entries = [HistoryEntry]()
+        session.onResult = { entries.append($0) }
+        var settings = DictationSettings()
+        settings.languageHint = "yue-Hant-HK"
+        settings.writingVariant = "zh-Hant-HK"
+        settings.vocabulary = ["Voice Draft"]
+
+        session.toggle(settings: settings)
+        session.toggle(settings: settings)
+        await waitUntil { session.snapshot.phase == .idle }
+
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.text, "語音稿")
+        XCTAssertEqual(entries.first?.appName, "Editor")
+        XCTAssertEqual(entries.first?.audioDuration, 1)
+    }
+
     @MainActor private func makeSession(
         _ recorder: RecorderDouble, _ target: TargetDouble, _ provider: ProviderDouble
     ) -> SessionCoordinator {

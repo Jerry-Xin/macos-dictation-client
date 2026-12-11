@@ -1,0 +1,122 @@
+import Foundation
+
+public enum InterfaceLanguage: String, CaseIterable, Codable, Sendable {
+    case system, chinese, english
+
+    public var usesChinese: Bool {
+        switch self {
+        case .chinese: true
+        case .english: false
+        case .system: Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        }
+    }
+
+    public func text(_ chinese: String, _ english: String) -> String {
+        usesChinese ? chinese : english
+    }
+}
+
+public enum AppAppearance: String, CaseIterable, Codable, Sendable {
+    case system, light, dark
+}
+
+public enum ShortcutModifier {
+    public static let control: UInt8 = 1
+    public static let option: UInt8 = 2
+    public static let shift: UInt8 = 4
+    public static let command: UInt8 = 8
+    public static let function: UInt8 = 16
+}
+
+public struct ShortcutBinding: Codable, Equatable, Hashable, Sendable {
+    public let keyCode: UInt16
+    public let modifiers: UInt8
+    public let label: String
+
+    public init(keyCode: UInt16, modifiers: UInt8, label: String) {
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.label = label
+    }
+
+    public func matches(_ other: Self) -> Bool {
+        keyCode == other.keyCode && modifiers == other.modifiers
+    }
+}
+
+public struct MicrophoneDevice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+public struct DictationSettings: Codable, Equatable, Sendable {
+    public static let defaultShortcuts: [DictationMode: [ShortcutBinding]] = [
+        .dictate: [.init(keyCode: 49, modifiers: 3, label: "⌃⌥Space")],
+        .translate: [.init(keyCode: 17, modifiers: 3, label: "⌃⌥T")],
+        .ask: [.init(keyCode: 12, modifiers: 3, label: "⌃⌥Q")],
+        .rewrite: [.init(keyCode: 15, modifiers: 3, label: "⌃⌥R")],
+    ]
+
+    public var provider: ProviderID = .google
+    public var mode: DictationMode = .dictate
+    public var targetLanguage: String = "English"
+    public var translationTargets: [String] = ["English"]
+    public var vocabulary: [String] = []
+    public var style: String = ""
+    public var autoPaste = true
+    public var useSelectionForAsk = false
+    public var shortcuts = Self.defaultShortcuts
+    public var interfaceLanguage: InterfaceLanguage = .chinese
+    public var languageHint: String?
+    public var writingVariant: String?
+    public var microphoneID: String?
+    public var interactionSounds = true
+    public var appearance: AppAppearance = .system
+    public var showInDock = false
+    public var historyRetention: HistoryRetention = .days30
+
+    public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case provider, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
+        case shortcuts, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
+    }
+
+    public init(from decoder: any Decoder) throws {
+        self.init()
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
+        mode = try data.decodeIfPresent(DictationMode.self, forKey: .mode) ?? mode
+        let savedTarget = try data.decodeIfPresent(String.self, forKey: .targetLanguage)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let savedTarget, !savedTarget.isEmpty { targetLanguage = savedTarget }
+        let targets = try data.decodeIfPresent([String].self, forKey: .translationTargets) ?? [targetLanguage]
+        translationTargets = []
+        for target in targets where !target.isEmpty && !translationTargets.contains(target) {
+            if translationTargets.count == 3 { break }
+            translationTargets.append(target)
+        }
+        if !translationTargets.contains(targetLanguage) {
+            translationTargets.insert(targetLanguage, at: 0)
+            translationTargets = Array(translationTargets.prefix(3))
+        }
+        vocabulary = try data.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
+        style = try data.decodeIfPresent(String.self, forKey: .style) ?? style
+        autoPaste = try data.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? autoPaste
+        useSelectionForAsk = try data.decodeIfPresent(Bool.self, forKey: .useSelectionForAsk) ?? useSelectionForAsk
+        shortcuts = try data.decodeIfPresent([DictationMode: [ShortcutBinding]].self, forKey: .shortcuts) ?? shortcuts
+        interfaceLanguage = try data.decodeIfPresent(InterfaceLanguage.self, forKey: .interfaceLanguage) ?? interfaceLanguage
+        languageHint = try data.decodeIfPresent(String.self, forKey: .languageHint)
+        writingVariant = try data.decodeIfPresent(String.self, forKey: .writingVariant)
+        microphoneID = try data.decodeIfPresent(String.self, forKey: .microphoneID)
+        interactionSounds = try data.decodeIfPresent(Bool.self, forKey: .interactionSounds) ?? interactionSounds
+        appearance = try data.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? appearance
+        showInDock = try data.decodeIfPresent(Bool.self, forKey: .showInDock) ?? showInDock
+        historyRetention = try data.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention) ?? historyRetention
+    }
+}

@@ -27,6 +27,7 @@ final class ProviderTests: XCTestCase {
             XCTAssertEqual(audio["mime_type"], "audio/wav")
             XCTAssertEqual(audio["data"], "UklGRg==")
             XCTAssertEqual(configuration["transcription_config"]?["mode"] as? String, "smart")
+            XCTAssertEqual(configuration["transcription_config"]?["language_codes"] as? [String], nil)
             XCTAssertEqual(
                 configuration["transcription_config"]?["custom_vocabulary"] as? [String],
                 ["PostgreSQL"]
@@ -42,6 +43,29 @@ final class ProviderTests: XCTestCase {
         let result = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
 
         XCTAssertEqual(result, "把 PostgreSQL 的迁移安排在周三。")
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testGoogleWritingVariantDoesNotSetInputLanguage() async throws {
+        let session = makeSession { request in
+            let payload = try Self.jsonBody(request)
+            if payload["model"] as? String == "gemini-transcribe-1" {
+                let config = try XCTUnwrap(payload["generation_config"] as? [String: [String: Any]])
+                XCTAssertEqual(config["transcription_config"]?["language_codes"] as? [String], nil)
+                return (200, Self.interactionText("Change the color."))
+            }
+            XCTAssertEqual(payload["model"] as? String, "gemini-3.5-flash-lite")
+            let input = try XCTUnwrap(payload["input"] as? String)
+            let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String])
+            XCTAssertEqual(context["writing_variant"], "en-GB")
+            XCTAssertEqual(context["spoken_text"], "Change the color.")
+            return (200, Self.interactionText("Change the colour."))
+        }
+        let request = ProviderRequest(audio: audio, mode: .dictate, writingVariant: "en-GB")
+        let result = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+
+        XCTAssertEqual(result, "Change the colour.")
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
     }
 
     func testGoogleRewriteKeepsSelectionSeparateFromInstructions() async throws {
@@ -83,6 +107,8 @@ final class ProviderTests: XCTestCase {
             let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
             let parts = try XCTUnwrap(messages.last?["content"] as? [[String: Any]])
             let audio = try XCTUnwrap(parts.last?["input_audio"] as? [String: String])
+            let metadata = try XCTUnwrap(parts.first?["text"] as? String)
+            let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: String])
 
             XCTAssertEqual(request.url?.host, "api.openai.com")
             XCTAssertEqual(request.url?.path, "/v1/chat/completions")
@@ -92,16 +118,21 @@ final class ProviderTests: XCTestCase {
             XCTAssertEqual(body["store"] as? Bool, false)
             XCTAssertEqual(audio["format"], "wav")
             XCTAssertEqual(audio["data"], "UklGRg==")
+            XCTAssertEqual(context["input_language_hint"], "cmn-Hans-CN")
+            XCTAssertEqual(context["writing_variant"], "zh-Hant-TW")
             XCTAssertTrue((messages.first?["content"] as? String)?.contains("explicit self-corrections") == true)
 
             return (200, """
             {"choices":[{"finish_reason":"stop","message":{"content":"周三下午三点。"}}]}
             """)
         }
-        let request = ProviderRequest(audio: audio, mode: .dictate)
+        let request = ProviderRequest(
+            audio: audio, mode: .dictate, languageHint: "cmn-Hans-CN", writingVariant: "zh-Hant-TW"
+        )
         let result = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
 
         XCTAssertEqual(result, "周三下午三点。")
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
     }
 
     func testOpenAIVerbatimUploadsMultipartWAV() async throws {
@@ -124,6 +155,25 @@ final class ProviderTests: XCTestCase {
         let result = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
 
         XCTAssertEqual(result, "提醒 Slack。")
+    }
+
+    func testOpenAIVerbatimPreservesMandarinAndCantoneseHints() async throws {
+        for (hint, code) in [("cmn-Hans-CN", "cmn"), ("yue-Hant-HK", "yue"), ("en-GB", "en")] {
+            let session = makeSession { request in
+                let body = String(decoding: try Self.body(request), as: UTF8.self)
+                XCTAssertEqual(request.url?.path, "/v1/audio/transcriptions")
+                XCTAssertTrue(body.contains("name=\"languages[]\"\r\n\r\n\(code)\r\n"))
+                XCTAssertFalse(body.contains("name=\"language\""))
+                XCTAssertFalse(body.contains("zh-Hant-TW"))
+                return (200, #"{"text":"Original words"}"#)
+            }
+            let request = ProviderRequest(
+                audio: audio, mode: .verbatim, languageHint: hint, writingVariant: "zh-Hant-TW"
+            )
+            let result = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+            XCTAssertEqual(result, "Original words")
+            XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        }
     }
 
     func testInvalidInputDoesNotStartARequest() async {
@@ -163,6 +213,7 @@ final class ProviderTests: XCTestCase {
             if payload["model"] as? String == "gemini-transcribe-1" {
                 let config = try XCTUnwrap(payload["generation_config"] as? [String: [String: Any]])
                 XCTAssertEqual(config["transcription_config"]?["mode"] as? String, "verbatim")
+                XCTAssertEqual(config["transcription_config"]?["language_codes"] as? [String], ["cmn-Hans-CN"])
                 return (200, Self.interactionText("下午好"))
             }
             XCTAssertEqual(payload["model"] as? String, "gemini-3.5-flash-lite")
@@ -170,9 +221,13 @@ final class ProviderTests: XCTestCase {
             let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String])
             XCTAssertEqual(context["spoken_text"], "下午好")
             XCTAssertEqual(context["target_language"], "Japanese")
+            XCTAssertEqual(context["writing_variant"], "ja-JP")
             return (200, Self.interactionText("こんにちは"))
         }
-        let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: "Japanese")
+        let request = ProviderRequest(
+            audio: audio, mode: .translate, targetLanguage: "Japanese",
+            languageHint: "cmn-Hans-CN", writingVariant: "ja-JP"
+        )
         let result = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
 
         XCTAssertEqual(result, "こんにちは")

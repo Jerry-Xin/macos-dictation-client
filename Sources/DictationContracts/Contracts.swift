@@ -20,12 +20,16 @@ public enum DictationMode: String, CaseIterable, Codable, Identifiable, Sendable
     public var id: Self { self }
 
     public var title: String {
+        title(in: .chinese)
+    }
+
+    public func title(in language: InterfaceLanguage) -> String {
         switch self {
-        case .dictate: "智能听写"
-        case .verbatim: "逐字转写"
-        case .translate: "翻译"
-        case .rewrite: "改写选区"
-        case .ask: "语音提问"
+        case .dictate: language.text("智能听写", "Dictate")
+        case .verbatim: language.text("逐字转写", "Verbatim")
+        case .translate: language.text("翻译", "Translate")
+        case .rewrite: language.text("改写选区", "Rewrite Selection")
+        case .ask: language.text("语音提问", "Ask by Voice")
         }
     }
 }
@@ -70,10 +74,13 @@ public struct ProviderRequest: Sendable {
     public let targetLanguage: String
     public let selectedText: String?
     public let style: String?
+    public let languageHint: String?
+    public let writingVariant: String?
 
     public init(
         audio: AudioRecording, mode: DictationMode, vocabulary: [String] = [],
-        targetLanguage: String = "English", selectedText: String? = nil, style: String? = nil
+        targetLanguage: String = "English", selectedText: String? = nil, style: String? = nil,
+        languageHint: String? = nil, writingVariant: String? = nil
     ) {
         self.audio = audio
         self.mode = mode
@@ -81,6 +88,8 @@ public struct ProviderRequest: Sendable {
         self.targetLanguage = targetLanguage
         self.selectedText = selectedText
         self.style = style
+        self.languageHint = languageHint
+        self.writingVariant = writingVariant
     }
 }
 
@@ -111,34 +120,36 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
     case invalidCredential, quotaExceeded, rateLimited, providerUnavailable(status: Int)
     case invalidResponse, invalidRequest, unsupportedMode, networkUnavailable
 
-    public var errorDescription: String? {
+    public var errorDescription: String? { description(in: .chinese) }
+
+    public func description(in language: InterfaceLanguage) -> String {
         switch self {
-        case .permissionDenied(let permission): "请在系统设置中允许访问\(permission)。"
-        case .audioUnavailable: "当前麦克风不可用。"
-        case .emptyAudio: "这段录音里没有检测到语音。"
-        case .recordingFailed: "录音失败。"
-        case .invalidCredential: "API Key 无效，或当前项目没有模型权限。"
-        case .quotaExceeded: "当前项目额度不足或达到消费上限。"
-        case .rateLimited: "请求过于频繁，请稍后再试。"
-        case .providerUnavailable(let status): "模型请求失败（HTTP \(status)）。"
-        case .invalidResponse: "模型未返回可用文字。"
-        case .invalidRequest: "请求参数有误，或音频超出模型限制。"
-        case .unsupportedMode: "当前模型不支持此模式。"
-        case .networkUnavailable: "无法连接 API。录音已保留，可重试。"
+        case .permissionDenied(let permission):
+            language.text("请在系统设置中允许访问\(permission)。", "Allow access to \(permission) in System Settings.")
+        case .audioUnavailable:
+            language.text("当前麦克风不可用。", "The selected microphone is unavailable.")
+        case .emptyAudio:
+            language.text("这段录音里没有检测到语音。", "No speech was detected in this recording.")
+        case .recordingFailed:
+            language.text("录音失败。", "Recording failed.")
+        case .invalidCredential:
+            language.text("API Key 无效，或当前项目没有模型权限。", "Check the API key and the project’s model access.")
+        case .quotaExceeded:
+            language.text("当前项目额度不足或达到消费上限。", "The project has run out of quota or reached its spending limit.")
+        case .rateLimited:
+            language.text("请求过于频繁，请稍后再试。", "Too many requests. Try again in a moment.")
+        case .providerUnavailable(let status):
+            language.text("模型请求失败（HTTP \(status)）。", "The provider request failed (HTTP \(status)).")
+        case .invalidResponse:
+            language.text("模型未返回可用文字。", "The model returned no usable text.")
+        case .invalidRequest:
+            language.text("请求参数有误，或音频超出模型限制。", "The request was invalid or the audio exceeded a model limit.")
+        case .unsupportedMode:
+            language.text("当前模型不支持此模式。", "The current model does not support this mode.")
+        case .networkUnavailable:
+            language.text("无法连接 API。录音已保留，可重试。", "Could not reach the API. You can retry with this recording.")
         }
     }
-}
-
-public struct DictationSettings: Codable, Equatable, Sendable {
-    public var provider: ProviderID = .google
-    public var mode: DictationMode = .dictate
-    public var targetLanguage: String = "English"
-    public var vocabulary: [String] = []
-    public var style: String = ""
-    public var autoPaste = true
-    public var useSelectionForAsk = false
-
-    public init() {}
 }
 
 public enum SessionPhase: Equatable, Sendable {
