@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import DictationContracts
 import OSLog
 
 /// Maps edits to the inserted segment. Existing text before and after it must stay intact.
@@ -21,6 +22,17 @@ struct DictatedCorrectionSpan {
         suffix = Array(contents.dropFirst(offset + inserted.count))
     }
 
+    init?(inserting text: String, into contents: String, at offset: Int) {
+        let buffer = Array(contents.utf16)
+        guard !text.isEmpty, (0...buffer.count).contains(offset) else { return nil }
+        // Refuse a caret that bisects a grapheme, including a surrogate pair.
+        let index = contents.utf16.index(contents.utf16.startIndex, offsetBy: offset)
+        guard String.Index(index, within: contents) != nil else { return nil }
+        insertedText = text
+        prefix = Array(buffer.prefix(offset))
+        suffix = Array(buffer.dropFirst(offset))
+    }
+
     func editedText(in contents: String) -> String? {
         let value = Array(contents.utf16)
         guard value.count >= prefix.count + suffix.count,
@@ -36,6 +48,15 @@ struct DictatedCorrectionSpan {
         contents.append(contentsOf: editedText.utf16)
         contents.append(contentsOf: suffix)
         return String(decoding: contents, as: UTF16.self)
+    }
+
+    func matchesDelayedBaseline(_ draft: String, mayContainCaseEdit: Bool) -> Bool {
+        guard let edited = editedText(in: draft) else { return false }
+        if edited == insertedText { return true }
+        // A case-only correction may arrive before the AX renderer exposes the original paste.
+        return mayContainCaseEdit
+            && edited.lowercased() == insertedText.lowercased()
+            && DictionaryCorrection.learnedTerm(original: insertedText, edited: edited) != nil
     }
 }
 
@@ -102,6 +123,7 @@ final class MacCorrectionObservation {
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "correction")
     private let anchorID: String
     private let expiry: TimeInterval
+    private var baselineDeadline: TimeInterval?
     private var monitor: Any?
     private var activationObserver: NSObjectProtocol?
     private var timer: Timer?
@@ -116,6 +138,7 @@ final class MacCorrectionObservation {
         anchorID: UUID,
         pid: pid_t,
         span: DictatedCorrectionSpan,
+        awaitingPasteReadback: Bool,
         readDraft: @escaping (AXUIElement?) -> String?,
         submitButtonAtPoint: @escaping (CGPoint) -> SubmitButton?,
         keyboardSearch: Bool,
@@ -133,7 +156,9 @@ final class MacCorrectionObservation {
         self.onCorrection = onCorrection
         self.onEnd = onEnd
         observedText = span.insertedText
-        expiry = ProcessInfo.processInfo.systemUptime + 45
+        let now = ProcessInfo.processInfo.systemUptime
+        expiry = now + 45
+        if awaitingPasteReadback { baselineDeadline = now + 3 }
     }
 
     func start() -> Bool {
@@ -160,7 +185,7 @@ final class MacCorrectionObservation {
         timer.tolerance = 0.02
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        logger.info("observation armed anchor=\(self.anchorID, privacy: .public)")
+        logger.info("observation armed anchor=\(self.anchorID, privacy: .public) awaiting_readback=\(self.baselineDeadline != nil, privacy: .public)")
         return true
     }
 
@@ -195,6 +220,21 @@ final class MacCorrectionObservation {
         }
         guard sameForegroundApp() else {
             stop(reason: "foreground or permission changed")
+            return
+        }
+
+        if let deadline = baselineDeadline {
+            if now > deadline {
+                stop(reason: "acknowledged paste readback unavailable")
+            } else if readPageState(false).sameWindow,
+                      let contents = readDraft(nil),
+                      span.matchesDelayedBaseline(contents, mayContainCaseEdit: lastEditInputAt > 0),
+                      let edited = span.editedText(in: contents) {
+                baselineDeadline = nil
+                observedText = edited
+                if edited != span.insertedText { changedAt = now }
+                logger.notice("acknowledged paste readback verified anchor=\(self.anchorID, privacy: .public)")
+            }
             return
         }
 
@@ -248,6 +288,10 @@ final class MacCorrectionObservation {
             if pending != nil || click != nil || key == kVK_Escape {
                 stop(reason: "additional input or Escape")
             } else if unmodified, !event.isARepeat, key == kVK_Return || key == kVK_ANSI_KeypadEnter {
+                guard baselineDeadline == nil else {
+                    stop(reason: "submitted before paste readback")
+                    return
+                }
                 beginSubmission(.enter, at: event.timestamp, searchOrigin: searchPageAtSample)
             } else {
                 // Track only the timing of possible edits. Never inspect typed characters.
@@ -258,7 +302,16 @@ final class MacCorrectionObservation {
                 stop(reason: "additional click")
             } else if unmodified, event.clickCount == 1, let point = event.cgEvent?.location,
                       let button = submitButtonAtPoint(point) {
-                let draft = readDraft(button.element).flatMap { span.editedText(in: $0) }
+                let contents = readDraft(button.element)
+                if baselineDeadline != nil {
+                    guard let contents,
+                          span.matchesDelayedBaseline(contents, mayContainCaseEdit: lastEditInputAt > 0) else {
+                        stop(reason: "submit control clicked before paste readback")
+                        return
+                    }
+                    baselineDeadline = nil
+                }
+                let draft = contents.flatMap { span.editedText(in: $0) }
                 let origin = button.kind == .search ? readPageState(true).url : nil
                 click = Click(button: button, timestamp: event.timestamp, draft: draft, searchOrigin: origin)
             }

@@ -221,6 +221,9 @@ public final class MacTextTargeting: TextTargeting {
             }
         }
         logger.notice("confirm: \(transport.rawValue, privacy: .public) \(String(describing: unverifiedResult), privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
+        if observeCorrection, !Task.isCancelled, unverifiedResult == .pasteRequested {
+            armCorrectionObservation(for: text, in: target, awaitingPasteReadback: true)
+        }
         return unverifiedResult
     }
 
@@ -242,18 +245,24 @@ public final class MacTextTargeting: TextTargeting {
         observer?.stop()
     }
 
-    private func armCorrectionObservation(for text: String, in target: Snapshot) {
+    private func armCorrectionObservation(for text: String, in target: Snapshot, awaitingPasteReadback: Bool = false) {
         guard onSubmittedCorrection != nil else { return }
-        guard let baseline = correctionDraft(at: target),
-              let offset = correctionOffset(of: text, in: baseline, target: target),
-              let span = DictatedCorrectionSpan(insertedText: target.web ? normalizeWebLineEndings(text) : text,
-                                                 in: baseline, at: offset)
-        else {
-            logger.info("correction baseline unavailable anchor=\(target.id.uuidString, privacy: .public)")
+        let inserted = target.web ? normalizeWebLineEndings(text) : text
+        let span: DictatedCorrectionSpan?
+        if awaitingPasteReadback {
+            span = expectedCorrectionSpan(inserting: inserted, in: target)
+        } else if let baseline = correctionDraft(at: target),
+                  let offset = correctionOffset(of: inserted, in: baseline, target: target) {
+            span = DictatedCorrectionSpan(insertedText: inserted, in: baseline, at: offset)
+        } else {
+            span = nil
+        }
+        guard let span else {
+            logger.notice("correction baseline unavailable anchor=\(target.id.uuidString, privacy: .public) acknowledged_paste=\(awaitingPasteReadback, privacy: .public)")
             return
         }
         let observer = MacCorrectionObservation(
-            anchorID: target.id, pid: target.focus.pid, span: span,
+            anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: awaitingPasteReadback,
             readDraft: { [weak self] in self?.correctionDraft(at: target, allowingFocusOn: $0) },
             submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: target) },
             keyboardSearch: target.web && attribute(kAXSubroleAttribute, in: target.focus.field) as? String == "AXSearchField",
@@ -264,6 +273,21 @@ public final class MacTextTargeting: TextTargeting {
             }
         )
         if observer.start() { correctionObservation = observer }
+    }
+
+    private func expectedCorrectionSpan(inserting text: String, in target: Snapshot) -> DictatedCorrectionSpan? {
+        guard let before = target.webTextAtCapture ?? completeCorrectionContext(target.state) else { return nil }
+        if before.isEmpty, target.state.selection == nil {
+            return DictatedCorrectionSpan(inserting: text, into: before, at: 0)
+        }
+        guard let range = target.state.selection, range.length == 0, range.location <= before.utf16.count else {
+            return nil
+        }
+        // An empty serializer is insufficient if the pre-paste AX count was nonzero.
+        if let count = target.state.characterCount, count != before.utf16.count { return nil }
+        let prefix = String(decoding: before.utf16.prefix(range.location), as: UTF16.self)
+        return DictatedCorrectionSpan(inserting: text, into: normalizeWebLineEndings(before),
+                                      at: normalizeWebLineEndings(prefix).utf16.count)
     }
 
     private func correctionOffset(of text: String, in baseline: String, target: Snapshot) -> Int? {
@@ -776,13 +800,21 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func boundedEditorContents(in field: AXUIElement) -> String? {
-        if let value = shortValue(in: field) { return value as String }
-        if let count = attribute(kAXNumberOfCharactersAttribute, in: field) as? Int, count >= 0 {
+        let value = shortValue(in: field)
+        let count = attribute(kAXNumberOfCharactersAttribute, in: field) as? Int
+        if let value, count == value.length || (count == nil && value.length > 0) { return value as String }
+        if let count, count > 0 {
             guard count <= maximumSelectionLength else { return nil }
-            let info = FieldText(count: count, shortValue: nil)
-            if let content = readText(in: field, range: CFRange(location: 0, length: count), info: info) {
+            let info = FieldText(count: count, shortValue: value)
+            let wholeRange = CFRange(location: 0, length: count)
+            if let content = readText(in: field, range: wholeRange, info: info) {
                 return content
             }
+            var range = wholeRange
+            if let parameter = AXValueCreate(.cfRange, &range),
+               let attributed = parameterizedAttribute(kAXAttributedStringForRangeParameterizedAttribute,
+                                                        in: field, parameter: parameter) as? NSAttributedString,
+               attributed.length == count { return attributed.string }
         }
         // Chromium exposes the editor's own text marker range even when AXValue
         // or a numeric range is omitted. Request the field, never the whole web area.
@@ -791,7 +823,10 @@ public final class MacTextTargeting: TextTargeting {
               let count = parameterizedAttribute("AXLengthForTextMarkerRange", in: field, parameter: range) as? Int,
               (0...maximumSelectionLength).contains(count),
               let text = parameterizedAttribute("AXStringForTextMarkerRange", in: field, parameter: range) as? String,
-              text.utf16.count == count else { return nil }
+              text.utf16.count == count else {
+            if let value, value.length > 0 { return value as String }
+            return count == 0 || (count == nil && value?.length == 0) ? "" : nil
+        }
         return text
     }
 
@@ -865,9 +900,10 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func shortValue(in field: AXUIElement) -> NSString? {
-        guard let value = attribute(kAXValueAttribute, in: field) as? NSString,
-              value.length <= maximumSelectionLength else { return nil }
-        return value
+        let value = attribute(kAXValueAttribute, in: field)
+        let text = (value as? NSString) ?? (value as? NSAttributedString)?.string as NSString?
+        guard let text, text.length <= maximumSelectionLength else { return nil }
+        return text
     }
 
     private func isSettable(_ name: String, in element: AXUIElement) -> Bool {

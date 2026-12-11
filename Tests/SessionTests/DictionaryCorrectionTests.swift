@@ -6,6 +6,8 @@ final class DictionaryCorrectionTests: XCTestCase {
         XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Cloud", edited: "Claude"), "Claude")
         XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Use ‘Cloud’.", edited: "Use ‘Claude’."), "Claude")
         XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Use claude.", edited: "Use Claude."), "Claude")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "你知道 Octo 系统吗？", edited: "你知道 OCTO 系统吗？"), "OCTO")
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "你知道Octo系统吗？", edited: "你知道OCTO系统吗？"), "OCTO")
         XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Cloud Cloud", edited: "Cloud Claude"), "Claude")
     }
 

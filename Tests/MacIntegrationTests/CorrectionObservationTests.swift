@@ -23,6 +23,21 @@ final class CorrectionObservationTests: XCTestCase {
         XCTAssertNil(correctionSubmitKind("Send feedback"))
     }
 
+    func testDelayedPasteAcceptsAnExactReadbackOrAnObservedCaseCorrection() throws {
+        let original = "准备提交。"
+        let prefix = "准备"
+        let span = try XCTUnwrap(DictatedCorrectionSpan(
+            inserting: "用 Octo ", into: original, at: prefix.utf16.count
+        ))
+        XCTAssertTrue(span.matchesDelayedBaseline("准备用 Octo 提交。", mayContainCaseEdit: false))
+        XCTAssertTrue(span.matchesDelayedBaseline("准备用 OCTO 提交。", mayContainCaseEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OCTO 提交。", mayContainCaseEdit: false))
+        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OTHER 提交。", mayContainCaseEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline("准备用 OCTO 提交了。", mayContainCaseEdit: true))
+        XCTAssertFalse(span.matchesDelayedBaseline(original, mayContainCaseEdit: true))
+        XCTAssertNil(DictatedCorrectionSpan(inserting: "Octo", into: "😀", at: 1))
+    }
+
     func testSearchProofRequiresANewMatchingQueryOnTheSameOrigin() throws {
         let source = try XCTUnwrap(URL(string: "https://example.test/"))
         let valid = try XCTUnwrap(URL(string: "https://example.test/search?q=Claude+Code"))
