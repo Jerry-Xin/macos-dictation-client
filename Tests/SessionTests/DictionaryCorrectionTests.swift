@@ -47,6 +47,18 @@ final class DictionaryCorrectionTests: XCTestCase {
         ))
     }
 
+    func testWordBoldDoesNotChangeWhichNameOrTermIsLearned() {
+        XCTAssertEqual(
+            DictionaryCorrection.learnedTerm(
+                original: "我还有一个好朋友，他的名字叫周兮林。",
+                edited: "我还有一个好朋友，他的名字叫**邵熙琳**。"
+            ), "邵熙琳"
+        )
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use **Claude**."), "Claude")
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Claude.", edited: "Use **Claude**."))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use **Claude**!"))
+    }
+
     func testRejectsOtherChangesInTheSameEdit() {
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Try Claude."))
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude!"))

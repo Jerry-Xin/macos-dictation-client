@@ -6,9 +6,12 @@ public enum DictionaryCorrection {
         pattern: #"(?:名字(?:叫|是)|姓名(?:叫|是)?|名叫|全名(?:叫|是)|(?:朋友|同事|同学|搭档|老师|孩子|[他她])叫)[\p{Zs}]*[：:]?[\p{Zs}]*[「『《“\"]?([\p{Unified_Ideograph}]{2,4})(?=[\p{Zs}]*(?:$|[\p{P}\r\n]))"#
     )
     private static let standaloneHan = try! NSRegularExpression(pattern: #"\A[\p{Unified_Ideograph}]{2,4}\z"#)
+    private static let boldWord = try! NSRegularExpression(pattern: #"(?<!\*)\*\*([\p{L}\p{M}]{1,96})\*\*(?!\*)"#)
 
     /// Returns the new term when the edit corrects one word or a short Chinese name.
-    public static func learnedTerm(original: String, edited: String) -> String? {
+    public static func learnedTerm(original rawOriginal: String, edited rawEdited: String) -> String? {
+        let original = stripWordBold(rawOriginal)
+        let edited = stripWordBold(rawEdited)
         guard !original.isEmpty, !edited.isEmpty, original != edited else { return nil }
         if let name = chineseNameCorrection(original: original, edited: edited) { return name }
         let originalWords = wordRanges(in: original)
@@ -34,6 +37,10 @@ public enum DictionaryCorrection {
 
         guard original[originalEnd...] == edited[editedEnd...] else { return nil }
         return correction
+    }
+
+    private static func stripWordBold(_ value: String) -> String {
+        boldWord.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: "$1")
     }
 
     private static func chineseNameCorrection(original: String, edited: String) -> String? {

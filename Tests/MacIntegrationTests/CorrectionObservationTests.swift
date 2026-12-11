@@ -69,6 +69,17 @@ final class CorrectionObservationTests: XCTestCase {
         XCTAssertNil(state.recentDraft(before: 8.3))
     }
 
+    func testDelayedPasteCanReadBackABoldCorrectedName() throws {
+        let spokenDraft = "我还有一个好朋友，他的名字叫周兮林。"
+        let editedDraft = "我还有一个好朋友，他的名字叫**邵熙琳**。"
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: spokenDraft, into: "", at: 0))
+        var state = CorrectionDraftState(span: span, awaitingPasteReadback: true)
+        state.noteEditInput(at: 8)
+        XCTAssertEqual(state.observe(editedDraft, at: 8.1), editedDraft)
+        XCTAssertFalse(state.awaitingPasteReadback)
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: spokenDraft, edited: editedDraft), "邵熙琳")
+    }
+
     func testSearchProofRequiresANewMatchingQueryOnTheSameOrigin() throws {
         let source = try XCTUnwrap(URL(string: "https://example.test/"))
         let valid = try XCTUnwrap(URL(string: "https://example.test/search?q=Claude+Code"))
