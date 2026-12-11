@@ -146,6 +146,46 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(roundTrip, settings)
     }
 
+    func testOldDefaultShortcutMigratesWhileCustomAndRemovedBindingsSurvive() throws {
+        let oldDictation = ShortcutBinding(keyCode: 49, modifiers: 3, label: "⌃⌥Space")
+        let custom = ShortcutBinding(keyCode: 32, modifiers: 3, label: "⌃⌥U")
+        let reserved = ShortcutBinding(keyCode: 49, modifiers: ShortcutModifier.function, label: "Fn + Space")
+        var saved = DictationSettings()
+        saved.shortcuts = [
+            .dictate: [oldDictation, custom],
+            .translate: [reserved],
+            .ask: [.init(keyCode: 12, modifiers: 3, label: "⌃⌥Q")],
+        ]
+        let data = try JSONEncoder().encode(saved)
+        var oldFile = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        oldFile.removeValue(forKey: "shortcutDefaultsRevision")
+        let migrated = try JSONDecoder().decode(DictationSettings.self, from: JSONSerialization.data(withJSONObject: oldFile))
+
+        let fnOnly = try XCTUnwrap(DictationSettings.defaultShortcuts[.dictate]?.first)
+        XCTAssertEqual(migrated.shortcuts[.dictate], [fnOnly, custom])
+        XCTAssertEqual(migrated.shortcuts[.translate], [reserved])
+        XCTAssertEqual(migrated.shortcuts[.ask], saved.shortcuts[.ask])
+        XCTAssertNil(migrated.shortcuts[.rewrite])
+        XCTAssertEqual(try JSONDecoder().decode(DictationSettings.self, from: data), saved)
+    }
+
+    @MainActor func testMissingAccessibilityShowsActionAndKeepsResultAvailable() async {
+        let recorder = RecorderDouble()
+        let target = TargetDouble()
+        target.anchor = nil
+        let session = SessionCoordinator(
+            recorder: recorder, target: target, providers: [ProviderDouble { _ in "可复制" }],
+            accessibilityAllowed: { false }, keyForProvider: { _ in "test-credential" }
+        )
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        await waitUntil { session.snapshot.phase == .preview }
+
+        XCTAssertTrue(session.snapshot.needsAccessibility)
+        XCTAssertEqual(session.snapshot.result, "可复制")
+        XCTAssertTrue(target.deliveries.isEmpty)
+    }
+
     @MainActor func testLanguageAndVocabularyReachProviderAndHistoryReceivesOneCleanResult() async {
         let session = makeSession(RecorderDouble(), TargetDouble(), ProviderDouble { request in
             XCTAssertEqual(request.languageHint, "yue-Hant-HK")
@@ -197,7 +237,7 @@ final class SessionTests: XCTestCase {
 }
 
 @MainActor private final class TargetDouble: TextTargeting {
-    var anchor = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
+    var anchor: FocusAnchor? = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
     var deliveries: [(String, Bool)] = []
     var discarded = 0
     var result: DeliveryResult = .inserted

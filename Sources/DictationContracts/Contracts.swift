@@ -163,10 +163,12 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var sourceText: String?
     public var canRetry: Bool
     public var canReplace: Bool
+    public var needsAccessibility: Bool
 
     public init(
         phase: SessionPhase = .idle, message: String = "就绪", result: String? = nil,
-        sourceText: String? = nil, canRetry: Bool = false, canReplace: Bool = false
+        sourceText: String? = nil, canRetry: Bool = false, canReplace: Bool = false,
+        needsAccessibility: Bool = false
     ) {
         self.phase = phase
         self.message = message
@@ -174,5 +176,6 @@ public struct SessionSnapshot: Equatable, Sendable {
         self.sourceText = sourceText
         self.canRetry = canRetry
         self.canReplace = canReplace
+        self.needsAccessibility = needsAccessibility
     }
 }

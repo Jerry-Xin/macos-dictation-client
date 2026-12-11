@@ -14,6 +14,7 @@ import Foundation
     private let providers: [ProviderID: any SpeechProvider]
     private let keyForProvider: (ProviderID) throws -> String?
     private let maximumDuration: TimeInterval
+    private let accessibilityAllowed: () -> Bool
     private var session: Session?
     private var task: Task<Void, Never>?
     private var timer: Task<Void, Never>?
@@ -30,12 +31,14 @@ import Foundation
         target: any TextTargeting,
         providers: [any SpeechProvider],
         maximumDuration: TimeInterval = 120,
+        accessibilityAllowed: @escaping () -> Bool = { true },
         keyForProvider: @escaping (ProviderID) throws -> String?
     ) {
         self.recorder = recorder
         self.target = target
         self.providers = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
         self.maximumDuration = maximumDuration
+        self.accessibilityAllowed = accessibilityAllowed
         self.keyForProvider = keyForProvider
     }
 
@@ -75,6 +78,14 @@ import Foundation
         clearSession()
         language = settings.interfaceLanguage
         do {
+            if settings.mode == .rewrite, !accessibilityAllowed() {
+                snapshot = SessionSnapshot(
+                    phase: .failed,
+                    message: language.text("改写选区需要辅助功能权限。", "Selection rewriting requires Accessibility access."),
+                    needsAccessibility: true
+                )
+                return
+            }
             guard let key = try keyForProvider(settings.provider), !key.isEmpty else {
                 snapshot = SessionSnapshot(phase: .failed, message: language.text("请先在设置中保存 \(settings.provider.title) API Key。", "Save your \(settings.provider.title) API key in Settings first."))
                 return
@@ -164,9 +175,20 @@ import Foundation
             )
             return
         }
-        guard settings.autoPaste, settings.mode != .ask, let anchor = session.anchor, anchor.isEditable else {
+        guard settings.autoPaste, settings.mode != .ask else {
             releaseAnchor()
             snapshot = SessionSnapshot(phase: .preview, message: language.text("成稿已就绪", "Result ready"), result: text)
+            return
+        }
+        guard let anchor = session.anchor, anchor.isEditable else {
+            releaseAnchor()
+            let needsAccessibility = !accessibilityAllowed()
+            let message = needsAccessibility
+                ? language.text("已生成文字。开启辅助功能后，下次可自动写入。", "Result ready. Grant Accessibility access to insert future results.")
+                : language.text("已生成文字。录音开始时未找到可写入的输入框，请复制。", "Result ready. No editable field was found when recording began. Copy the result to insert it.")
+            snapshot = SessionSnapshot(
+                phase: .preview, message: message, result: text, needsAccessibility: needsAccessibility
+            )
             return
         }
         snapshot = SessionSnapshot(phase: .delivering, message: language.text("正在校验输入位置…", "Checking the input location…"), result: text)
@@ -181,7 +203,13 @@ import Foundation
         case .inserted:
             snapshot = SessionSnapshot(message: replacing ? language.text("已替换原选区", "Selection replaced") : language.text("已粘贴", "Pasted"), result: text)
         case .previewRequired:
-            snapshot = SessionSnapshot(phase: .preview, message: language.text("目标已变化或无法安全写入，请手动复制。", "The target changed or could not be safely edited. Copy the result to insert it."), result: text)
+            let needsAccessibility = !accessibilityAllowed()
+            let message = needsAccessibility
+                ? language.text("辅助功能权限已关闭，请复制成稿。", "Accessibility access is off. Copy the result to insert it.")
+                : language.text("目标已变化或无法安全写入，请手动复制。", "The target changed or could not be safely edited. Copy the result to insert it.")
+            snapshot = SessionSnapshot(
+                phase: .preview, message: message, result: text, needsAccessibility: needsAccessibility
+            )
         case .unknown:
             snapshot = SessionSnapshot(phase: .preview, message: language.text("粘贴结果未确认，请先检查目标字段。", "Paste could not be confirmed. Check the target field."), result: text)
         }

@@ -56,6 +56,14 @@ public struct MicrophoneDevice: Identifiable, Equatable, Sendable {
 
 public struct DictationSettings: Codable, Equatable, Sendable {
     public static let defaultShortcuts: [DictationMode: [ShortcutBinding]] = [
+        .dictate: [.init(keyCode: 63, modifiers: ShortcutModifier.function, label: "Fn")],
+        .translate: [.init(keyCode: 56, modifiers: ShortcutModifier.function | ShortcutModifier.shift, label: "Fn + Left Shift")],
+        .ask: [.init(keyCode: 49, modifiers: ShortcutModifier.function, label: "Fn + Space")],
+        .rewrite: [.init(keyCode: 15, modifiers: ShortcutModifier.function, label: "Fn + R")],
+        .verbatim: [.init(keyCode: 9, modifiers: ShortcutModifier.function, label: "Fn + V")],
+    ]
+
+    private static let previousDefaultShortcuts: [DictationMode: [ShortcutBinding]] = [
         .dictate: [.init(keyCode: 49, modifiers: 3, label: "⌃⌥Space")],
         .translate: [.init(keyCode: 17, modifiers: 3, label: "⌃⌥T")],
         .ask: [.init(keyCode: 12, modifiers: 3, label: "⌃⌥Q")],
@@ -71,6 +79,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var autoPaste = true
     public var useSelectionForAsk = false
     public var shortcuts = Self.defaultShortcuts
+    private var shortcutDefaultsRevision = 2
     public var interfaceLanguage: InterfaceLanguage = .chinese
     public var languageHint: String?
     public var writingVariant: String?
@@ -84,7 +93,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case provider, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
-        case shortcuts, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
+        case shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
 
     public init(from decoder: any Decoder) throws {
@@ -109,7 +118,11 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         style = try data.decodeIfPresent(String.self, forKey: .style) ?? style
         autoPaste = try data.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? autoPaste
         useSelectionForAsk = try data.decodeIfPresent(Bool.self, forKey: .useSelectionForAsk) ?? useSelectionForAsk
-        shortcuts = try data.decodeIfPresent([DictationMode: [ShortcutBinding]].self, forKey: .shortcuts) ?? shortcuts
+        if let savedShortcuts = try data.decodeIfPresent([DictationMode: [ShortcutBinding]].self, forKey: .shortcuts) {
+            shortcuts = savedShortcuts
+            let revision = try data.decodeIfPresent(Int.self, forKey: .shortcutDefaultsRevision) ?? 1
+            if revision < shortcutDefaultsRevision { migratePreviousShortcutDefaults() }
+        }
         interfaceLanguage = try data.decodeIfPresent(InterfaceLanguage.self, forKey: .interfaceLanguage) ?? interfaceLanguage
         languageHint = try data.decodeIfPresent(String.self, forKey: .languageHint)
         writingVariant = try data.decodeIfPresent(String.self, forKey: .writingVariant)
@@ -118,5 +131,15 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         appearance = try data.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? appearance
         showInDock = try data.decodeIfPresent(Bool.self, forKey: .showInDock) ?? showInDock
         historyRetention = try data.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention) ?? historyRetention
+    }
+
+    private mutating func migratePreviousShortcutDefaults() {
+        for mode in DictationMode.allCases {
+            guard let old = Self.previousDefaultShortcuts[mode]?.first,
+                  let replacement = Self.defaultShortcuts[mode]?.first,
+                  let index = shortcuts[mode]?.firstIndex(where: { $0.matches(old) }),
+                  !shortcuts.values.joined().contains(where: { $0.matches(replacement) }) else { continue }
+            shortcuts[mode]?[index] = replacement
+        }
     }
 }

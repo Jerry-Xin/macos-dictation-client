@@ -40,10 +40,12 @@ public struct SessionPanelView: View {
     let onCopy: () -> Void
     let onReplace: () -> Void
     let onRetry: () -> Void
+    let onRequestAccessibility: () -> Void
 
     public init(
         snapshot: SessionSnapshot, language: InterfaceLanguage = .chinese, onStop: @escaping () -> Void, onClose: @escaping () -> Void,
-        onCopy: @escaping () -> Void, onReplace: @escaping () -> Void, onRetry: @escaping () -> Void
+        onCopy: @escaping () -> Void, onReplace: @escaping () -> Void, onRetry: @escaping () -> Void,
+        onRequestAccessibility: @escaping () -> Void = {}
     ) {
         self.snapshot = snapshot
         self.language = language
@@ -52,6 +54,7 @@ public struct SessionPanelView: View {
         self.onCopy = onCopy
         self.onReplace = onReplace
         self.onRetry = onRetry
+        self.onRequestAccessibility = onRequestAccessibility
     }
 
     public var body: some View {
@@ -85,6 +88,10 @@ public struct SessionPanelView: View {
             HStack {
                 if snapshot.phase == .recording {
                     Button(language.text("停止", "Stop"), action: onStop).buttonStyle(.borderedProminent)
+                }
+                if snapshot.needsAccessibility {
+                    Button(language.text("开启辅助功能", "Grant Accessibility"), action: onRequestAccessibility)
+                        .buttonStyle(.borderedProminent)
                 }
                 if snapshot.canRetry { Button(language.text("重试", "Retry"), action: onRetry).buttonStyle(.borderedProminent) }
                 if snapshot.canReplace { Button(language.text("替换原选区", "Replace selection"), action: onReplace).buttonStyle(.borderedProminent) }

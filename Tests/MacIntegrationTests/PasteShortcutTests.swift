@@ -1,3 +1,4 @@
+import ApplicationServices
 import Carbon
 import XCTest
 
@@ -15,6 +16,33 @@ final class PasteShortcutTests: XCTestCase {
     func testMissingLayoutDataRequiresPreview() throws {
         let empty = try XCTUnwrap(CFDataCreate(kCFAllocatorDefault, nil, 0))
         XCTAssertNil(PasteShortcut.keyCode(in: empty, keyboardType: 40))
+    }
+
+    func testSelectedTextWriteOnlyFallsBackAfterExplicitUnsupportedError() {
+        XCTAssertTrue(canUsePasteAfterSelectedTextError(.attributeUnsupported))
+        XCTAssertTrue(canUsePasteAfterSelectedTextError(.notImplemented))
+        XCTAssertFalse(canUsePasteAfterSelectedTextError(.success))
+        XCTAssertFalse(canUsePasteAfterSelectedTextError(.cannotComplete))
+        XCTAssertFalse(canUsePasteAfterSelectedTextError(.failure))
+        XCTAssertFalse(canUsePasteAfterSelectedTextError(.apiDisabled))
+        XCTAssertFalse(canUsePasteAfterSelectedTextError(.invalidUIElement))
+    }
+
+    func testInsertionConfirmationAccountsForUTF16AndSelectedReplacement() {
+        let original = CFRange(location: 4, length: 2)
+        let length = "说🌱".utf16.count
+        let caret = CFRange(location: 7, length: 0)
+        let inserted = CFRange(location: 4, length: 3)
+
+        XCTAssertTrue(matchesInsertedSelection(caret, replacing: original, length: length, maySelectInsertedText: false))
+        XCTAssertTrue(matchesInsertedSelection(inserted, replacing: original, length: length, maySelectInsertedText: true))
+        XCTAssertFalse(matchesInsertedSelection(inserted, replacing: original, length: length, maySelectInsertedText: false))
+        XCTAssertFalse(matchesInsertedSelection(original, replacing: original, length: length, maySelectInsertedText: true))
+    }
+
+    func testInsertionConfirmationRejectsOutOfRangeCaret() {
+        let original = CFRange(location: Int.max, length: 0)
+        XCTAssertFalse(matchesInsertedSelection(original, replacing: original, length: 1, maySelectInsertedText: false))
     }
 
     private func layoutData(id: String) throws -> CFData {

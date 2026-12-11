@@ -105,10 +105,9 @@ final class ProviderTests: XCTestCase {
         let session = makeSession { request in
             let body = try Self.jsonBody(request)
             let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
-            let parts = try XCTUnwrap(messages.last?["content"] as? [[String: Any]])
+            let parts = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
             let audio = try XCTUnwrap(parts.last?["input_audio"] as? [String: String])
-            let metadata = try XCTUnwrap(parts.first?["text"] as? String)
-            let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: String])
+            let prompt = try XCTUnwrap(parts.first?["text"] as? String)
 
             XCTAssertEqual(request.url?.host, "api.openai.com")
             XCTAssertEqual(request.url?.path, "/v1/chat/completions")
@@ -116,11 +115,15 @@ final class ProviderTests: XCTestCase {
             XCTAssertEqual(body["model"] as? String, "gpt-audio-1.5")
             XCTAssertEqual(body["modalities"] as? [String], ["text"])
             XCTAssertEqual(body["store"] as? Bool, false)
+            XCTAssertEqual(messages.compactMap { $0["role"] as? String }, ["user"])
+            XCTAssertEqual(parts.compactMap { $0["type"] as? String }, ["text", "input_audio"])
             XCTAssertEqual(audio["format"], "wav")
             XCTAssertEqual(audio["data"], "UklGRg==")
-            XCTAssertEqual(context["input_language_hint"], "cmn-Hans-CN")
-            XCTAssertEqual(context["writing_variant"], "zh-Hant-TW")
-            XCTAssertTrue((messages.first?["content"] as? String)?.contains("explicit self-corrections") == true)
+            XCTAssertTrue(prompt.hasPrefix("Turn the recording into ready-to-paste writing"))
+            XCTAssertTrue(prompt.contains("explicit self-corrections"))
+            XCTAssertTrue(prompt.contains("Do not repeat the reference data"))
+            XCTAssertTrue(prompt.contains(#""input_language_hint":"cmn-Hans-CN""#))
+            XCTAssertTrue(prompt.contains(#""writing_variant":"zh-Hant-TW""#))
 
             return (200, """
             {"choices":[{"finish_reason":"stop","message":{"content":"周三下午三点。"}}]}
@@ -239,12 +242,12 @@ final class ProviderTests: XCTestCase {
             let payload = try Self.jsonBody(request)
             let messages = try XCTUnwrap(payload["messages"] as? [[String: Any]])
             let userParts = try XCTUnwrap(messages.last?["content"] as? [[String: Any]])
-            let input = try XCTUnwrap(userParts.first?["text"] as? String)
-            let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String])
+            let prompt = try XCTUnwrap(userParts.first?["text"] as? String)
 
             XCTAssertEqual(request.url?.path, "/v1/chat/completions")
             XCTAssertEqual(payload["model"] as? String, "gpt-audio-1.5")
-            XCTAssertEqual(context["target_language"], "Japanese")
+            XCTAssertTrue(prompt.hasPrefix("Translate the spoken content"))
+            XCTAssertTrue(prompt.contains(#""target_language":"Japanese""#))
             XCTAssertEqual(userParts.last?["type"] as? String, "input_audio")
             return (200, """
             {"choices":[{"finish_reason":"stop","message":{"content":"こんにちは"}}]}
@@ -268,6 +271,36 @@ final class ProviderTests: XCTestCase {
             return try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
         }
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testOpenAIRejectsEchoedContextAndInternalSeparator() async {
+        let request = ProviderRequest(audio: audio, mode: .dictate, languageHint: "zh", writingVariant: "CN")
+        let echo = #"{"writing_variant": "CN", "input_language_hint": "zh"}"#
+        for output in [echo, echo + "<|im_sep|>周三下午三点。"] {
+            let session = makeSession { _ in (200, try Self.completionText(output)) }
+            await assertError(.invalidResponse) {
+                try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+            }
+            XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        }
+    }
+
+    func testOpenAIExtractsFinalTextFromAudioModelEnvelope() async throws {
+        let output = #"{"final_text":"这是写回测试。"}"#
+        for formatted in [output, "```json\n" + output + "\n```"] {
+            let session = makeSession { _ in (200, try Self.completionText(formatted)) }
+            let result = try await OpenAISpeechProvider(session: session)
+                .process(ProviderRequest(audio: audio, mode: .dictate), apiKey: "test")
+            XCTAssertEqual(result, "这是写回测试。")
+        }
+    }
+
+    func testOpenAIKeepsDictatedJSON() async throws {
+        let dictatedJSON = #"{"action":"create","count":3}"#
+        let session = makeSession { _ in (200, try Self.completionText(dictatedJSON)) }
+        let request = ProviderRequest(audio: audio, mode: .dictate, languageHint: "zh", writingVariant: "CN")
+        let result = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+        XCTAssertEqual(result, dictatedJSON)
     }
 
     func testProviderErrorDoesNotExposeRemoteBody() async throws {
@@ -315,6 +348,11 @@ final class ProviderTests: XCTestCase {
           {"type":"text","text":"\(text)"}
         ]}]}
         """
+    }
+
+    private static func completionText(_ text: String) throws -> String {
+        let body = ["choices": [["finish_reason": "stop", "message": ["content": text]]]]
+        return String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
     }
 
     private static func jsonBody(_ request: URLRequest) throws -> [String: Any] {

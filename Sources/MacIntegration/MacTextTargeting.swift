@@ -39,7 +39,8 @@ public final class MacTextTargeting: TextTargeting {
             let selection = selectionRange(in: focus.field)
         else { return unidentified }
 
-        let state = fieldState(in: focus.field, selection: selection, includeSelection: includeSelection)
+        guard let state = fieldState(in: focus.field, selection: selection, includeSelection: includeSelection)
+        else { return unidentified }
         let anchor = FocusAnchor(
             appName: appName,
             bundleIdentifier: bundle,
@@ -76,8 +77,28 @@ public final class MacTextTargeting: TextTargeting {
             return .previewRequired
         }
 
+        guard let focus = validatedFocus(target, includeSelection: replaceSelection) else { return .previewRequired }
+        if target.state.hasReadableContext, isSettable(kAXSelectedTextAttribute, in: focus.field) {
+            guard
+                let current = validatedFocus(target, includeSelection: replaceSelection),
+                !Task.isCancelled
+            else { return .previewRequired }
+            let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, text as CFString)
+            if status == .success {
+                if confirmInsertion(text, into: target, maySelectInsertedText: true) { return .inserted }
+                await waitForDelivery(milliseconds: 120)
+                return confirmInsertion(text, into: target, maySelectInsertedText: true) ? .inserted : .unknown
+            }
+            guard canUsePasteAfterSelectedTextError(status) else { return .unknown }
+        }
+
+        return await paste(text, into: target, replaceSelection: replaceSelection)
+    }
+
+    private func paste(_ text: String, into target: Snapshot, replaceSelection: Bool) async -> DeliveryResult {
         guard
-            validate(target, includeSelection: replaceSelection),
+            !Task.isCancelled,
+            CGPreflightPostEventAccess(),
             let keyCode = PasteShortcut.currentKeyCode(),
             let events = makePasteEvents(keyCode: keyCode)
         else { return .previewRequired }
@@ -85,7 +106,7 @@ public final class MacTextTargeting: TextTargeting {
         let pasteboard = NSPasteboard.general
         guard
             let saved = ClipboardSnapshot.capture(pasteboard),
-            validate(target, includeSelection: replaceSelection),
+            validatedFocus(target, includeSelection: replaceSelection) != nil,
             !Task.isCancelled,
             pasteboard.changeCount == saved.changeCount
         else { return .previewRequired }
@@ -103,7 +124,7 @@ public final class MacTextTargeting: TextTargeting {
         defer { saved.restore(on: pasteboard, ifUnchanged: ownedCount) }
         guard
             PasteShortcut.currentKeyCode() == keyCode,
-            validate(target, includeSelection: replaceSelection),
+            validatedFocus(target, includeSelection: replaceSelection) != nil,
             NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid,
             !IsSecureEventInputEnabled(),
             !Task.isCancelled,
@@ -115,12 +136,16 @@ public final class MacTextTargeting: TextTargeting {
 
         // The target reads the pasteboard asynchronously. Preserve the data even if
         // the calling task is canceled after the events have already been sent.
+        await waitForDelivery(milliseconds: 450)
+        return confirmInsertion(text, into: target, maySelectInsertedText: false) ? .inserted : .unknown
+    }
+
+    private func waitForDelivery(milliseconds: Int) async {
         await withCheckedContinuation { continuation in
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(280)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(milliseconds)) {
                 continuation.resume()
             }
         }
-        return confirmInsertion(text, into: target) ? .inserted : .unknown
     }
 
     public func discard(_ anchor: FocusAnchor) {
@@ -150,6 +175,8 @@ public final class MacTextTargeting: TextTargeting {
         let afterCaret: String?
         let selectionText: String?
 
+        var hasReadableContext: Bool { characterCount != nil && beforeCaret != nil && afterCaret != nil }
+
         func matches(_ other: Self) -> Bool {
             selection.location == other.selection.location
                 && selection.length == other.selection.length
@@ -160,7 +187,7 @@ public final class MacTextTargeting: TextTargeting {
         }
     }
 
-    private func validate(_ target: Snapshot, includeSelection: Bool) -> Bool {
+    private func validatedFocus(_ target: Snapshot, includeSelection: Bool) -> Focus? {
         guard
             AXIsProcessTrusted(),
             !IsSecureEventInputEnabled(),
@@ -170,15 +197,14 @@ public final class MacTextTargeting: TextTargeting {
             target.focus.matches(current),
             !isSecureField(current.field),
             isEditable(current.field),
-            let range = selectionRange(in: current.field)
-        else { return false }
-
-        return target.state.matches(
-            fieldState(in: current.field, selection: range, includeSelection: includeSelection)
-        )
+            let range = selectionRange(in: current.field),
+            let state = fieldState(in: current.field, selection: range, includeSelection: includeSelection),
+            target.state.matches(state)
+        else { return nil }
+        return current
     }
 
-    private func confirmInsertion(_ text: String, into target: Snapshot) -> Bool {
+    private func confirmInsertion(_ text: String, into target: Snapshot, maySelectInsertedText: Bool) -> Bool {
         guard
             !IsSecureEventInputEnabled(),
             let application = NSWorkspace.shared.frontmostApplication,
@@ -190,20 +216,30 @@ public final class MacTextTargeting: TextTargeting {
         else { return false }
 
         let length = text.utf16.count
-        let start = target.state.selection.location
+        let original = target.state
+        let start = original.selection.location
         guard
             length <= maximumSelectionLength,
-            start <= Int.max - length,
-            selection.location == start + length,
-            selection.length == 0
+            matchesInsertedSelection(selection, replacing: original.selection, length: length,
+                                     maySelectInsertedText: maySelectInsertedText)
         else { return false }
 
-        if let oldCount = target.state.characterCount, let newCount = characterCount(in: current.field) {
-            let replacedLength = target.state.selection.length
-            guard oldCount >= replacedLength, oldCount - replacedLength <= Int.max - length else { return false }
-            if newCount != oldCount - replacedLength + length { return false }
+        let info = textInfo(in: current.field)
+        if let oldCount = original.characterCount {
+            let replacedLength = original.selection.length
+            guard oldCount >= replacedLength, oldCount - replacedLength <= Int.max - length,
+                  info.count == oldCount - replacedLength + length else { return false }
         }
-        return readText(in: current.field, range: CFRange(location: start, length: length)) == text
+        let prefixStart = max(0, start - observationLength)
+        if let before = original.beforeCaret,
+           readText(in: current.field, range: CFRange(location: prefixStart, length: start - prefixStart), info: info) != before {
+            return false
+        }
+        if let after = original.afterCaret,
+           readText(in: current.field, range: CFRange(location: start + length, length: after.utf16.count), info: info) != after {
+            return false
+        }
+        return readText(in: current.field, range: CFRange(location: start, length: length), info: info) == text
     }
 
     private func focusedField(in application: NSRunningApplication) -> Focus? {
@@ -232,8 +268,8 @@ public final class MacTextTargeting: TextTargeting {
         else { return false }
 
         if let enabled = attribute(kAXEnabledAttribute, in: field) as? Bool, !enabled { return false }
+        if let editable = attribute("AXEditable", in: field) as? Bool { return editable }
         return isSettable(kAXValueAttribute, in: field) || isSettable(kAXSelectedTextAttribute, in: field)
-            || attribute("AXEditable", in: field) as? Bool == true
     }
 
     private func isSecureField(_ field: AXUIElement) -> Bool {
@@ -241,25 +277,26 @@ public final class MacTextTargeting: TextTargeting {
             || attribute(kAXRoleAttribute, in: field) as? String == kAXSecureTextFieldSubrole
     }
 
-    private func fieldState(in field: AXUIElement, selection: CFRange, includeSelection: Bool) -> FieldState {
-        let count = characterCount(in: field)
+    private func fieldState(in field: AXUIElement, selection: CFRange, includeSelection: Bool) -> FieldState? {
+        let info = textInfo(in: field)
         let start = max(0, selection.location - observationLength)
         let end = selection.location + selection.length
+        if let count = info.count, end > count { return nil }
         let before = CFRange(location: start, length: selection.location - start)
-        let after = count.map { CFRange(location: end, length: min(observationLength, max(0, $0 - end))) }
+        let after = info.count.map { CFRange(location: end, length: min(observationLength, $0 - end)) }
         let selectedText: String? = if includeSelection, selection.length > 0, selection.length <= maximumSelectionLength {
-            readText(in: field, range: selection)
+            readText(in: field, range: selection, info: info)
                 ?? (attribute(kAXSelectedTextAttribute, in: field) as? String)
-                    .flatMap { $0.utf16.count <= maximumSelectionLength ? $0 : nil }
+                    .flatMap { $0.utf16.count == selection.length ? $0 : nil }
         } else {
             nil
         }
 
         return FieldState(
             selection: selection,
-            characterCount: count,
-            beforeCaret: readText(in: field, range: before),
-            afterCaret: after.flatMap { readText(in: field, range: $0) },
+            characterCount: info.count,
+            beforeCaret: readText(in: field, range: before, info: info),
+            afterCaret: after.flatMap { readText(in: field, range: $0, info: info) },
             selectionText: selectedText
         )
     }
@@ -290,35 +327,48 @@ public final class MacTextTargeting: TextTargeting {
         return range
     }
 
-    private func characterCount(in field: AXUIElement) -> Int? {
-        guard
-            let count = attribute(kAXNumberOfCharactersAttribute, in: field) as? Int,
-            count >= 0
-        else { return nil }
-        return count
+    private struct FieldText {
+        let count: Int?
+        let shortValue: NSString?
     }
 
-    private func readText(in field: AXUIElement, range: CFRange) -> String? {
+    private func textInfo(in field: AXUIElement) -> FieldText {
+        if let count = attribute(kAXNumberOfCharactersAttribute, in: field) as? Int, count >= 0 {
+            return FieldText(count: count, shortValue: nil)
+        }
+        // Single-line controls can omit AXNumberOfCharacters. Only read AXValue
+        // without a reported size for these controls, never for a document editor.
+        let role = attribute(kAXRoleAttribute, in: field) as? String
+        let value = role == kAXTextFieldRole || role == kAXComboBoxRole ? shortValue(in: field) : nil
+        return FieldText(count: value?.length, shortValue: value)
+    }
+
+    private func readText(in field: AXUIElement, range: CFRange, info: FieldText) -> String? {
         if range.length == 0 { return "" }
         var range = range
         guard let rangeValue = AXValueCreate(.cfRange, &range) else { return nil }
         var value: CFTypeRef?
         if AXUIElementCopyParameterizedAttributeValue(
             field, kAXStringForRangeParameterizedAttribute as CFString, rangeValue, &value
-        ) == .success {
-            return value as? String
+        ) == .success, let text = value as? String, text.utf16.count == range.length {
+            return text
         }
 
-        // Some small text fields only expose AXValue. Avoid reading a whole document.
+        // Read whole values only when the size of the editable control is bounded.
         guard
-            let count = characterCount(in: field),
+            let count = info.count,
             count <= maximumSelectionLength,
-            range.location + range.length <= count,
-            let contents = attribute(kAXValueAttribute, in: field) as? String
+            range.location <= count, range.length <= count - range.location,
+            let storage = info.shortValue ?? shortValue(in: field),
+            storage.length == count
         else { return nil }
-        let storage = contents as NSString
-        guard range.location + range.length <= storage.length else { return nil }
         return storage.substring(with: NSRange(location: range.location, length: range.length))
+    }
+
+    private func shortValue(in field: AXUIElement) -> NSString? {
+        guard let value = attribute(kAXValueAttribute, in: field) as? NSString,
+              value.length <= maximumSelectionLength else { return nil }
+        return value
     }
 
     private func isSettable(_ name: String, in element: AXUIElement) -> Bool {
@@ -352,6 +402,19 @@ public final class MacTextTargeting: TextTargeting {
             || identifier.hasPrefix("com.1password.") || identifier.hasPrefix("com.agilebits.")
             || identifier.hasPrefix("com.bitwarden.")
     }
+}
+
+func canUsePasteAfterSelectedTextError(_ error: AXError) -> Bool {
+    // A timeout or other transport failure does not tell us whether the write happened.
+    error == .attributeUnsupported || error == .notImplemented
+}
+
+func matchesInsertedSelection(
+    _ selection: CFRange, replacing original: CFRange, length: Int, maySelectInsertedText: Bool
+) -> Bool {
+    guard length > 0, original.location >= 0, original.location <= Int.max - length else { return false }
+    return (selection.location == original.location + length && selection.length == 0)
+        || (maySelectInsertedText && selection.location == original.location && selection.length == length)
 }
 
 private struct ClipboardSnapshot {

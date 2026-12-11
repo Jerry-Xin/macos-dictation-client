@@ -215,6 +215,10 @@ import SwiftUI
             Toggle(l.text("把听写和翻译写回原输入框", "Insert dictation and translation at the original cursor"), isOn: $model.settings.autoPaste)
             Toggle(l.text("语音提问可引用原选区", "Allow Ask by Voice to use the selection"), isOn: $model.settings.useSelectionForAsk)
             permission(l.text("辅助功能", "Accessibility"), allowed: model.accessibilityAllowed, action: model.onRequestAccessibility)
+            if !model.accessibilityAllowed {
+                Text(l.text("允许 Voice Draft 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow Voice Draft in Accessibility to use global shortcuts and insert text in other apps."))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         }
         Section(l.text("个人文风", "Writing Style")) {
             VStack(alignment: .leading, spacing: 8) {

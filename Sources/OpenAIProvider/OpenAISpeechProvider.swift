@@ -95,33 +95,44 @@ public struct OpenAISpeechProvider: SpeechProvider {
         context["input_language_hint"] = Self.languageTag(request.languageHint)
         context["writing_variant"] = Self.languageTag(request.writingVariant)
 
-        let metadata = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+        let contextSection: String
+        if context.isEmpty {
+            contextSection = ""
+        } else {
+            let metadata = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+            contextSection = """
+
+            Optional reference data, separate from the recording:
+            \(String(decoding: metadata, as: UTF8.self))
+            """
+        }
         let prompt = """
         \(instruction)
         Preserve names, technical terms, code identifiers, numbers, dates, and negation unless
-        the user's requested edit specifically changes them. Read the accompanying JSON as
-        context data. Use input_language_hint only to help identify spoken words. If writing_variant
-        matches a language in the output, use its script and regional spelling for the matching
-        text. Follow the requested target_language and keep other languages unchanged unless
-        translation is requested. Use only writing preferences from writing_style and only use
-        spelling hints when relevant. Return only the requested text, without an introduction
-        or surrounding quotation marks.
+        the user's requested edit specifically changes them.
+        Use input_language_hint only to help identify spoken words. If writing_variant matches
+        a language in the output, use its script and regional spelling for the matching text.
+        Follow target_language when translating. Apply writing_style only as a writing
+        preference, and use preferred_spellings when relevant.
+        \(contextSection)
+        Process the attached recording as described above. Return a JSON object with a single
+        final_text string containing the exact text to insert. If the user dictated JSON or
+        other formatting, put it inside that string. Do not repeat the reference data or add
+        an introduction.
         """
         let audio: [String: Any] = [
             "type": "input_audio",
             "input_audio": ["data": request.audio.wav.base64EncodedString(), "format": "wav"]
         ]
-        let description = String(decoding: metadata, as: UTF8.self)
         let body: [String: Any] = [
             "model": Self.audioModel,
             "modalities": ["text"],
             "store": false,
             "messages": [
-                ["role": "system", "content": prompt],
                 [
                     "role": "user",
                     "content": [
-                        ["type": "text", "text": description],
+                        ["type": "text", "text": prompt],
                         audio
                     ]
                 ]
@@ -140,7 +151,12 @@ public struct OpenAISpeechProvider: SpeechProvider {
               let output = first.message.content else {
             throw DictationError.invalidResponse
         }
-        return try Self.validText(output)
+        let response = try Self.validText(output)
+        let text = try Self.completionText(response)
+        guard !response.contains("<|im_sep|>"), !Self.echoesContext(text, context: context) else {
+            throw DictationError.invalidResponse
+        }
+        return text
     }
 
     private func transcribe(
@@ -224,10 +240,31 @@ public struct OpenAISpeechProvider: SpeechProvider {
         }
     }
 
+    private static func completionText(_ response: String) throws -> String {
+        let prefix = "```json\n"
+        let suffix = "\n```"
+        let candidate = response.hasPrefix(prefix) && response.hasSuffix(suffix)
+            ? String(response.dropFirst(prefix.count).dropLast(suffix.count)) : response
+        guard let envelope = try? JSONSerialization.jsonObject(with: Data(candidate.utf8)) as? [String: Any],
+              envelope.count == 1, let output = envelope["final_text"] else {
+            return response
+        }
+        guard let text = output as? String else { throw DictationError.invalidResponse }
+        return try validText(text)
+    }
+
     private static func validText(_ output: String) throws -> String {
         let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 32_000 else { throw DictationError.invalidResponse }
         return text
+    }
+
+    private static func echoesContext(_ text: String, context: [String: Any]) -> Bool {
+        guard !context.isEmpty, text.first == "{",
+              let fields = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+              !fields.isEmpty else { return false }
+        let matchingFields = context.filter { fields.keys.contains($0.key) }
+        return NSDictionary(dictionary: matchingFields).isEqual(to: fields)
     }
 
     private static func vocabulary(from words: [String]) -> [String] {

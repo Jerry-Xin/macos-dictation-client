@@ -3,12 +3,33 @@ import CoreGraphics
 
 enum PasteShortcut {
     static func currentKeyCode() -> CGKeyCode? {
+        let keyboardType = UInt32(LMGetKbdType())
+        if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let key = keyCode(in: source, keyboardType: keyboardType) {
+            return key
+        }
+
+        // Input methods can use the last ASCII layout to handle Command shortcuts.
+        // Standalone layouts keep their own Command mapping.
         guard
-            let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+            let inputMethod = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+            let property = TISGetInputSourceProperty(inputMethod, kTISPropertyInputSourceType),
+            let asciiLayout = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+        else { return nil }
+        let type = Unmanaged<CFString>.fromOpaque(property).takeUnretainedValue()
+        guard type == kTISTypeKeyboardInputMode || type == kTISTypeKeyboardInputMethodWithoutModes
+            || type == kTISTypeKeyboardInputMethodModeEnabled else { return nil }
+        return keyCode(in: asciiLayout, keyboardType: keyboardType)
+    }
+
+    private static func keyCode(in source: TISInputSource, keyboardType: UInt32) -> CGKeyCode? {
+        guard
             let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
         else { return nil }
-        let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
-        return keyCode(in: data, keyboardType: UInt32(LMGetKbdType()))
+        return withExtendedLifetime(source) {
+            let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
+            return keyCode(in: data, keyboardType: keyboardType)
+        }
     }
 
     static func keyCode(in data: CFData, keyboardType: UInt32) -> CGKeyCode? {

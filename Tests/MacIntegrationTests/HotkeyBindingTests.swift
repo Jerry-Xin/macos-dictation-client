@@ -35,6 +35,99 @@ final class HotkeyBindingTests: XCTestCase {
         XCTAssertNil(hotkeys.mode(forKeyCode: UInt16(kVK_Escape), modifiers: .maskControl))
     }
 
+    @MainActor func testFnAloneFiresOnReleaseExactlyOnce() {
+        let global = fnDefaults()
+        let fn = UInt16(kVK_Function)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .toggle(.dictate))
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .forward)
+
+        global.bindings = [:]
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .forward)
+    }
+
+    @MainActor func testLeftShiftOverlapWorksInBothOrders() {
+        let global = fnDefaults()
+        let fn = UInt16(kVK_Function)
+        let leftShift = UInt16(kVK_Shift)
+        let together: CGEventFlags = [.maskShift, .maskSecondaryFn]
+
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: leftShift, flags: together), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: leftShift, flags: .maskSecondaryFn), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .toggle(.translate))
+
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: leftShift, flags: .maskShift), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: together), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskShift), .toggle(.translate))
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: leftShift, flags: []), .forward)
+    }
+
+    @MainActor func testFnOrdinaryKeyConsumesRepeatWithoutAlsoFiringFnAlone() {
+        let global = fnDefaults()
+        let fn = UInt16(kVK_Function)
+        let space = UInt16(kVK_Space)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.keyDown, keyCode: space, flags: .maskSecondaryFn), .toggle(.ask))
+        XCTAssertEqual(global.route(.keyDown, keyCode: space, flags: .maskSecondaryFn, isRepeat: true), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .consume)
+        XCTAssertEqual(global.route(.keyDown, keyCode: space, flags: [], isRepeat: true), .consume)
+        XCTAssertEqual(global.route(.keyUp, keyCode: space, flags: []), .consume)
+        XCTAssertEqual(global.route(.keyDown, keyCode: space, flags: []), .forward)
+        XCTAssertEqual(global.route(.keyUp, keyCode: space, flags: []), .forward)
+    }
+
+    @MainActor func testRightShiftAndOtherKeysDoNotBecomeAnFnTap() {
+        let global = fnDefaults()
+        let fn = UInt16(kVK_Function)
+        let rightShift = UInt16(kVK_RightShift)
+        let letter = UInt16(kVK_ANSI_A)
+
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: rightShift, flags: [.maskSecondaryFn, .maskShift]), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: rightShift, flags: .maskSecondaryFn), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .consume)
+
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.keyDown, keyCode: letter, flags: .maskSecondaryFn), .forward)
+        XCTAssertEqual(global.route(.keyUp, keyCode: letter, flags: .maskSecondaryFn), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .consume)
+
+        XCTAssertEqual(global.route(.keyDown, keyCode: letter, flags: []), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.keyUp, keyCode: letter, flags: .maskSecondaryFn), .forward)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .consume)
+    }
+
+    @MainActor func testFnGestureDoesNotSurviveCaptureOrRebinding() {
+        let global = fnDefaults()
+        let fn = UInt16(kVK_Function)
+        let space = UInt16(kVK_Space)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        global.isCapturingShortcut = true
+        global.isCapturingShortcut = false
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .consume)
+
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        global.bindings = [.ask: [binding(kVK_Function, ShortcutModifier.function)]]
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        XCTAssertEqual(global.route(.flagsChanged, keyCode: fn, flags: []), .toggle(.ask))
+        XCTAssertEqual(global.route(.keyDown, keyCode: space, flags: .maskSecondaryFn), .forward)
+    }
+
+    @MainActor private func fnDefaults() -> MacHotkeyMonitor {
+        let global = MacHotkeyMonitor()
+        global.bindings = [
+            .dictate: [binding(kVK_Function, ShortcutModifier.function)],
+            .translate: [binding(kVK_Shift, ShortcutModifier.function | ShortcutModifier.shift)],
+            .ask: [binding(kVK_Space, ShortcutModifier.function)],
+        ]
+        return global
+    }
+
     private func binding(_ code: Int, _ modifiers: UInt8) -> ShortcutBinding {
         ShortcutBinding(keyCode: UInt16(code), modifiers: modifiers, label: "Test")
     }

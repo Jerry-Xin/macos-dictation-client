@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import DictationContracts
+import MacIntegration
 import SwiftUI
 
 @MainActor
@@ -50,7 +51,7 @@ public struct ShortcutCaptureButton: View {
             .accessibilityLabel(title)
             .accessibilityValue(capturing ? language.text("正在录入", "Recording") : (value?.label ?? language.text("未设置", "Unset")))
             .accessibilityHint(capturing ? language.text("按 Escape 取消", "Press Escape to cancel")
-                : language.text("录入新的组合键", "Record a new shortcut"))
+                : language.text("录入新的快捷键", "Record a new shortcut"))
 
             if let feedback {
                 Text(feedback)
@@ -78,8 +79,17 @@ private final class ShortcutRecorder: ObservableObject {
         case invalid(String)
     }
 
+    private struct PendingKey {
+        let keyCode: UInt16
+        let candidate: Candidate
+        let waitsForFunctionRelease: Bool
+        var released = false
+    }
+
     private var monitor: Any?
-    private var pending: (keyCode: UInt16, candidate: Candidate)?
+    private var functionGesture = FunctionShortcutGesture()
+    private var pending: PendingKey?
+    private var completionID: UUID?
     private var onCaptureChange: ((Bool) -> Void)?
     private var onCommit: ((ShortcutBinding) -> String?)?
     private var onFeedback: ((String?) -> Void)?
@@ -95,9 +105,12 @@ private final class ShortcutRecorder: ObservableObject {
         onFeedback: @escaping (String?) -> Void
     ) {
         end()
-        guard let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp], handler: { [weak self] event in
+        guard let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged], handler: { [weak self] event in
             guard let self else { return event }
-            return MainActor.assumeIsolated { self.handle(event) }
+            return MainActor.assumeIsolated {
+                self.handleLocal(event)
+                return nil
+            }
         }) else {
             onFeedback(language.text("无法开始录入快捷键。", "Could not start recording a shortcut."))
             return
@@ -108,33 +121,95 @@ private final class ShortcutRecorder: ObservableObject {
         self.onCommit = onCommit
         self.onFeedback = onFeedback
         activeID = owner
+        MacShortcutCaptureRouting.receive = { [weak self] type, event in self?.handleTap(type, event: event) }
         onCaptureChange(true)
     }
 
     func end(owner: UUID? = nil) {
         guard let activeID, owner == nil || owner == activeID else { return }
         if let monitor { NSEvent.removeMonitor(monitor) }
+        MacShortcutCaptureRouting.receive = nil
         let notify = onCaptureChange
         self.activeID = nil
         self.monitor = nil
+        functionGesture = FunctionShortcutGesture()
         pending = nil
+        completionID = nil
         onCaptureChange = nil
         onCommit = nil
         onFeedback = nil
         notify?(false)
     }
 
-    private func handle(_ event: NSEvent) -> NSEvent? {
-        if event.type == .keyDown {
-            if !event.isARepeat, pending == nil || event.keyCode == UInt16(kVK_Escape) {
-                pending = (event.keyCode, candidate(for: event))
-            }
-            return nil
+    private func handleTap(_ type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            functionGesture = FunctionShortcutGesture()
+            pending = nil
+            completionID = nil
+            return
         }
-        guard let pending, event.keyCode == pending.keyCode else { return nil }
-        self.pending = nil
-        // End on key-up so a newly assigned key cannot leak to the app or its global tap.
-        switch pending.candidate {
+        guard let key = UInt16(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return }
+        let repeated = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        handle(type, key: key, flags: event.flags, repeated: repeated,
+               characters: { NSEvent(cgEvent: event)?.charactersIgnoringModifiers })
+    }
+
+    private func handleLocal(_ event: NSEvent) {
+        let type: CGEventType
+        switch event.type {
+        case .keyDown: type = .keyDown
+        case .keyUp: type = .keyUp
+        case .flagsChanged: type = .flagsChanged
+        default: return
+        }
+        let flags = event.cgEvent?.flags ?? CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+        handle(type, key: event.keyCode, flags: flags, repeated: event.type == .keyDown && event.isARepeat,
+               characters: { event.charactersIgnoringModifiers })
+    }
+
+    private func handle(
+        _ type: CGEventType, key: UInt16, flags: CGEventFlags, repeated: Bool, characters: () -> String?
+    ) {
+        guard activeID != nil, completionID == nil else { return }
+        switch type {
+        case .flagsChanged:
+            if let modifierShortcut = functionGesture.flagsChanged(keyCode: key, flags: flags), pending == nil {
+                complete(.binding(modifierShortcut))
+            }
+        case .keyDown:
+            functionGesture.ordinaryKeyPressed(keyCode: key, flags: flags)
+            if !repeated, pending == nil || key == UInt16(kVK_Escape) {
+                pending = PendingKey(
+                    keyCode: key,
+                    candidate: candidate(key: key, modifiers: functionGesture.ordinaryModifiers(from: flags), characters: characters),
+                    waitsForFunctionRelease: functionGesture.isPressed && key != UInt16(kVK_Escape)
+                )
+            }
+        case .keyUp:
+            functionGesture.ordinaryKeyReleased(keyCode: key)
+            if pending?.keyCode == key { pending?.released = true }
+        default: return
+        }
+        // Drain both releases before reopening the global tap to the newly assigned chord.
+        if let pending, pending.released, !pending.waitsForFunctionRelease || !functionGesture.isPressed {
+            self.pending = nil
+            complete(pending.candidate)
+        }
+    }
+
+    private func complete(_ candidate: Candidate) {
+        let id = UUID()
+        completionID = id
+        // Applying settings or changing SwiftUI views should run after the Quartz callback returns.
+        Task { @MainActor [weak self] in
+            guard let self, completionID == id else { return }
+            completionID = nil
+            finish(candidate)
+        }
+    }
+
+    private func finish(_ candidate: Candidate) {
+        switch candidate {
         case .cancel:
             onFeedback?(nil)
             end()
@@ -148,38 +223,31 @@ private final class ShortcutRecorder: ObservableObject {
         case .invalid(let error):
             onFeedback?(error)
         }
-        return nil
     }
 
-    private func candidate(for event: NSEvent) -> Candidate {
-        if event.keyCode == UInt16(kVK_Escape) { return .cancel }
+    private func candidate(key: UInt16, modifiers: UInt8, characters: () -> String?) -> Candidate {
+        if key == UInt16(kVK_Escape) { return .cancel }
 
-        let flags = event.cgEvent?.flags ?? CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
-        let supported: [(CGEventFlags, UInt8, String)] = [
-            (.maskSecondaryFn, ShortcutModifier.function, "Fn "),
-            (.maskControl, ShortcutModifier.control, "⌃"),
-            (.maskAlternate, ShortcutModifier.option, "⌥"),
-            (.maskShift, ShortcutModifier.shift, "⇧"),
-            (.maskCommand, ShortcutModifier.command, "⌘"),
+        let supported: [(UInt8, String)] = [
+            (ShortcutModifier.function, "Fn "),
+            (ShortcutModifier.control, "⌃"),
+            (ShortcutModifier.option, "⌥"),
+            (ShortcutModifier.shift, "⇧"),
+            (ShortcutModifier.command, "⌘"),
         ]
-        var modifiers: UInt8 = 0
-        var label = ""
-        for (flag, value, symbol) in supported where flags.contains(flag) {
-            modifiers |= value
-            label += symbol
-        }
         guard modifiers != 0 else {
-            return .invalid(language.text("请按住修饰键，再按一个普通键。", "Hold a modifier and press another key."))
+            return .invalid(language.text("可单按 Fn，或按住修饰键再按另一个键。", "Press Fn alone, or hold a modifier and press another key."))
         }
         guard modifiers != ShortcutModifier.command else {
             return .invalid(language.text("请再加一个修饰键，保留系统的 ⌘ 快捷键。", "Add another modifier to preserve system ⌘ shortcuts."))
         }
-        label += keyName(for: event)
-        return .binding(ShortcutBinding(keyCode: event.keyCode, modifiers: modifiers, label: label))
+        let prefix = supported.filter { modifiers & $0.0 != 0 }.map(\.1).joined()
+        let label = prefix + keyName(for: key, characters: characters)
+        return .binding(ShortcutBinding(keyCode: key, modifiers: modifiers, label: label))
     }
 
-    private func keyName(for event: NSEvent) -> String {
-        switch Int(event.keyCode) {
+    private func keyName(for key: UInt16, characters: () -> String?) -> String {
+        switch Int(key) {
         case kVK_Space: return "Space"
         case kVK_Return, kVK_ANSI_KeypadEnter: return "↩"
         case kVK_Tab: return "⇥"
@@ -196,12 +264,12 @@ private final class ShortcutRecorder: ObservableObject {
         default: break
         }
 
-        if let characters = event.charactersIgnoringModifiers, let first = characters.unicodeScalars.first {
+        if let characters = characters(), let first = characters.unicodeScalars.first {
             if (0xF704...0xF726).contains(first.value) { return "F\(first.value - 0xF704 + 1)" }
             if !CharacterSet.controlCharacters.contains(first) && !(0xE000...0xF8FF).contains(first.value) {
                 return characters.uppercased()
             }
         }
-        return "Key \(event.keyCode)"
+        return "Key \(key)"
     }
 }

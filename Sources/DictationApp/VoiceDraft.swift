@@ -41,6 +41,7 @@ import SwiftUI
         target: MacTextTargeting(),
         providers: [GoogleSpeechProvider(), OpenAISpeechProvider()],
         maximumDuration: MacAudioRecorder.maximumDuration,
+        accessibilityAllowed: { MacHotkeyMonitor.isTrusted },
         keyForProvider: { [storage] provider in try storage.loadKey(provider) }
     )
 
@@ -454,7 +455,8 @@ import SwiftUI
             onClose: { [weak self] in self?.coordinator.cancel() },
             onCopy: { [weak self] in self?.copyResult() },
             onReplace: { [weak self] in self?.coordinator.confirmReplacement() },
-            onRetry: { [weak self] in self?.coordinator.retry() }
+            onRetry: { [weak self] in self?.coordinator.retry() },
+            onRequestAccessibility: { [weak self] in self?.requestAccessibility() }
         ))
         panel.contentView = content
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
