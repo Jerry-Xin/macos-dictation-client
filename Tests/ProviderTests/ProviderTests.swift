@@ -237,6 +237,63 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requestCount, 2)
     }
 
+    func testGoogleCompletedWithoutTranscriptSkipsWriting() async {
+        let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: "Japanese")
+        for response in [
+            #"{"status":"completed","steps":[]}"#,
+            #"{"status":"completed","steps":[{"type":"model_output"}]}"#,
+            #"{"status":"completed","steps":[{"type":"thought"}]}"#,
+            Self.interactionText("   ")
+        ] {
+            let session = makeSession { wire in
+                XCTAssertEqual(try Self.jsonBody(wire)["model"] as? String, "gemini-transcribe-1")
+                return (200, response)
+            }
+            await assertError(.noTranscript) {
+                try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+            }
+            XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        }
+    }
+
+    func testGoogleCompletedTextPartWithoutTextHasNoTranscript() async {
+        let request = ProviderRequest(audio: audio, mode: .dictate)
+        let session = makeSession { _ in
+            (200, #"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text"}]}]}"#)
+        }
+        await assertError(.noTranscript) {
+            try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+        }
+    }
+
+    func testGoogleBlankWritingResponseHasNoTranscript() async {
+        let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: "Japanese")
+        let session = makeSession { wire in
+            let model = try Self.jsonBody(wire)["model"] as? String
+            return (200, Self.interactionText(model == "gemini-transcribe-1" ? "原文" : ""))
+        }
+        await assertError(.noTranscript) {
+            try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+    }
+
+    func testGoogleRejectsMalformedIncompleteAndRefusedResponses() async {
+        let request = ProviderRequest(audio: audio, mode: .dictate)
+        for response in [
+            #"{"status":"completed"}"#,
+            #"{"status":"incomplete","steps":[]}"#,
+            #"{"status":"completed","steps":[],"error":{"message":"blocked"}}"#,
+            #"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":42}]}]}"#,
+            #"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"refusal"}]}]}"#
+        ] {
+            let session = makeSession { _ in (200, response) }
+            await assertError(.invalidResponse) {
+                try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+            }
+        }
+    }
+
     func testOpenAITranslationUsesOneAudioCompletion() async throws {
         let session = makeSession { request in
             let payload = try Self.jsonBody(request)
@@ -271,6 +328,48 @@ final class ProviderTests: XCTestCase {
             return try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
         }
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testOpenAIStoppedCompletionWithoutOutputHasNoTranscript() async throws {
+        let request = ProviderRequest(audio: audio, mode: .dictate)
+        for response in [
+            try Self.completionText("  \n"),
+            try Self.completionText(#"{"final_text":""}"#),
+            #"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null,"refusal":null}}]}"#,
+            #"{"choices":[{"finish_reason":"stop","message":{"role":"assistant"}}]}"#
+        ] {
+            let session = makeSession { _ in (200, response) }
+            await assertError(.noTranscript) {
+                try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+            }
+        }
+    }
+
+    func testOpenAIBlankTranscriptionHasNoTranscript() async {
+        let request = ProviderRequest(audio: audio, mode: .verbatim)
+        let session = makeSession { _ in (200, #"{"text":"  \n"}"#) }
+        await assertError(.noTranscript) {
+            try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testOpenAIRefusalsAndMalformedEnvelopesAreErrors() async throws {
+        let responses: [(DictationMode, String)] = [
+            (.verbatim, "{}"),
+            (.dictate, #"{"choices":[]}"#),
+            (.dictate, #"{"choices":[{"finish_reason":"content_filter","message":{"content":null}}]}"#),
+            (.dictate, #"{"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"Blocked"}}]}"#),
+            (.dictate, try Self.completionText(#"{"final_text":null}"#)),
+            (.dictate, try Self.completionText(#"{"final_text":"","unexpected":true}"#))
+        ]
+        for (mode, response) in responses {
+            let session = makeSession { _ in (200, response) }
+            await assertError(.invalidResponse) {
+                let request = ProviderRequest(audio: audio, mode: mode)
+                return try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+            }
+        }
     }
 
     func testOpenAIRejectsEchoedContextAndInternalSeparator() async {

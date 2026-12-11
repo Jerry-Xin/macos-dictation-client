@@ -121,6 +121,8 @@ import Foundation
             session.audio = audio
             self.session = session
             process(session, audio: audio)
+        } catch DictationError.emptyAudio {
+            cancel()
         } catch {
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
@@ -148,7 +150,7 @@ import Foundation
                     let text = try await provider.process(request, apiKey: key)
                     guard let self, !Task.isCancelled, self.session?.id == session.id else { return }
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { throw DictationError.invalidResponse }
+                    guard !trimmed.isEmpty else { throw DictationError.noTranscript }
                     self.session?.audio = nil
                     onResult?(HistoryEntry(
                         id: session.id, mode: settings.mode, provider: settings.provider,
@@ -220,6 +222,10 @@ import Foundation
     }
 
     private func recoverableFailure(_ error: Error) {
+        if let error = error as? DictationError, error == .emptyAudio || error == .noTranscript {
+            cancel()
+            return
+        }
         snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription, canRetry: session?.audio != nil)
         startTimer(for: 120) {
             $0.releaseAnchor()

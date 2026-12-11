@@ -119,7 +119,7 @@ public protocol SpeechProvider: Sendable {
 
 public enum DictationError: Error, Equatable, LocalizedError, Sendable {
     case permissionDenied(String)
-    case audioUnavailable, emptyAudio, recordingFailed
+    case audioUnavailable, emptyAudio, noTranscript, recordingFailed
     case invalidCredential, quotaExceeded, rateLimited, providerUnavailable(status: Int)
     case invalidResponse, invalidRequest, unsupportedMode, networkUnavailable
 
@@ -133,6 +133,8 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
             language.text("当前麦克风不可用。", "The selected microphone is unavailable.")
         case .emptyAudio:
             language.text("这段录音里没有检测到语音。", "No speech was detected in this recording.")
+        case .noTranscript:
+            language.text("这段录音没有生成文字。", "This recording did not produce any text.")
         case .recordingFailed:
             language.text("录音失败。", "Recording failed.")
         case .invalidCredential:

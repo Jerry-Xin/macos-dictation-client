@@ -192,18 +192,22 @@ public struct GoogleSpeechProvider: SpeechProvider {
             throw Self.responseError(status: http.statusCode, body: data)
         }
         guard let interaction = try? JSONDecoder().decode(InteractionResponse.self, from: data),
-              interaction.status == "completed" else {
+              interaction.status == "completed", interaction.error == nil else {
             throw DictationError.invalidResponse
         }
 
-        let text = interaction.steps
+        let output = interaction.steps
             .filter { $0.type == "model_output" }
             .flatMap { $0.content ?? [] }
-            .filter { $0.type == "text" }
+        guard output.allSatisfy({ $0.type == "text" }) else {
+            throw DictationError.invalidResponse
+        }
+        let text = output
             .compactMap(\.text)
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 32_000 else { throw DictationError.invalidResponse }
+        guard text.count <= 32_000 else { throw DictationError.invalidResponse }
+        guard !text.isEmpty else { throw DictationError.noTranscript }
         return text
     }
 
@@ -240,6 +244,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
 private struct InteractionResponse: Decodable {
     let status: String
     let steps: [Step]
+    let error: ErrorResponse.Body?
 
     struct Step: Decodable {
         let type: String

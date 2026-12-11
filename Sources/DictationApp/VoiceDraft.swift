@@ -30,6 +30,10 @@ import SwiftUI
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var statusPanel: RecordingPanel?
+    private let hudModel = SessionHUDModel()
+    private var hudContent: NSHostingView<SessionHUDView>?
+    private var hudLanguage: InterfaceLanguage?
+    private var hudScreen: NSScreen?
     private var permissionTimer: Timer?
     private var meterTimer: Timer?
     private var wasRecording = false
@@ -63,7 +67,6 @@ import SwiftUI
         rebuildMenu()
         rebuildMainMenu()
         permissionTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refreshPermissions), userInfo: nil, repeats: true)
-        meterTimer = Timer.scheduledTimer(timeInterval: 0.15, target: self, selector: #selector(refreshMeter), userInfo: nil, repeats: true)
 
         openPage(preferences.configuredProviders.isEmpty ? .connection : .home)
     }
@@ -248,10 +251,34 @@ import SwiftUI
         if preferences.page == .general { refreshLoginStatus() }
     }
 
+    private func updateMeterSampling(recording: Bool) {
+        if recording {
+            guard meterTimer == nil else { return }
+            let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(refreshMeter),
+                              userInfo: nil, repeats: true)
+            timer.tolerance = 0.01
+            RunLoop.main.add(timer, forMode: .common)
+            meterTimer = timer
+            refreshMeter()
+        } else if let meterTimer {
+            meterTimer.invalidate()
+            self.meterTimer = nil
+            hudModel.level = 0
+            if preferences.inputLevel != 0 { preferences.inputLevel = 0 }
+        }
+    }
+
     @objc private func refreshMeter() {
-        guard settingsWindow?.isVisible == true, preferences.page == .audio else { return }
         let level = recorder.inputLevel
-        if preferences.inputLevel != level { preferences.inputLevel = level }
+        let displayed = hudModel.level
+        let response = level > displayed ? 0.72 : 0.24
+        let next = displayed + response * (level - displayed)
+        if abs(next - displayed) > 0.003 || (level == 0 && displayed > 0) {
+            hudModel.level = next > 0.006 ? next : 0
+        }
+        if settingsWindow?.isVisible == true, preferences.page == .audio, preferences.inputLevel != level {
+            preferences.inputLevel = level
+        }
     }
 
     private func requestMicrophone() {
@@ -473,16 +500,20 @@ import SwiftUI
 
     private func updateSession(_ snapshot: SessionSnapshot) {
         hotkey.cancellationEnabled = snapshot.phase != .idle && snapshot.phase != .delivering
+        hudModel.phase = snapshot.phase
         let recording = snapshot.phase == .recording
+        if recording, !wasRecording { hudScreen = screenUnderPointer() }
         if recording != wasRecording, preferences.settings.interactionSounds {
             NSSound(named: NSSound.Name(recording ? "Tink" : "Pop"))?.play()
         }
         wasRecording = recording
+        updateMeterSampling(recording: recording)
         let symbol = recording ? "mic.fill" : "waveform"
         statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Voice Draft")
         rebuildMenu()
         if snapshot.phase == .idle {
             statusPanel?.orderOut(nil)
+            hudScreen = nil
         } else {
             showPanel(snapshot)
         }
@@ -494,10 +525,14 @@ import SwiftUI
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    private func screenUnderPointer() -> NSScreen? {
+        NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    }
+
     private func showPanel(_ snapshot: SessionSnapshot) {
         if statusPanel == nil {
             let panel = RecordingPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 360, height: 85),
+                contentRect: NSRect(x: 0, y: 0, width: 144, height: 40),
                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
             )
             panel.isReleasedWhenClosed = false
@@ -511,23 +546,41 @@ import SwiftUI
             statusPanel = panel
         }
         guard let panel = statusPanel else { return }
-        let content = NSHostingView(rootView: SessionPanelView(
-            snapshot: snapshot, language: preferences.settings.interfaceLanguage,
-            onStop: { [weak self] in self?.toggleRecording() },
-            onClose: { [weak self] in self?.coordinator.cancel() },
-            onCopy: { [weak self] in self?.copyResult() },
-            onReplace: { [weak self] in self?.coordinator.confirmReplacement() },
-            onRetry: { [weak self] in self?.coordinator.retry() },
-            onRequestAccessibility: { [weak self] in self?.requestAccessibility() }
-        ))
-        panel.contentView = content
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-        let bounds = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        let size = content.fittingSize
-        panel.setFrame(
-            NSRect(x: bounds.midX - size.width / 2, y: bounds.minY + 26, width: size.width, height: size.height),
-            display: true
-        )
+        let language = preferences.settings.interfaceLanguage
+        let thinking = snapshot.phase == .processing || snapshot.phase == .delivering
+        let compact = snapshot.phase == .recording || thinking
+        let content: NSView
+
+        if compact {
+            if hudContent == nil || hudLanguage != language {
+                hudContent = HUDHostingView(rootView: SessionHUDView(
+                    model: hudModel, language: language,
+                    onStop: { [weak self] in self?.toggleRecording() },
+                    onCancel: { [weak self] in self?.coordinator.cancel() }
+                ))
+                hudLanguage = language
+            }
+            guard let hudContent else { return }
+            content = hudContent
+        } else {
+            hudScreen = nil
+            content = NSHostingView(rootView: SessionPanelView(
+                snapshot: snapshot, language: language,
+                onClose: { [weak self] in self?.coordinator.cancel() },
+                onCopy: { [weak self] in self?.copyResult() },
+                onReplace: { [weak self] in self?.coordinator.confirmReplacement() },
+                onRetry: { [weak self] in self?.coordinator.retry() },
+                onRequestAccessibility: { [weak self] in self?.requestAccessibility() }
+            ))
+        }
+        if panel.contentView !== content { panel.contentView = content }
+        panel.ignoresMouseEvents = thinking
+        let anchoredScreen = hudScreen.flatMap { anchor in NSScreen.screens.first { $0.frame == anchor.frame } }
+        let bounds = (anchoredScreen ?? screenUnderPointer())?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        let size = compact ? NSSize(width: 144, height: 40) : content.fittingSize
+        let frame = NSRect(x: bounds.midX - size.width / 2, y: bounds.minY + (compact ? 8 : 26),
+                           width: size.width, height: size.height)
+        panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
     }
 }
@@ -535,4 +588,8 @@ import SwiftUI
 private final class RecordingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+private final class HUDHostingView: NSHostingView<SessionHUDView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

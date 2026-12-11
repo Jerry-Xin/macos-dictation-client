@@ -116,9 +116,9 @@ public struct OpenAISpeechProvider: SpeechProvider {
         preference, and use preferred_spellings when relevant.
         \(contextSection)
         Process the attached recording as described above. Return a JSON object with a single
-        final_text string containing the exact text to insert. If the user dictated JSON or
-        other formatting, put it inside that string. Do not repeat the reference data or add
-        an introduction.
+        final_text string containing the exact text to insert. Use an empty string if the
+        recording contains no intelligible speech. If the user dictated JSON or other formatting,
+        put it inside final_text. Do not repeat the reference data or add an introduction.
         """
         let audio: [String: Any] = [
             "type": "input_audio",
@@ -148,12 +148,13 @@ public struct OpenAISpeechProvider: SpeechProvider {
 
         guard let choices = try? JSONDecoder().decode(CompletionResponse.self, from: data).choices,
               let first = choices.first, first.finishReason == "stop",
-              let output = first.message.content else {
+              first.message.refusal == nil else {
             throw DictationError.invalidResponse
         }
-        let response = try Self.validText(output)
+        let response = try Self.validText(first.message.content ?? "")
+        guard !response.contains("<|im_sep|>") else { throw DictationError.invalidResponse }
         let text = try Self.completionText(response)
-        guard !response.contains("<|im_sep|>"), !Self.echoesContext(text, context: context) else {
+        guard !text.contains("<|im_sep|>"), !Self.echoesContext(text, context: context) else {
             throw DictationError.invalidResponse
         }
         return text
@@ -246,16 +247,17 @@ public struct OpenAISpeechProvider: SpeechProvider {
         let candidate = response.hasPrefix(prefix) && response.hasSuffix(suffix)
             ? String(response.dropFirst(prefix.count).dropLast(suffix.count)) : response
         guard let envelope = try? JSONSerialization.jsonObject(with: Data(candidate.utf8)) as? [String: Any],
-              envelope.count == 1, let output = envelope["final_text"] else {
+              let output = envelope["final_text"] else {
             return response
         }
-        guard let text = output as? String else { throw DictationError.invalidResponse }
+        guard envelope.count == 1, let text = output as? String else { throw DictationError.invalidResponse }
         return try validText(text)
     }
 
     private static func validText(_ output: String) throws -> String {
         let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= 32_000 else { throw DictationError.invalidResponse }
+        guard text.count <= 32_000 else { throw DictationError.invalidResponse }
+        guard !text.isEmpty else { throw DictationError.noTranscript }
         return text
     }
 
@@ -311,6 +313,7 @@ private struct CompletionResponse: Decodable {
 
     struct Message: Decodable {
         let content: String?
+        let refusal: String?
     }
 }
 

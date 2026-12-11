@@ -13,6 +13,7 @@ final class SessionTests: XCTestCase {
         session.toggle(settings: DictationSettings())
         session.toggle(settings: DictationSettings())
         await waitUntil { await reply.isWaiting }
+        XCTAssertEqual(session.snapshot.phase, .processing)
         session.cancel()
         await reply.finish("不应插入")
         await waitUntil { await reply.didReturn }
@@ -122,10 +123,47 @@ final class SessionTests: XCTestCase {
         session.toggle(settings: DictationSettings())
         session.toggle(settings: DictationSettings())
 
-        XCTAssertEqual(session.snapshot.phase, .failed)
+        XCTAssertEqual(session.snapshot.phase, .idle)
+        XCTAssertNil(session.snapshot.result)
         XCTAssertFalse(session.snapshot.canRetry)
         XCTAssertTrue(target.deliveries.isEmpty)
         XCTAssertEqual(target.discarded, 1)
+    }
+
+    @MainActor func testEmptyProviderTranscriptsEndWithoutWritingOrHistory() async {
+        let variants = [
+            ProviderDouble { _ in " \n\t " },
+            ProviderDouble { _ in throw DictationError.noTranscript },
+        ]
+        for provider in variants {
+            let target = TargetDouble()
+            let session = makeSession(RecorderDouble(), target, provider)
+            var history = [HistoryEntry]()
+            session.onResult = { history.append($0) }
+
+            session.toggle(settings: DictationSettings())
+            session.toggle(settings: DictationSettings())
+            XCTAssertEqual(session.snapshot.phase, .processing)
+            await waitUntil { session.snapshot.phase == .idle }
+
+            XCTAssertNil(session.snapshot.result)
+            XCTAssertFalse(session.snapshot.canRetry)
+            XCTAssertTrue(target.deliveries.isEmpty)
+            XCTAssertTrue(history.isEmpty)
+            XCTAssertEqual(target.discarded, 1)
+        }
+    }
+
+    @MainActor func testMalformedProviderResponseStillAllowsRetry() async {
+        let target = TargetDouble()
+        let session = makeSession(RecorderDouble(), target, ProviderDouble { _ in throw DictationError.invalidResponse })
+
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        await waitUntil { session.snapshot.phase == .failed }
+
+        XCTAssertTrue(session.snapshot.canRetry)
+        XCTAssertTrue(target.deliveries.isEmpty)
     }
 
     @MainActor func testQuestionResultStaysInPreviewWhenAutoPasteIsOn() async {

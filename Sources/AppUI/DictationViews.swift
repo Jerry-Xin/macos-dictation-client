@@ -38,7 +38,6 @@ import SwiftUI
 public struct SessionPanelView: View {
     let snapshot: SessionSnapshot
     let language: InterfaceLanguage
-    let onStop: () -> Void
     let onClose: () -> Void
     let onCopy: () -> Void
     let onReplace: () -> Void
@@ -46,13 +45,12 @@ public struct SessionPanelView: View {
     let onRequestAccessibility: () -> Void
 
     public init(
-        snapshot: SessionSnapshot, language: InterfaceLanguage = .chinese, onStop: @escaping () -> Void, onClose: @escaping () -> Void,
+        snapshot: SessionSnapshot, language: InterfaceLanguage = .chinese, onClose: @escaping () -> Void,
         onCopy: @escaping () -> Void, onReplace: @escaping () -> Void, onRetry: @escaping () -> Void,
         onRequestAccessibility: @escaping () -> Void = {}
     ) {
         self.snapshot = snapshot
         self.language = language
-        self.onStop = onStop
         self.onClose = onClose
         self.onCopy = onCopy
         self.onReplace = onReplace
@@ -63,16 +61,15 @@ public struct SessionPanelView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 9) {
-                indicator
+                Image(systemName: snapshot.phase == .failed ? "exclamationmark.circle" : "waveform")
+                    .foregroundStyle(snapshot.phase == .failed ? Color.orange : Color.accentColor)
                 Text(snapshot.message)
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                if snapshot.phase != .delivering {
-                    Button(action: onClose) { Image(systemName: "xmark") }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(language.text("关闭", "Close"))
-                }
+                Button(action: onClose) { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(language.text("关闭", "Close"))
             }
             if let source = snapshot.sourceText {
                 DisclosureGroup(language.text("查看原选区", "Show original selection")) {
@@ -80,7 +77,7 @@ public struct SessionPanelView: View {
                         .frame(maxHeight: 95)
                 }
             }
-            if let result = snapshot.result, snapshot.phase != .delivering {
+            if let result = snapshot.result {
                 ScrollView {
                     Text(result)
                         .textSelection(.enabled)
@@ -89,16 +86,13 @@ public struct SessionPanelView: View {
                 .frame(minHeight: 55, maxHeight: 170)
             }
             HStack {
-                if snapshot.phase == .recording {
-                    Button(language.text("停止", "Stop"), action: onStop).buttonStyle(.borderedProminent)
-                }
                 if snapshot.needsAccessibility {
                     Button(language.text("开启辅助功能", "Grant Accessibility"), action: onRequestAccessibility)
                         .buttonStyle(.borderedProminent)
                 }
                 if snapshot.canRetry { Button(language.text("重试", "Retry"), action: onRetry).buttonStyle(.borderedProminent) }
                 if snapshot.canReplace { Button(language.text("替换原选区", "Replace selection"), action: onReplace).buttonStyle(.borderedProminent) }
-                if snapshot.result != nil && snapshot.phase != .delivering {
+                if snapshot.result != nil {
                     Button(language.text("复制", "Copy"), action: onCopy).buttonStyle(.bordered)
                 }
             }
@@ -108,12 +102,4 @@ public struct SessionPanelView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15))
     }
 
-    @ViewBuilder private var indicator: some View {
-        if snapshot.phase == .processing || snapshot.phase == .delivering {
-            ProgressView().controlSize(.small)
-        } else {
-            Image(systemName: snapshot.phase == .recording ? "mic.fill" : "waveform")
-                .foregroundStyle(snapshot.phase == .recording ? .red : .accentColor)
-        }
-    }
 }
