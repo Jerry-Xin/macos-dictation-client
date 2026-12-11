@@ -1,3 +1,4 @@
+import DictationContracts
 import Foundation
 import XCTest
 @testable import MacIntegration
@@ -45,6 +46,27 @@ final class CorrectionObservationTests: XCTestCase {
         XCTAssertTrue(span.matchesDelayedBaseline("我新来的同事，她的名字叫周梦林。", mayContainUserEdit: true))
         XCTAssertFalse(span.matchesDelayedBaseline("我新来的同事，她的名字叫周梦林。", mayContainUserEdit: false))
         XCTAssertFalse(span.matchesDelayedBaseline("她的名字叫周梦林。", mayContainUserEdit: true))
+    }
+
+    func testSubmissionCanUseTheMostRecentReadOfAWholeCorrectedName() throws {
+        let spokenDraft = "我还有一个好朋友叫周兮林，你知道吗？"
+        let editedDraft = "我还有一个好朋友叫邵熙琳，你知道吗？"
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: spokenDraft, into: "", at: 0))
+        var state = CorrectionDraftState(span: span, awaitingPasteReadback: true)
+        XCTAssertNil(state.observe(editedDraft, at: 1))
+        XCTAssertTrue(state.awaitingPasteReadback)
+
+        // The first readable draft can arrive after returning to the editor
+        // and completing the IME correction.
+        state.noteEditInput(at: 8)
+        XCTAssertEqual(state.observe(editedDraft, at: 8.1), editedDraft)
+        XCTAssertFalse(state.awaitingPasteReadback)
+        XCTAssertNil(state.observe("", at: 8.3))
+        let beforeSubmit = try XCTUnwrap(state.recentDraft(before: 8.3))
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: spokenDraft, edited: beforeSubmit), "邵熙琳")
+        XCTAssertNil(state.recentDraft(before: 8.6))
+        state.noteEditInput(at: 8.2)
+        XCTAssertNil(state.recentDraft(before: 8.3))
     }
 
     func testSearchProofRequiresANewMatchingQueryOnTheSameOrigin() throws {

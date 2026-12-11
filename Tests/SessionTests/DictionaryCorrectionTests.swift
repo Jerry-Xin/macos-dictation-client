@@ -30,6 +30,23 @@ final class DictionaryCorrectionTests: XCTestCase {
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "名字叫周梦琳。", edited: "名字叫周梦林！"))
     }
 
+    func testLearnsAWholeNameWhenSeveralCharactersChange() {
+        XCTAssertEqual(
+            DictionaryCorrection.learnedTerm(
+                original: "我还有一个好朋友叫周兮林，你知道吗？",
+                edited: "我还有一个好朋友叫邵熙琳，你知道吗？"
+            ), "邵熙琳"
+        )
+        XCTAssertEqual(
+            DictionaryCorrection.learnedTerm(original: "她叫周琳。", edited: "她叫邵熙琳。"),
+            "邵熙琳"
+        )
+        XCTAssertNil(DictionaryCorrection.learnedTerm(
+            original: "我有一个朋友叫周兮林，你知道吗？",
+            edited: "我有两个朋友叫邵熙琳，你知道吗？"
+        ))
+    }
+
     func testRejectsOtherChangesInTheSameEdit() {
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Try Claude."))
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "Use Cloud.", edited: "Use Claude!"))

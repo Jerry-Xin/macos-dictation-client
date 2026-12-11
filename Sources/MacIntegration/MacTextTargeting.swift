@@ -264,6 +264,7 @@ public final class MacTextTargeting: TextTargeting {
         let observer = MacCorrectionObservation(
             anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: awaitingPasteReadback,
             readDraft: { [weak self] in self?.correctionDraft(at: target, allowingFocusOn: $0) },
+            readSubmittedDraft: { [weak self] in self?.correctionDraft(at: target, afterSubmission: true) },
             submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: target) },
             keyboardSearch: target.web && attribute(kAXSubroleAttribute, in: target.focus.field) as? String == "AXSearchField",
             readPageState: { [weak self] in self?.correctionPageState(in: target, includeURL: $0) ?? (false, nil) },
@@ -313,18 +314,26 @@ public final class MacTextTargeting: TextTargeting {
         return prefix + suffix
     }
 
-    private func correctionDraft(at target: Snapshot, allowingFocusOn button: AXUIElement? = nil) -> String? {
+    private func correctionDraft(
+        at target: Snapshot, allowingFocusOn button: AXUIElement? = nil, afterSubmission: Bool = false
+    ) -> String? {
         guard
             AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
             let application = NSWorkspace.shared.frontmostApplication,
             application.processIdentifier == target.focus.pid,
-            let current = focusedField(in: application),
-            current.pid == target.focus.pid, CFEqual(current.window, target.focus.window),
-            CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true,
-            !isSecureField(target.focus.field),
-            writebackCapability(of: target.focus.field, web: target.web) != .denied,
-            let contents = boundedEditorContents(in: target.focus.field, readWebChildren: target.web)
+            !isSecureField(target.focus.field)
         else { return nil }
+        if afterSubmission {
+            // The submit handler may move focus off the composer. The caller
+            // already verified that the original window is still active.
+            guard belongsToWindow(target.focus.field, pid: target.focus.pid, window: target.focus.window),
+                  looksLikeEditor(target.focus.field) else { return nil }
+        } else {
+            guard let current = focusedField(in: application), CFEqual(current.window, target.focus.window),
+                  CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true,
+                  writebackCapability(of: target.focus.field, web: target.web) != .denied else { return nil }
+        }
+        guard let contents = boundedEditorContents(in: target.focus.field, readWebChildren: target.web) else { return nil }
         return target.web ? normalizeWebLineEndings(contents) : contents
     }
 

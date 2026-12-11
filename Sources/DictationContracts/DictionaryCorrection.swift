@@ -3,7 +3,7 @@ import NaturalLanguage
 
 public enum DictionaryCorrection {
     private static let namedPerson = try! NSRegularExpression(
-        pattern: #"(?:名字(?:叫|是)|姓名(?:叫|是)?[：:]?|名叫|全名(?:叫|是))[\p{Zs}]*([\p{Unified_Ideograph}]{2,4})(?=[\p{Zs}]*(?:$|[\p{P}\r\n]))"#
+        pattern: #"(?:名字(?:叫|是)|姓名(?:叫|是)?|名叫|全名(?:叫|是)|(?:朋友|同事|同学|搭档|老师|孩子|[他她])叫)[\p{Zs}]*[：:]?[\p{Zs}]*[「『《“\"]?([\p{Unified_Ideograph}]{2,4})(?=[\p{Zs}]*(?:$|[\p{P}\r\n]))"#
     )
     private static let standaloneHan = try! NSRegularExpression(pattern: #"\A[\p{Unified_Ideograph}]{2,4}\z"#)
 
@@ -53,7 +53,7 @@ public enum DictionaryCorrection {
                   let newName = Range(newMatch.range(at: 1), in: edited),
                   original[..<oldName.lowerBound] == edited[..<newName.lowerBound],
                   original[oldName.upperBound...] == edited[newName.upperBound...],
-                  differsByOneCharacter(original[oldName], edited[newName])
+                  original[oldName] != edited[newName]
             else { continue }
             return String(edited[newName])
         }

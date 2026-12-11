@@ -65,6 +65,44 @@ struct DictatedCorrectionSpan {
     }
 }
 
+struct CorrectionDraftState {
+    let span: DictatedCorrectionSpan
+    private(set) var awaitingPasteReadback: Bool
+    private var latest: (text: String, time: TimeInterval)?
+    private var lastEditInputAt: TimeInterval = 0
+
+    init(span: DictatedCorrectionSpan, awaitingPasteReadback: Bool) {
+        self.span = span
+        self.awaitingPasteReadback = awaitingPasteReadback
+    }
+
+    mutating func noteEditInput(at time: TimeInterval) {
+        lastEditInputAt = time
+    }
+
+    @discardableResult
+    mutating func observe(_ contents: String, at time: TimeInterval) -> String? {
+        // A submit event can clear the field before its observation callback.
+        // Keep the last near-in-time read for that event.
+        guard !contents.isEmpty else { return nil }
+        guard let edited = span.editedText(in: contents),
+              !awaitingPasteReadback || span.matchesDelayedBaseline(contents, mayContainUserEdit: lastEditInputAt > 0)
+        else {
+            latest = nil
+            return nil
+        }
+        awaitingPasteReadback = false
+        latest = (edited, time)
+        return edited
+    }
+
+    func recentDraft(before time: TimeInterval) -> String? {
+        guard let latest, latest.time >= lastEditInputAt,
+              time >= latest.time, time - latest.time <= 0.4 else { return nil }
+        return latest.text
+    }
+}
+
 enum CorrectionSubmitKind: Equatable {
     case send, search
 }
@@ -93,14 +131,8 @@ final class MacCorrectionObservation {
         let kind: CorrectionSubmitKind
     }
 
-    private enum Submission {
-        case enter
-        case click(SubmitButton)
-
-        var button: AXUIElement? {
-            if case .click(let button) = self { return button.element }
-            return nil
-        }
+    private enum Submission: String {
+        case enter, click
     }
 
     private struct Click {
@@ -111,15 +143,16 @@ final class MacCorrectionObservation {
     }
 
     private struct PendingSubmission {
-        let action: Submission
         let deadline: TimeInterval
-        let correctedText: String
+        let draft: String?
+        let correctedText: String?
         let searchOrigin: URL?
     }
 
     private let pid: pid_t
     private let span: DictatedCorrectionSpan
     private let readDraft: (AXUIElement?) -> String?
+    private let readSubmittedDraft: () -> String?
     private let submitButtonAtPoint: (CGPoint) -> SubmitButton?
     private let readPageState: (_ includeURL: Bool) -> (sameWindow: Bool, url: URL?)
     private let keyboardSearch: Bool
@@ -128,14 +161,11 @@ final class MacCorrectionObservation {
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "correction")
     private let anchorID: String
     private let expiry: TimeInterval
-    private var baselineDeadline: TimeInterval?
-    private var sawNonemptyDraft = false
     private var monitor: Any?
-    private var activationObserver: NSObjectProtocol?
     private var timer: Timer?
-    private var observedText: String
-    private var changedAt: TimeInterval = 0
-    private var lastEditInputAt: TimeInterval = 0
+    private var draft: CorrectionDraftState
+    private var foregroundPaused = false
+    private var sawNonemptyDraft = false
     private var searchPageAtSample: URL?
     private var click: Click?
     private var pending: PendingSubmission?
@@ -146,6 +176,7 @@ final class MacCorrectionObservation {
         span: DictatedCorrectionSpan,
         awaitingPasteReadback: Bool,
         readDraft: @escaping (AXUIElement?) -> String?,
+        readSubmittedDraft: @escaping () -> String?,
         submitButtonAtPoint: @escaping (CGPoint) -> SubmitButton?,
         keyboardSearch: Bool,
         readPageState: @escaping (Bool) -> (sameWindow: Bool, url: URL?),
@@ -156,15 +187,14 @@ final class MacCorrectionObservation {
         self.pid = pid
         self.span = span
         self.readDraft = readDraft
+        self.readSubmittedDraft = readSubmittedDraft
         self.submitButtonAtPoint = submitButtonAtPoint
         self.keyboardSearch = keyboardSearch
         self.readPageState = readPageState
         self.onCorrection = onCorrection
         self.onEnd = onEnd
-        observedText = span.insertedText
-        let now = ProcessInfo.processInfo.systemUptime
-        expiry = now + 45
-        if awaitingPasteReadback { baselineDeadline = now + 3 }
+        draft = CorrectionDraftState(span: span, awaitingPasteReadback: awaitingPasteReadback)
+        expiry = ProcessInfo.processInfo.systemUptime + 45
     }
 
     func start() -> Bool {
@@ -176,22 +206,13 @@ final class MacCorrectionObservation {
             return false
         }
         self.monitor = monitor
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] notification in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                if application?.processIdentifier != self.pid { self.stop(reason: "foreground app changed") }
-            }
-        }
         let timer = Timer(timeInterval: 0.10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sample() }
         }
         timer.tolerance = 0.02
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        logger.info("observation armed anchor=\(self.anchorID, privacy: .public) awaiting_readback=\(self.baselineDeadline != nil, privacy: .public)")
+        logger.info("observation armed anchor=\(self.anchorID, privacy: .public) awaiting_readback=\(self.draft.awaitingPasteReadback, privacy: .public)")
         return true
     }
 
@@ -199,21 +220,17 @@ final class MacCorrectionObservation {
         guard let monitor else { return }
         logger.info("observation ended: \(reason, privacy: .public) anchor=\(self.anchorID, privacy: .public)")
         NSEvent.removeMonitor(monitor)
-        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         self.monitor = nil
-        activationObserver = nil
         timer?.invalidate()
         timer = nil
         click = nil
         pending = nil
         searchPageAtSample = nil
-        observedText = ""
         onEnd(self)
     }
 
     deinit {
         if let monitor { NSEvent.removeMonitor(monitor) }
-        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
         timer?.invalidate()
     }
 
@@ -221,150 +238,144 @@ final class MacCorrectionObservation {
         guard monitor != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now <= expiry else {
-            stop(reason: "expired")
+            let reason = draft.awaitingPasteReadback
+                ? (sawNonemptyDraft ? "paste readback did not match dictated span" : "original editor reported no readable draft")
+                : "expired"
+            stop(reason: reason)
             return
         }
-        guard sameForegroundApp() else {
-            stop(reason: "foreground or permission changed")
-            return
-        }
-
-        if let deadline = baselineDeadline {
-            if now > deadline {
-                stop(reason: sawNonemptyDraft ? "paste readback did not match dictated span" : "original editor reported no readable draft")
-            } else if !readPageState(false).sameWindow {
-                stop(reason: "paste readback window changed")
-            } else if let contents = readDraft(nil), !contents.isEmpty {
-                sawNonemptyDraft = true
-                if span.matchesDelayedBaseline(contents, mayContainUserEdit: lastEditInputAt > 0),
-                   let edited = span.editedText(in: contents) {
-                    baselineDeadline = nil
-                    observedText = edited
-                    if edited != span.insertedText { changedAt = now }
-                    logger.notice("acknowledged paste readback verified anchor=\(self.anchorID, privacy: .public)")
-                }
-            }
-            return
-        }
+        guard mayReadOriginalApp() else { return }
 
         if let pending {
-            guard now <= pending.deadline else {
-                stop(reason: "submission unconfirmed")
-                return
-            }
-            let page = readPageState(pending.searchOrigin != nil)
-            guard page.sameWindow else {
-                stop(reason: "submission window changed")
-                return
-            }
-            if let origin = pending.searchOrigin, let destination = page.url,
-               confirmsSubmittedSearch(span.fullDraft(containing: pending.correctedText), from: origin, to: destination) {
-                finish(pending, evidence: "search navigation")
-            } else if readDraft(pending.action.button)?.isEmpty == true {
-                finish(pending, evidence: "original editor cleared")
-            }
+            checkSubmission(pending, now: now)
             return
         }
-
         if let click {
-            // The pointer can focus the button before its mouse-up activates it.
-            if now - click.timestamp > 0.8 { stop(reason: "submit click expired") }
+            if now - click.timestamp > 0.8 { self.click = nil }
             return
         }
 
-        guard let contents = readDraft(nil), !contents.isEmpty,
-              let revised = span.editedText(in: contents) else {
-            stop(reason: "original editor or dictated span changed outside bounds")
-            return
-        }
-        if revised != observedText {
-            observedText = revised
-            changedAt = now
-        }
+        if let contents = readDraft(nil) { observeDraft(contents, at: now) }
         if keyboardSearch { searchPageAtSample = readPageState(true).url }
     }
 
-    private func handle(_ event: NSEvent) {
-        guard monitor != nil, sameForegroundApp() else {
-            stop(reason: "foreground or permission changed")
+    private func checkSubmission(_ submission: PendingSubmission, now: TimeInterval) {
+        guard now <= submission.deadline else {
+            // Return can confirm an IME selection or insert a newline. Resume
+            // watching the original editor if the app never submitted it.
+            pending = nil
+            logger.info("submit attempt unconfirmed; observing again anchor=\(self.anchorID, privacy: .public)")
             return
         }
+        let page = readPageState(submission.searchOrigin != nil)
+        guard page.sameWindow else {
+            pending = nil
+            return
+        }
+        if let corrected = submission.correctedText, let origin = submission.searchOrigin,
+           let destination = page.url,
+           confirmsSubmittedSearch(span.fullDraft(containing: corrected), from: origin, to: destination) {
+            finish(corrected, evidence: "search navigation")
+            return
+        }
+        guard let contents = readSubmittedDraft() else { return }
+        if contents.isEmpty {
+            if let corrected = submission.correctedText {
+                finish(corrected, evidence: "original editor cleared")
+            } else {
+                stop(reason: "submitted without an eligible edited draft")
+            }
+        } else if let updated = observeDraft(contents, at: now), updated != submission.draft {
+            pending = nil
+        }
+    }
+
+    private func handle(_ event: NSEvent) {
+        guard monitor != nil, mayReadOriginalApp() else { return }
         let modifiers: NSEvent.ModifierFlags = [.command, .option, .shift, .control, .function]
         let unmodified = event.modifierFlags.intersection(modifiers).isEmpty
         switch event.type {
         case .keyDown:
             let key = Int(event.keyCode)
-            if pending != nil || click != nil || key == kVK_Escape {
-                stop(reason: "additional input or Escape")
-            } else if unmodified, !event.isARepeat, key == kVK_Return || key == kVK_ANSI_KeypadEnter {
-                guard baselineDeadline == nil else {
-                    stop(reason: "submitted before paste readback")
-                    return
-                }
-                beginSubmission(.enter, at: event.timestamp, searchOrigin: searchPageAtSample)
+            if unmodified, !event.isARepeat, key == kVK_Return || key == kVK_ANSI_KeypadEnter {
+                let before = draftBeforeSubmission(at: event.timestamp, button: nil)
+                beginSubmission(.enter, draft: before, searchOrigin: searchPageAtSample)
             } else {
-                // Track only the timing of possible edits. Never inspect typed characters.
-                lastEditInputAt = event.timestamp
+                pending = nil
+                click = nil
+                if key != kVK_Escape { draft.noteEditInput(at: event.timestamp) }
             }
         case .leftMouseDown:
-            if pending != nil || click != nil {
-                stop(reason: "additional click")
-            } else if unmodified, event.clickCount == 1, let point = event.cgEvent?.location,
-                      let button = submitButtonAtPoint(point) {
-                let contents = readDraft(button.element)
-                if baselineDeadline != nil {
-                    guard let contents,
-                          span.matchesDelayedBaseline(contents, mayContainUserEdit: lastEditInputAt > 0) else {
-                        stop(reason: "submit control clicked before paste readback")
-                        return
-                    }
-                    baselineDeadline = nil
-                }
-                let draft = contents.flatMap { span.editedText(in: $0) }
+            pending = nil
+            click = nil
+            if unmodified, event.clickCount == 1, let point = event.cgEvent?.location,
+               let button = submitButtonAtPoint(point) {
+                let before = draftBeforeSubmission(at: event.timestamp, button: button.element)
                 let origin = button.kind == .search ? readPageState(true).url : nil
-                click = Click(button: button, timestamp: event.timestamp, draft: draft, searchOrigin: origin)
+                click = Click(button: button, timestamp: event.timestamp, draft: before, searchOrigin: origin)
             }
         case .leftMouseUp:
             guard let click else { return }
             self.click = nil
             guard unmodified, event.timestamp - click.timestamp <= 0.8, let point = event.cgEvent?.location,
-                  click.button.frame.contains(point) else {
-                stop(reason: "click was not released on submit control")
-                return
-            }
-            beginSubmission(.click(click.button), at: click.timestamp,
-                            knownDraft: click.draft, searchOrigin: click.searchOrigin)
+                  click.button.frame.contains(point) else { return }
+            beginSubmission(.click, draft: click.draft, searchOrigin: click.searchOrigin)
         default: break
         }
     }
 
-    private func beginSubmission(
-        _ action: Submission, at timestamp: TimeInterval, knownDraft: String? = nil, searchOrigin: URL?
-    ) {
-        let corrected = knownDraft ?? observedText
-        let trimmed = corrected.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard knownDraft != nil || (changedAt > lastEditInputAt && changedAt <= timestamp),
-              !trimmed.isEmpty, trimmed != span.insertedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        else {
-            stop(reason: "submission had no current edited draft")
-            return
+    @discardableResult
+    private func observeDraft(_ contents: String, at time: TimeInterval) -> String? {
+        let wasAwaiting = draft.awaitingPasteReadback
+        if !contents.isEmpty { sawNonemptyDraft = true }
+        let result = draft.observe(contents, at: time)
+        if wasAwaiting, result != nil {
+            logger.notice("acknowledged paste readback verified anchor=\(self.anchorID, privacy: .public)")
+        }
+        return result
+    }
+
+    private func draftBeforeSubmission(at time: TimeInterval, button: AXUIElement?) -> String? {
+        if let contents = readDraft(button), !contents.isEmpty {
+            return observeDraft(contents, at: ProcessInfo.processInfo.systemUptime)
+        }
+        // A rapid second Return can arrive just after an IME commit. Prefer
+        // the last matching read if the composer has already been cleared.
+        if let recent = draft.recentDraft(before: time) { return recent }
+        return pending.flatMap { time <= $0.deadline ? $0.correctedText : nil }
+    }
+
+    private func beginSubmission(_ action: Submission, draft: String?, searchOrigin: URL?) {
+        let trimmed = draft?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let original = span.insertedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let corrected = trimmed.flatMap {
+            DictionaryCorrection.learnedTerm(original: original, edited: $0) == nil ? nil : $0
         }
         pending = PendingSubmission(
-            action: action, deadline: ProcessInfo.processInfo.systemUptime + (searchOrigin == nil ? 1.0 : 1.7),
-            correctedText: corrected, searchOrigin: searchOrigin
+            deadline: ProcessInfo.processInfo.systemUptime + (searchOrigin == nil ? 1.0 : 1.7),
+            draft: draft, correctedText: corrected, searchOrigin: searchOrigin
         )
-        logger.info("submission candidate observed anchor=\(self.anchorID, privacy: .public)")
+        logger.info("submit attempt anchor=\(self.anchorID, privacy: .public) via=\(action.rawValue, privacy: .public) eligible_draft=\(corrected != nil, privacy: .public)")
     }
 
-    private func finish(_ submission: PendingSubmission, evidence: String) {
-        let finalText = submission.correctedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        logger.info("submission verified: \(evidence, privacy: .public) anchor=\(self.anchorID, privacy: .public)")
+    private func finish(_ corrected: String, evidence: String) {
+        logger.notice("submission verified: \(evidence, privacy: .public) anchor=\(self.anchorID, privacy: .public)")
         stop(reason: "submission verified")
-        onCorrection(span.insertedText, finalText)
+        onCorrection(span.insertedText, corrected)
     }
 
-    private func sameForegroundApp() -> Bool {
-        AXIsProcessTrusted() && !IsSecureEventInputEnabled()
-            && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    private func mayReadOriginalApp() -> Bool {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+            stop(reason: "secure input or permission changed")
+            return false
+        }
+        let isOriginal = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        if foregroundPaused == isOriginal {
+            foregroundPaused = !isOriginal
+            let status = isOriginal ? "resumed" : "paused"
+            logger.info("correction observation \(status, privacy: .public) anchor=\(self.anchorID, privacy: .public)")
+        }
+        if !isOriginal { click = nil }
+        return isOriginal
     }
 }
