@@ -1,5 +1,6 @@
 import ApplicationServices
 import Carbon
+import Foundation
 import XCTest
 
 @testable import MacIntegration
@@ -74,6 +75,38 @@ final class PasteShortcutTests: XCTestCase {
 
     func testWebPasteVerificationNormalizesLineEndings() {
         XCTAssertEqual(normalizeWebLineEndings("一\r\n🌱\r三\n四"), "一\n🌱\n三\n四")
+    }
+
+    func testUnconfirmedWebEditabilityAllowsOnlyTheMenuRoute() {
+        XCTAssertEqual(planWritebackCapability(web: true, editable: nil, enabled: nil, writable: false), .menuOnly)
+        XCTAssertEqual(planWritebackCapability(web: true, editable: false, enabled: true, writable: true), .denied)
+        XCTAssertEqual(planWritebackCapability(web: true, editable: true, enabled: false, writable: true), .denied)
+        XCTAssertEqual(planWritebackCapability(web: false, editable: nil, enabled: true, writable: false), .denied)
+        XCTAssertEqual(planWritebackCapability(web: false, editable: nil, enabled: true, writable: true), .editable)
+    }
+
+    func testUnavailableOffsetsRequireMarkerOrExplicitlyEmptyEditor() {
+        let marker = Data([2, 4, 6])
+        XCTAssertEqual(webCaretWithoutOffsets(contents: "draft", selectedText: nil, markerExposed: true,
+                                               collapsedMarker: marker), .marker(marker))
+        XCTAssertEqual(webCaretWithoutOffsets(contents: "", selectedText: "", markerExposed: false,
+                                               collapsedMarker: nil), .emptyEditor)
+        XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: nil, markerExposed: false,
+                                             collapsedMarker: nil))
+        XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: "dr", markerExposed: true,
+                                             collapsedMarker: marker))
+        XCTAssertNil(webCaretWithoutOffsets(contents: "", selectedText: nil, markerExposed: true,
+                                             collapsedMarker: nil))
+    }
+
+    func testMarkerOnlyReceiptRequiresOneExactInsertionAndPreservesExistingText() {
+        XCTAssertTrue(confirmsOnlyInsertion("说🌱", before: "", after: "说🌱"))
+        XCTAssertTrue(confirmsOnlyInsertion("说🌱", before: "left right", after: "left 说🌱right"))
+        XCTAssertTrue(confirmsOnlyInsertion("one\ntwo", before: "", after: "one\r\ntwo"))
+        XCTAssertFalse(confirmsOnlyInsertion("one", before: "", after: "oneone"))
+        XCTAssertFalse(confirmsOnlyInsertion("a", before: "aa", after: "aaa"))
+        XCTAssertFalse(confirmsOnlyInsertion("new", before: "old", after: "new"))
+        XCTAssertFalse(confirmsOnlyInsertion("new", before: "old", after: "xldnew"))
     }
 
     private func layoutData(id: String) throws -> CFData {

@@ -285,8 +285,8 @@ import SwiftUI
         let sample = language.text("Voice Draft 写回测试。", "Voice Draft writeback test.")
         preferences.writebackTestRunning = true
         preferences.writebackTestMessage = language.text(
-            "请在 6 秒内切到测试编辑器并放好光标。将尝试插入「\(sample)」",
-            "Place the cursor in your test editor within 6 seconds. The app will try to insert “\(sample)”"
+            "请在 10 秒内切到测试编辑器并放好光标。将尝试插入「\(sample)」",
+            "Place the cursor in your test editor within 10 seconds. The app will try to insert “\(sample)”"
         )
         writebackTestTask = Task { [weak self] in
             guard let self else { return }
@@ -295,13 +295,20 @@ import SwiftUI
                 writebackTestDelivering = false
                 writebackTestTask = nil
             }
-            do { try await Task.sleep(for: .seconds(6)) } catch {
+            do { try await Task.sleep(for: .seconds(10)) } catch {
                 preferences.writebackTestMessage = language.text("测试已取消。", "Test canceled.")
                 return
             }
             let target = MacTextTargeting()
-            guard let anchor = target.capture(includeSelection: false), anchor.isEditable else {
-                preferences.writebackTestMessage = language.text("未找到可写入的输入框。", "No editable field was found.")
+            guard let anchor = target.capture(includeSelection: false) else {
+                preferences.writebackTestMessage = language.text("未检测到前台应用。", "No foreground app was detected.")
+                return
+            }
+            guard anchor.isEditable else {
+                preferences.writebackTestMessage = language.text(
+                    "在 \(anchor.appName) 中未找到可写入的输入框。",
+                    "No editable field was found in \(anchor.appName)."
+                )
                 return
             }
             writebackTestDelivering = true
