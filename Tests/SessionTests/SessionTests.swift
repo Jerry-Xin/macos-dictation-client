@@ -66,7 +66,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.discarded, 1)
     }
 
-    @MainActor func testFirstKeychainApprovalKeepsTheOriginalEditorAndDoesNotPromptAgain() async {
+    @MainActor func testCredentialLookupKeepsTheOriginalEditorAndReadsOnlyOnce() async {
         let recorder = RecorderDouble()
         let target = TargetDouble()
         let originalEditor = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
@@ -95,7 +95,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.deliveries.map { $0.0 }, ["Original target text"])
     }
 
-    @MainActor func testKeychainReadFailureDiscardsTheCapturedEditor() {
+    @MainActor func testCredentialReadFailureDiscardsTheCapturedEditor() {
         let recorder = RecorderDouble()
         let target = TargetDouble()
         let session = SessionCoordinator(

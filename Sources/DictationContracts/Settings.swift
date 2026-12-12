@@ -74,7 +74,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         didSet { syncCorrectionProvider() }
     }
 
-    /// Use the same provider and Keychain account for both stages.
+    /// Use the same provider and encrypted API key for both stages.
     public var followsProvider: Bool {
         get { correction.engine != .local }
         set { correction.engine = newValue ? providerEngine : .local }

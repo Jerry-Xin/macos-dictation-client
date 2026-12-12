@@ -18,7 +18,7 @@ let package = Package(
             "DictationContracts", "AudioCapture", "MacIntegration", "GoogleProvider",
             "OpenAIProvider", "SessionCore", "LocalData", "AppUI",
         ]),
-        .testTarget(name: "SessionTests", dependencies: ["DictationContracts", "SessionCore", "LocalData"]),
+        .testTarget(name: "SessionTests", dependencies: ["DictationContracts", "SessionCore", "LocalData", "AppUI"]),
         .testTarget(name: "ProviderTests", dependencies: ["DictationContracts", "GoogleProvider", "OpenAIProvider"]),
         .testTarget(name: "MacIntegrationTests", dependencies: ["DictationContracts", "MacIntegration", "SessionCore"]),
     ]

@@ -2,6 +2,15 @@ import DictationContracts
 import SwiftUI
 
 @MainActor public final class PreferencesModel: ObservableObject {
+    // Transient panels also emit willClose. Only dismiss drafts and pending
+    // confirmations when their own workspace closes.
+    public weak var window: NSWindow?
+
+    static func closesWorkspace(_ notification: Notification, owner: AnyObject?) -> Bool {
+        guard let owner else { return false }
+        return notification.name == NSWindow.willCloseNotification && notification.object as AnyObject? === owner
+    }
+
     @Published public var settings: DictationSettings {
         didSet { onSettingsChange(settings) }
     }

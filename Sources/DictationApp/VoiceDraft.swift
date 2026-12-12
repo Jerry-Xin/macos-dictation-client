@@ -122,7 +122,7 @@ import SwiftUI
                 if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
-                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已保存 \(provider.title) 的密钥。", "Saved the \(provider.title) key.")
+                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已在本机加密保存 \(provider.title) 密钥。", "Encrypted and saved the \(provider.title) key on this Mac.")
                 return true
             } catch {
                 preferences.credentialMessage = error.localizedDescription
@@ -136,7 +136,7 @@ import SwiftUI
                 if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
-                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("本机密钥已移除。", "Removed the key from this Mac.")
+                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已移除 Voice Draft 保存的 \(provider.title) 密钥。", "Removed the \(provider.title) key saved by Voice Draft.")
             } catch {
                 preferences.credentialMessage = error.localizedDescription
             }
@@ -516,6 +516,7 @@ import SwiftUI
             window.title = "Voice Draft"
             window.contentMinSize = NSSize(width: 735, height: 530)
             window.isReleasedWhenClosed = false
+            preferences.window = window
             window.contentView = NSHostingView(rootView: PreferencesView(model: preferences))
             window.center()
             settingsWindow = window

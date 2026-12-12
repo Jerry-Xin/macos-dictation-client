@@ -1,42 +1,101 @@
+import CryptoKit
+import DictationContracts
 import Foundation
-import Security
+@testable import LocalData
 
+// Every invocation starts in a fresh process. Only a synthetic UUID and a
+// directory inside the temporary build are shared between launches.
 @main enum Probe {
-    static func main() {
-        guard CommandLine.arguments.count == 3,
-              let id = UUID(uuidString: CommandLine.arguments[2]) else { exit(1) }
+    @MainActor static func main() {
+        guard CommandLine.arguments.count == 4,
+              let id = UUID(uuidString: CommandLine.arguments[3]),
+              SecureEnclave.isAvailable else {
+            print("FAIL invalid arguments or Secure Enclave unavailable")
+            exit(1)
+        }
         let operation = CommandLine.arguments[1]
-        let account = id.uuidString
-        let sample = Data("synthetic QA data".utf8)
-        #if READER
-        print("second build")
-        #else
-        print("first build")
-        #endif
-        func check(_ expected: OSStatus, _ operation: String, _ data: Data? = nil) {
-            let result = KeychainBridge.call(operation, account: account, value: data)
-            guard result.0 == expected, expected != 0 || operation != "read" || result.1 == sample else {
-                print("FAIL \(operation) OSStatus=\(result.0)")
+        let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        let google = "fixture-google-" + id.uuidString
+        let openAI = "fixture-openai-" + id.uuidString
+        let rotated = "fixture-replacement-" + id.uuidString
+        let store = LocalSettings(defaults: .standard, credentialsDirectory: directory)
+
+        @MainActor func expect(_ provider: ProviderID, _ key: String?) throws {
+            guard store.hasKey(provider) == (key != nil), try store.loadKey(provider) == key else {
+                print("FAIL unexpected credential state for \(provider.rawValue) during \(operation)")
                 exit(1)
             }
         }
-        switch operation {
-        case "write":
-            check(errSecItemNotFound, "read")
-            check(errSecSuccess, "save", Data("initial".utf8))
-            check(errSecSuccess, "save", sample)
-            check(errSecSuccess, "read")
-        case "read":
-            check(errSecSuccess, "read")
-            check(errSecParam, "invalid")
-        case "reject":
-            let result = KeychainBridge.call("read", account: account)
-            guard result.0 == errSecNotAvailable, result.1 == nil else { exit(1) }
-        case "remove":
-            check(errSecSuccess, "remove")
-            check(errSecItemNotFound, "read")
-        default: exit(1)
+
+        do {
+            #if WRITER
+            switch operation {
+            case "write":
+                try expect(.google, nil)
+                try expect(.openAI, nil)
+                try store.saveKey(google, for: .google)
+                try store.saveKey(openAI, for: .openAI)
+            case "restart":
+                try expect(.google, google)
+                try expect(.openAI, openAI)
+            default: exit(1)
+            }
+            #else
+            switch operation {
+            case "upgrade":
+                try expect(.google, google)
+                try expect(.openAI, openAI)
+                try store.saveKey(rotated, for: .google)
+            case "remove":
+                try expect(.google, rotated)
+                try expect(.openAI, openAI)
+                try store.removeKey(.google)
+                try expect(.google, nil)
+                try expect(.openAI, openAI)
+                try store.removeKey(.openAI)
+            case "verify-deletion":
+                try expect(.google, nil)
+                try expect(.openAI, nil)
+            default: exit(1)
+            }
+            #endif
+            if operation == "write" || operation == "upgrade" {
+                try verifyFiles(directory, fixtures: [google, openAI, rotated])
+            }
+            print("PASS \(operation)")
+        } catch {
+            print("FAIL \(operation) with \(type(of: error))")
+            exit(1)
         }
-        print("PASS \(operation)")
+    }
+
+    static func verifyFiles(_ directory: URL, fixtures: [String]) throws {
+        let manager = FileManager.default
+        var checked = 0
+        for path in try manager.subpathsOfDirectory(atPath: directory.path) {
+            let url = directory.appendingPathComponent(path)
+            let attributes = try manager.attributesOfItem(atPath: url.path)
+            if attributes[.type] as? FileAttributeType == .typeDirectory { continue }
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let mode = attributes[.posixPermissions] as? NSNumber,
+                  mode.uint16Value & 0o077 == 0 else {
+                print("FAIL credential file type or permissions")
+                exit(1)
+            }
+            let record = try Data(contentsOf: url)
+            for fixture in fixtures {
+                let bytes = Data(fixture.utf8)
+                guard !path.contains(fixture), record.range(of: bytes) == nil,
+                      record.range(of: bytes.base64EncodedData()) == nil else {
+                    print("FAIL unencrypted fixture on disk")
+                    exit(1)
+                }
+            }
+            checked += 1
+        }
+        guard checked > 0 else {
+            print("FAIL no credential files found")
+            exit(1)
+        }
     }
 }

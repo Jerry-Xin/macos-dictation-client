@@ -110,7 +110,7 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
             Section(language.text("使用状态", "Setup")) {
                 LabeledContent(model.settings.provider.title) {
                     if model.configuredProviders.contains(model.settings.provider) {
-                        Label(language.text("密钥已保存", "Key saved"), systemImage: "checkmark.circle")
+                        Label(language.text("密钥已加密保存", "Key encrypted and saved"), systemImage: "checkmark.circle")
                     } else {
                         Button(language.text("配置 API Key", "Configure API Key")) { model.page = .connection }
                     }
@@ -230,7 +230,8 @@ private struct HistoryView: View {
             }
         }
         .padding(24)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
+            guard PreferencesModel.closesWorkspace(event, owner: model.window) else { return }
             pendingDeletion = nil
         }
         .disabled(pendingDeletion != nil)

@@ -1,16 +1,22 @@
 import DictationContracts
 import Foundation
 import OSLog
-import Security
 
 @MainActor public final class LocalSettings {
     private let defaults: UserDefaults
     private let settingsKey = "dictation.settings.v1"
-    private let usesService = Bundle.main.object(forInfoDictionaryKey: "VoiceDraftKeychainService") as? Bool == true
-    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "keychain")
+    private let vault: CredentialVault
+    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "credentials")
 
-    public init(defaults: UserDefaults = .standard) {
+    public convenience init(defaults: UserDefaults = .standard) {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent("com.jerryxin.voicedraft/Credentials", isDirectory: true)
+        self.init(defaults: defaults, credentialsDirectory: directory)
+    }
+
+    init(defaults: UserDefaults, credentialsDirectory: URL?, device: DeviceAgreement = .hardware) {
         self.defaults = defaults
+        self.vault = CredentialVault(directory: credentialsDirectory, device: device)
     }
 
     public func load() -> DictationSettings {
@@ -28,57 +34,27 @@ import Security
     }
 
     public func hasKey(_ provider: ProviderID) -> Bool {
-        // A metadata check does not ask the system for secret data.
-        ProviderKeychain.perform("exists", account: provider.rawValue, value: nil).0 == errSecSuccess
+        vault.contains(provider)
     }
 
     public func loadKey(_ provider: ProviderID) throws -> String? {
-        let (status, data) = credential("read", provider)
-        if status == errSecItemNotFound { return nil }
-        try check(status, operation: "read", provider: provider)
-        guard let data, let key = String(data: data, encoding: .utf8) else {
-            throw CredentialError.invalid
-        }
-        return key
+        try credentialOperation("read", provider) { try vault.load(provider) }
     }
 
     public func saveKey(_ key: String, for provider: ProviderID) throws {
-        let cleaned = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, cleaned.utf8.count <= 1_024,
-              !cleaned.contains(where: { $0.isWhitespace || $0.isNewline }) else {
-            throw CredentialError.invalid
-        }
-        try check(credential("save", provider, Data(cleaned.utf8)).0, operation: "save", provider: provider)
+        try credentialOperation("save", provider) { try vault.save(key, for: provider) }
     }
 
     public func removeKey(_ provider: ProviderID) throws {
-        let status = credential("remove", provider).0
-        if status != errSecItemNotFound { try check(status, operation: "remove", provider: provider) }
+        try credentialOperation("remove", provider) { try vault.remove(provider) }
     }
 
-    private func credential(_ operation: String, _ provider: ProviderID, _ value: Data? = nil) -> (OSStatus, Data?) {
-        if usesService {
-            return KeychainBridge.call(operation, account: provider.rawValue, value: value)
-        }
-        // Explicit ad hoc and unpackaged development builds only.
-        return ProviderKeychain.perform(operation, account: provider.rawValue, value: value)
-    }
-
-    private func check(_ status: OSStatus, operation: String, provider: ProviderID) throws {
-        guard status == errSecSuccess else {
-            logger.error("keychain operation failed operation=\(operation, privacy: .public) provider=\(provider.rawValue, privacy: .public) status=\(status, privacy: .public)")
-            throw CredentialError.keychain(status)
-        }
-    }
-}
-
-private enum CredentialError: LocalizedError {
-    case invalid, keychain(OSStatus)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalid: "请输入完整的 API Key。"
-        case .keychain(let status): "无法访问 macOS 钥匙串（\(status)）。"
+    private func credentialOperation<T>(_ operation: String, _ provider: ProviderID, _ action: () throws -> T) throws -> T {
+        do { return try action() }
+        catch {
+            let cause = (error as? CredentialError) ?? .storage
+            logger.error("credential operation failed operation=\(operation, privacy: .public) provider=\(provider.rawValue, privacy: .public) reason=\(String(describing: cause), privacy: .public)")
+            throw cause
         }
     }
 }

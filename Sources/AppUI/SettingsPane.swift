@@ -32,7 +32,8 @@ import SwiftUI
             clearKeyDraft()
         }
         .onDisappear(perform: clearKeyDraft)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
+            guard PreferencesModel.closesWorkspace(event, owner: model.window) else { return }
             confirmKeyRemoval = false
             clearKeyDraft()
         }
@@ -41,7 +42,7 @@ import SwiftUI
         .overlay {
             if confirmKeyRemoval {
                 ConfirmationHUD(
-                    title: l.text("移除这台 Mac 上的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key from this Mac?"),
+                    title: l.text("移除 Voice Draft 保存的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key saved by Voice Draft?"),
                     actionTitle: l.text("移除密钥", "Remove Key"), language: l,
                     onCancel: { confirmKeyRemoval = false },
                     onConfirm: {
@@ -54,14 +55,14 @@ import SwiftUI
     }
 
     @ViewBuilder private var connection: some View {
+        let configured = model.configuredProviders.contains(model.settings.provider)
         Section(l.text("供应商", "Provider")) {
             Picker(l.text("连接方式", "Connect To"), selection: $model.settings.provider) {
                 ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
             }
-            LabeledContent(l.text("钥匙串", "Keychain")) {
-                let configured = model.configuredProviders.contains(model.settings.provider)
+            LabeledContent(l.text("本机存储", "Local Storage")) {
                 Label(
-                    configured ? l.text("密钥已保存", "Key saved") : l.text("尚未设置", "No key saved"),
+                    configured ? l.text("密钥已加密保存", "Key encrypted and saved") : l.text("尚未设置", "No key saved"),
                     systemImage: configured ? "checkmark.circle.fill" : "key"
                 )
                 .foregroundStyle(configured ? Color.green : Color.secondary)
@@ -85,18 +86,29 @@ import SwiftUI
                         .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button(l.text("从剪贴板粘贴", "Paste from Clipboard"), action: pasteKey)
                         .buttonStyle(.bordered)
-                    if model.configuredProviders.contains(model.settings.provider) {
+                    if configured {
                         Button(l.text("移除密钥…", "Remove Key…")) { confirmKeyRemoval = true }
                     }
                 }
                 if let message = clipboardMessage ?? model.credentialMessage {
                     Text(message).font(.callout).foregroundStyle(.secondary)
+                } else if !configured {
+                    Text(l.text(
+                        "从 0.4.1 或更早版本升级？请重新填写密钥。Voice Draft 不会读取旧钥匙串条目。",
+                        "Upgrading from 0.4.1 or earlier? Enter your key again. Voice Draft won’t read old Keychain entries."
+                    ))
+                    .font(.callout).foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical, 4)
         }
         Section {
-            Text(l.text("密钥分开保存在 macOS 钥匙串。Voice Draft 会把录音、词典和本次允许引用的选区直接发给当前供应商。", "Keys are stored separately in the macOS Keychain. Voice Draft sends audio, dictionary terms, and any selection you choose to include directly to the current provider."))
+            Text(l.text(
+                "各供应商的密钥在这台 Mac 上分别加密保存。保存和使用密钥无需输入本机密码。",
+                "Keys are encrypted separately on this Mac. Saving and using them requires no Mac password."
+            ))
+            .font(.callout).foregroundStyle(.secondary)
+            Text(l.text("Voice Draft 会把录音、词典和本次允许引用的选区直接发给当前供应商。", "Voice Draft sends audio, dictionary terms, and any selection you choose to include directly to the current provider."))
                 .font(.callout).foregroundStyle(.secondary)
         }
     }

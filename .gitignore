@@ -8,3 +8,6 @@
 *-key.txt
 *.xcuserstate
 xcuserdata/
+
+# Device-bound encrypted credentials
+*.vdc

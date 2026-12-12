@@ -100,8 +100,7 @@ import OSLog
             return
         }
 
-        // The system's Keychain authorization dialog can temporarily become
-        // frontmost. Remember the editor before requesting Keychain data.
+        // Preserve the editor at the moment of activation, before credential lookup.
         let includesSelection = settings.mode == .rewrite || (settings.mode == .ask && settings.useSelectionForAsk)
         let anchor = target.capture(includeSelection: includesSelection)
         let pending = Session(settings: settings, anchor: anchor)

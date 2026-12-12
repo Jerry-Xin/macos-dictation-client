@@ -40,7 +40,6 @@ install -m 755 "$executable" "$staged_app/Contents/MacOS/DictationApp"
 if [[ "$signing_identity" == "-" ]]; then
   /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
 else
-  "$project_root/scripts/build-keychain.sh" "$staged_app"
   /usr/bin/codesign --force --options runtime --entitlements "$project_root/packaging/Audio.entitlements" \
     --sign "$signing_identity" --timestamp=none "$staged_app"
 fi
