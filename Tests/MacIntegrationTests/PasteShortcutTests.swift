@@ -129,6 +129,31 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertEqual(editorReceipt("一\n二", before: "", after: "一\r\n二", range: CFRange(location: 0, length: 0)), .verified)
     }
 
+    func testFormattedReceiptRequiresWholeInsertionAtOriginalCaret() throws {
+        let original = "左🌱右"
+        let range = CFRange(location: 3, length: 0)
+        let text = "这是第一段。\n\n第二段有 Cloud 和英文。"
+        for separator in ["\n", "\u{2029}", " ", ""] {
+            let actual = "这是第一段。" + separator + "第二段有\u{00A0}Cloud 和英文。"
+            let baseline = "左🌱" + actual + "右"
+            let receipt = editorReceipt(text, before: original, after: baseline, range: range)
+            XCTAssertEqual(receipt, .formatted)
+            XCTAssertTrue(receipt.confirmsInsertion)
+            let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: text, into: original, at: range.location))
+            let observed = try XCTUnwrap(span.withInsertedText(actual))
+            XCTAssertEqual(observed.editedText(in: baseline), actual)
+            XCTAssertEqual(observed.editedText(in: baseline.replacingOccurrences(of: "Cloud", with: "Claude")),
+                           actual.replacingOccurrences(of: "Cloud", with: "Claude"))
+        }
+        for after in [original, "左🌱这是第一段。右", "左🌱" + text + text + "右",
+                      original + text, "左🌱" + text + "改", "左🌱" + text.uppercased() + "右"] {
+            XCTAssertFalse(editorReceipt(text, before: original, after: after, range: range).confirmsInsertion)
+        }
+        XCTAssertFalse(equivalentPasteText("two words", "twowords"))
+        XCTAssertFalse(equivalentPasteText("第一段。\n第二段。", "第一段。"))
+        XCTAssertFalse(equivalentPasteText(" ", "\n"))
+    }
+
     func testWebReceiptCanConfirmTextWhenCaretReadbackIsStale() {
         let caret = CFRange(location: "左🙂".utf16.count, length: 0)
         XCTAssertTrue(confirmsEditorReplacement("中文\n", before: "左🙂右", after: "左🙂中文\r\n右", in: caret))

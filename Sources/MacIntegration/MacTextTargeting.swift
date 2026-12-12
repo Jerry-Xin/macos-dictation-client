@@ -304,8 +304,8 @@ public final class MacTextTargeting: TextTargeting {
         for interval in intervals {
             if interval > 0 { await waitForDelivery(milliseconds: interval) }
             receipt = insertionReceipt(text, into: target, maySelectInsertedText: transport == .selectedText)
-            if receipt == .verified {
-                logger.info("confirm: \(transport.rawValue, privacy: .public) verified anchor=\(target.id.uuidString, privacy: .public)")
+            if receipt.confirmsInsertion {
+                logger.notice("confirm: \(transport.rawValue, privacy: .public) receipt=\(receipt.rawValue, privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
                 if observeCorrection, !Task.isCancelled { armCorrectionObservation(for: text, in: target) }
                 return .inserted
             }
@@ -343,9 +343,16 @@ public final class MacTextTargeting: TextTargeting {
         let span: DictatedCorrectionSpan?
         if awaitingPasteReadback {
             span = expectedCorrectionSpan(inserting: inserted, in: target)
-        } else if let baseline = correctionDraft(at: target).text,
-                  let offset = correctionOffset(of: inserted, in: baseline, target: target) {
-            span = DictatedCorrectionSpan(insertedText: inserted, in: baseline, at: offset)
+        } else if let baseline = correctionDraft(at: target).text {
+            // Learn edits relative to the editor's actual paragraph representation.
+            if let expected = expectedCorrectionSpan(inserting: inserted, in: target),
+               let actual = expected.editedText(in: baseline), equivalentPasteText(inserted, actual) {
+                span = expected.withInsertedText(actual)
+            } else if let offset = correctionOffset(of: inserted, in: baseline, target: target) {
+                span = DictatedCorrectionSpan(insertedText: inserted, in: baseline, at: offset)
+            } else {
+                span = nil
+            }
         } else {
             span = nil
         }
@@ -621,11 +628,11 @@ public final class MacTextTargeting: TextTargeting {
         if let before = target.textAtCapture {
             let after = boundedEditorContents(in: current.field, readWebChildren: target.web)
             receipt = editorReceipt(text, before: before, after: after, range: target.state.selection)
-            if receipt == .verified { return receipt }
+            if receipt.confirmsInsertion { return receipt }
             // A stale count can truncate a range read even when AXValue is current.
-            if let value = shortValue(in: current.field) as String?, value != after,
-               editorReceipt(text, before: before, after: value, range: target.state.selection) == .verified {
-                return .verified
+            if let value = shortValue(in: current.field) as String?, value != after {
+                let direct = editorReceipt(text, before: before, after: value, range: target.state.selection)
+                if direct.confirmsInsertion { return direct }
             }
         }
         let expected = target.web ? normalizeWebLineEndings(text) : text
@@ -1296,7 +1303,9 @@ func webCaretWithoutOffsets(contents: String?, selectedText: String?, marker: We
 }
 
 enum InsertionReceipt: String {
-    case verified, unchanged, changed, unavailable, focusUnavailable
+    case verified, formatted, unchanged, changed, unavailable, focusUnavailable
+
+    var confirmsInsertion: Bool { self == .verified || self == .formatted }
 }
 
 func editorReceipt(_ text: String, before: String, after: String?, range: CFRange?) -> InsertionReceipt {
@@ -1304,9 +1313,29 @@ func editorReceipt(_ text: String, before: String, after: String?, range: CFRang
     let expected = normalizeWebLineEndings(text)
     if normalizeWebLineEndings(before) == normalizeWebLineEndings(after) { return .unchanged }
     if let range {
-        return confirmsEditorReplacement(expected, before: before, after: after, in: range) ? .verified : .changed
+        if confirmsEditorReplacement(expected, before: before, after: after, in: range) { return .verified }
+        guard range.length == 0,
+              let span = DictatedCorrectionSpan(inserting: text, into: before, at: range.location),
+              let actual = span.editedText(in: after) else { return .changed }
+        return equivalentPasteText(text, actual) ? .formatted : .changed
     }
-    return confirmsOnlyInsertion(expected, before: before, after: after) ? .verified : .changed
+    if confirmsOnlyInsertion(expected, before: before, after: after) { return .verified }
+    if before.isEmpty, equivalentPasteText(expected, after) { return .formatted }
+    return .changed
+}
+
+// Some editors serialize paragraph breaks as a single separator or expose
+// adjacent paragraphs without their line breaks. Compare only the new span.
+func equivalentPasteText(_ expected: String, _ actual: String) -> Bool {
+    func words(_ value: String) -> [Substring] {
+        value.split { $0.isWhitespace || $0 == "\u{200B}" || $0 == "\u{FEFF}" }
+    }
+    let actualWords = words(actual)
+    guard !actualWords.isEmpty else { return false }
+    if words(expected) == actualWords { return true }
+    guard expected.contains(where: { $0.isNewline }) else { return false }
+    let joinedParagraphs = expected.filter { !$0.isNewline }
+    return words(joinedParagraphs) == actualWords
 }
 
 func confirmsEditorReplacement(_ text: String, before: String, after: String, in range: CFRange) -> Bool {

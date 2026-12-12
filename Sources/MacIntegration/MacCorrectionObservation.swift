@@ -33,6 +33,10 @@ struct DictatedCorrectionSpan {
         suffix = Array(buffer.dropFirst(offset))
     }
 
+    func withInsertedText(_ text: String) -> DictatedCorrectionSpan? {
+        DictatedCorrectionSpan(insertedText: text, in: fullDraft(containing: text), at: prefix.count)
+    }
+
     func editedText(in contents: String) -> String? {
         let value = Array(contents.utf16)
         guard value.count >= prefix.count + suffix.count,

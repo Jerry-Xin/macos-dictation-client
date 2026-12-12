@@ -398,7 +398,7 @@ import SwiftUI
         default: break
         }
 
-        let sample = language.text("Voice Draft 写回测试。", "Voice Draft writeback test.")
+        let sample = language.text("Voice Draft 写回测试。\n\n第二段文字。", "Voice Draft writeback test.\n\nSecond paragraph.")
         textTarget.stopObservingCorrection()
         logger.notice("writeback test scheduled")
         preferences.writebackTestRunning = true
@@ -424,8 +424,8 @@ import SwiftUI
             }
             guard anchor.isEditable else {
                 preferences.writebackTestMessage = language.text(
-                    "在 \(anchor.appName) 中未找到可写入的输入框。",
-                    "No editable field was found in \(anchor.appName)."
+                    "未找到可写入的输入框。",
+                    "No editable field was found."
                 )
                 return
             }
