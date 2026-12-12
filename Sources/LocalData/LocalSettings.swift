@@ -6,7 +6,7 @@ import Security
 @MainActor public final class LocalSettings {
     private let defaults: UserDefaults
     private let settingsKey = "dictation.settings.v1"
-    private let keychainService = "com.jerryxin.voicedraft.providers"
+    private let usesService = Bundle.main.object(forInfoDictionaryKey: "VoiceDraftKeychainService") as? Bool == true
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "keychain")
 
     public init(defaults: UserDefaults = .standard) {
@@ -28,18 +28,15 @@ import Security
     }
 
     public func hasKey(_ provider: ProviderID) -> Bool {
-        SecItemCopyMatching(query(provider) as CFDictionary, nil) == errSecSuccess
+        // A metadata check does not ask the system for secret data.
+        ProviderKeychain.perform("exists", account: provider.rawValue, value: nil).0 == errSecSuccess
     }
 
     public func loadKey(_ provider: ProviderID) throws -> String? {
-        var request = query(provider)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        let (status, data) = credential("read", provider)
         if status == errSecItemNotFound { return nil }
         try check(status, operation: "read", provider: provider)
-        guard let data = result as? Data, let key = String(data: data, encoding: .utf8) else {
+        guard let data, let key = String(data: data, encoding: .utf8) else {
             throw CredentialError.invalid
         }
         return key
@@ -51,29 +48,20 @@ import Security
               !cleaned.contains(where: { $0.isWhitespace || $0.isNewline }) else {
             throw CredentialError.invalid
         }
-        let match = query(provider)
-        let attributes = [kSecValueData as String: Data(cleaned.utf8)]
-        let status = SecItemUpdate(match as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            var newItem = match
-            newItem[kSecValueData as String] = Data(cleaned.utf8)
-            try check(SecItemAdd(newItem as CFDictionary, nil), operation: "add", provider: provider)
-        } else {
-            try check(status, operation: "update", provider: provider)
-        }
+        try check(credential("save", provider, Data(cleaned.utf8)).0, operation: "save", provider: provider)
     }
 
     public func removeKey(_ provider: ProviderID) throws {
-        let status = SecItemDelete(query(provider) as CFDictionary)
+        let status = credential("remove", provider).0
         if status != errSecItemNotFound { try check(status, operation: "remove", provider: provider) }
     }
 
-    private func query(_ provider: ProviderID) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: provider.rawValue,
-        ]
+    private func credential(_ operation: String, _ provider: ProviderID, _ value: Data? = nil) -> (OSStatus, Data?) {
+        if usesService {
+            return KeychainBridge.call(operation, account: provider.rawValue, value: value)
+        }
+        // Explicit ad hoc and unpackaged development builds only.
+        return ProviderKeychain.perform(operation, account: provider.rawValue, value: value)
     }
 
     private func check(_ status: OSStatus, operation: String, provider: ProviderID) throws {

@@ -160,9 +160,10 @@ public final class MacHotkeyMonitor {
 
     public static var isTrusted: Bool { AXIsProcessTrusted() }
 
-    public static func requestTrust() -> Bool {
+    public static func requestTrust() {
         let option = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        return AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
+        // macOS presents the prompt asynchronously. A false return is not a denial.
+        _ = AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
     }
 
     @discardableResult

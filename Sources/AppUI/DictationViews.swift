@@ -5,8 +5,10 @@ import SwiftUI
     @Published public var settings: DictationSettings {
         didSet { onSettingsChange(settings) }
     }
-    @Published public var microphoneAllowed = false
-    @Published public var accessibilityAllowed = false
+    @Published public var microphonePermission: PermissionStep = .request
+    @Published public var accessibilityPermission: PermissionStep = .request
+    public var microphoneAllowed: Bool { microphonePermission == .allowed }
+    public var accessibilityAllowed: Bool { accessibilityPermission == .allowed }
     @Published public var writebackTestMessage: String?
     @Published public var writebackTestRunning = false
     @Published public var configuredProviders = Set<ProviderID>()

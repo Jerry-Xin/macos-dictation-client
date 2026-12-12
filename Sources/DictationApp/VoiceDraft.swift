@@ -37,6 +37,7 @@ import SwiftUI
     private var hotkeyStarted = false
     private var hotkeyStartFailureReported = false
     private var microphonePromptActive = false
+    private var accessibilityRequested = false
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var statusPanel: RecordingPanel?
@@ -140,7 +141,12 @@ import SwiftUI
                 preferences.credentialMessage = error.localizedDescription
             }
         }
-        preferences.onRequestMicrophone = { [weak self] in self?.requestMicrophone() }
+        preferences.onRequestMicrophone = { [weak self] in
+            guard let self else { return }
+            preferences.microphonePermission.perform(
+                request: requestMicrophone, openSettings: { self.openSystemSettings("Privacy_Microphone") }
+            )
+        }
         preferences.onRequestAccessibility = { [weak self] in self?.requestAccessibility() }
         preferences.onTestWriteback = { [weak self] in self?.testWriteback() }
         preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
@@ -313,16 +319,18 @@ import SwiftUI
     }
 
     @objc private func refreshPermissions() {
-        let microphoneAllowed = MacAudioRecorder.isMicrophoneAuthorized
+        let microphone = MacAudioRecorder.microphonePermission
         let accessibilityAllowed = MacHotkeyMonitor.isTrusted
         if accessibilityAllowed { textTarget.prepareForegroundAccessibility() }
-        if preferences.microphoneAllowed != microphoneAllowed {
-            logger.notice("microphone permission changed allowed=\(microphoneAllowed, privacy: .public)")
-            preferences.microphoneAllowed = microphoneAllowed
+        if accessibilityAllowed { accessibilityRequested = false }
+        let accessibility = PermissionStep.accessibility(trusted: accessibilityAllowed, requested: accessibilityRequested)
+        if preferences.microphonePermission != microphone {
+            logger.notice("microphone permission changed allowed=\(microphone == .allowed, privacy: .public)")
+            preferences.microphonePermission = microphone
         }
-        if preferences.accessibilityAllowed != accessibilityAllowed {
+        if preferences.accessibilityPermission != accessibility {
             logger.notice("Accessibility permission changed allowed=\(accessibilityAllowed, privacy: .public)")
-            preferences.accessibilityAllowed = accessibilityAllowed
+            preferences.accessibilityPermission = accessibility
             if !accessibilityAllowed { textTarget.stopObservingCorrection() }
         }
         if settingsWindow?.isVisible == true { refreshWindowServices() }
@@ -355,7 +363,8 @@ import SwiftUI
         guard coordinator.snapshot.phase != .processing, coordinator.snapshot.phase != .delivering else { return }
         if !MacAudioRecorder.isMicrophoneAuthorized {
             logger.notice("recording shortcut blocked: microphone permission missing")
-            requestMicrophone()
+            if MacAudioRecorder.microphonePermission == .request { requestMicrophone() }
+            else { openPage(.audio) }
             return
         }
         var settings = preferences.settings
@@ -406,13 +415,10 @@ import SwiftUI
         guard !microphonePromptActive else { return }
         microphonePromptActive = true
         Task { [weak self] in
-            let allowed = await MacAudioRecorder.requestMicrophoneAccess()
+            _ = await MacAudioRecorder.requestMicrophoneAccess()
             guard let self else { return }
             microphonePromptActive = false
             refreshPermissions()
-            if !allowed {
-                openSystemSettings("Privacy_Microphone")
-            }
         }
     }
 
@@ -478,7 +484,11 @@ import SwiftUI
     }
 
     private func requestAccessibility() {
-        if !MacHotkeyMonitor.requestTrust() { openSystemSettings("Privacy_Accessibility") }
+        let step = PermissionStep.accessibility(trusted: MacHotkeyMonitor.isTrusted, requested: accessibilityRequested)
+        step.perform(request: {
+            accessibilityRequested = true
+            MacHotkeyMonitor.requestTrust()
+        }, openSettings: { openSystemSettings("Privacy_Accessibility") })
         refreshPermissions()
     }
 

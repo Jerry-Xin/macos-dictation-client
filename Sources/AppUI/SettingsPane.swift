@@ -203,7 +203,7 @@ import SwiftUI
                 ProgressView(value: model.inputLevel).frame(width: 160)
                     .accessibilityLabel(l.text("录音电平", "Recording Level"))
             }
-            permission(l.text("录音权限", "Microphone Permission"), allowed: model.microphoneAllowed, action: model.onRequestMicrophone)
+            permission(l.text("录音权限", "Microphone Permission"), step: model.microphonePermission, action: model.onRequestMicrophone)
         }
         Section(l.text("声音", "Sounds")) {
             Toggle(l.text("开始与结束录音时播放提示音", "Play sounds when recording starts and stops"), isOn: $model.settings.interactionSounds)
@@ -231,7 +231,7 @@ import SwiftUI
             }
             Toggle(l.text("把听写和翻译写回原输入框", "Insert dictation and translation at the original cursor"), isOn: $model.settings.autoPaste)
             Toggle(l.text("语音提问可引用原选区", "Allow Ask by Voice to use the selection"), isOn: $model.settings.useSelectionForAsk)
-            permission(l.text("辅助功能", "Accessibility"), allowed: model.accessibilityAllowed, action: model.onRequestAccessibility)
+            permission(l.text("辅助功能", "Accessibility"), step: model.accessibilityPermission, action: model.onRequestAccessibility)
             if !model.accessibilityAllowed {
                 Text(l.text("允许 Voice Draft 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow Voice Draft in Accessibility to use global shortcuts and insert text in other apps."))
                     .font(.callout).foregroundStyle(.secondary)
@@ -286,10 +286,13 @@ import SwiftUI
         )
     }
 
-    private func permission(_ title: String, allowed: Bool, action: @escaping () -> Void) -> some View {
+    private func permission(_ title: String, step: PermissionStep, action: @escaping () -> Void) -> some View {
         LabeledContent(title) {
-            if allowed { Label(l.text("已授权", "Allowed"), systemImage: "checkmark.circle") }
-            else { Button(l.text("开启权限", "Grant Access"), action: action) }
+            switch step {
+            case .allowed: Label(l.text("已授权", "Allowed"), systemImage: "checkmark.circle")
+            case .request: Button(l.text("开启权限", "Grant Access"), action: action)
+            case .openSettings: Button(l.text("打开系统设置", "Open System Settings"), action: action)
+            }
         }
     }
 

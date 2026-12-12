@@ -6,10 +6,23 @@ Voice Draft 是一个面向 Apple Silicon Mac 的菜单栏语音输入客户端�
 
 环境目标为 Apple M1、arm64、macOS 14+。首轮验收使用 macOS 15.0.1。项目基于 SwiftPM 和系统框架。
 
+首次构建先为当前仓库指定可用的代码签名身份。若已配置，可跳过这一步。更换为 Apple 签发的证书时，使用新证书的指纹更新同一项配置。
+
+```sh
+security find-identity -p codesigning
+git config --local voicedraft.signingIdentity '替换为选定证书的完整指纹'
+```
+
 ```sh
 ./scripts/build-app.sh
 open ".build/Voice Draft.app"
 ```
+
+单次构建可用环境变量 `VOICE_DRAFT_SIGNING_IDENTITY` 覆盖本地配置。缺少签名身份时打包会停止。仅临时调试可显式运行 `VOICE_DRAFT_SIGNING_IDENTITY=- ./scripts/build-app.sh`，此时应用直接访问钥匙串，重新构建可能需要再次授权。此脚本面向本机开发，未配置对外分发的公证流程。
+
+固定证书打包时，App 内置 Voice Draft Keychain 组件，按需在当前登录会话运行。双方通过 XPC 校验应用标识和签名证书。主程序仅直接检查条目是否存在，密钥读写由组件处理，连接失败时不会绕过组件。组件只接受 Google 和 OpenAI 两个账户，沿用原钥匙串服务名。首次切换、换证书或组件自身的代码哈希发生变化时，系统可能再次请求授权。签名私钥和 Git 本地配置均不随仓库提交。
+
+「开启权限」只触发系统权限请求。仍需操作时，可点「打开系统设置」手动前往对应页面。
 
 在菜单栏找到波形图标并选择「打开 Voice Draft」。在「API 连接」粘贴所选供应商的 API Key，在「音频」和「常规」开启麦克风和辅助功能。Voice Draft 的辅助功能权限用于全局快捷键和跨应用写回。若 macOS 在重新打包后撤销了权限，可在系统设置中为当前应用包重新授权。回到 TextEdit 或其他编辑器，把光标放在输入处，按 **Fn** 开始，松开后再按一次结束。默认 **Fn + 左 Shift** 翻译，**Fn + 空格** 语音提问。 屏幕底部的小状态条显示录音电平和 Thinking。没有识别到文字时，状态条会自动收起。处理时可按 **Esc** 取消。菜单栏也提供录音入口。
 
@@ -53,7 +66,9 @@ open ".build/Voice Draft.app"
 ./scripts/test.sh
 ```
 
-单元测试使用模拟录音、模拟目标控件和模拟 HTTP 响应。麦克风授权、辅助功能、快捷键和跨应用粘贴需要使用本机应用包验收。构建脚本支持 `VOICE_DRAFT_SIGNING_IDENTITY` 来选择本机签名身份。
+单元测试使用模拟录音、模拟目标控件和模拟 HTTP 响应。麦克风授权、辅助功能、快捷键和跨应用粘贴需要使用本机应用包验收。
+
+配置固定签名后，可单独运行 `./scripts/test-signing-upgrade.sh`。它用两个独立编译的应用包和临时 UUID 账户测试新增、更新、跨版本免弹窗读取、拒绝其他应用和删除。测试专用组件禁用钥匙串交互，隔离于正式账户。修改签名、打包或钥匙串相关代码后需要重跑此项。
 
 如果本机 Command Line Tools 的 SwiftPM 构建失败，应用打包脚本会尝试直接调用 Swift 编译器。也可通过 `VOICE_DRAFT_BUILD_SYSTEM=native ./scripts/build-app.sh` 直接选择该路径。每次功能修改或修复都要补充回归用例并运行全部测试。打包脚本会先运行全套离线测试，失败时停止。安装 Xcode 时使用 XCTest，仅安装 Command Line Tools 时用兼容断言执行同一批 Swift 测试源文件，自动核对发现的测试方法数量。
 

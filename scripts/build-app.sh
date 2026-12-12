@@ -5,7 +5,8 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 build_root="$project_root/.build"
 app="$build_root/Voice Draft.app"
 configuration="${CONFIGURATION:-debug}"
-signing_identity="${VOICE_DRAFT_SIGNING_IDENTITY:--}"
+source "$project_root/scripts/signing.sh"
+signing_identity="$(voice_draft_signing_identity)"
 build_system="${VOICE_DRAFT_BUILD_SYSTEM:-auto}"
 
 # Do not replace the current app if any regression test fails.
@@ -36,8 +37,14 @@ staged_app="$stage/Voice Draft.app"
 mkdir -p "$staged_app/Contents/MacOS"
 install -m 644 "$project_root/packaging/Info.plist" "$staged_app/Contents/Info.plist"
 install -m 755 "$executable" "$staged_app/Contents/MacOS/DictationApp"
-/usr/bin/codesign --force --sign "$signing_identity" --timestamp=none "$staged_app"
-/usr/bin/codesign --verify --strict "$staged_app"
+if [[ "$signing_identity" == "-" ]]; then
+  /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"
+else
+  "$project_root/scripts/build-keychain.sh" "$staged_app"
+  /usr/bin/codesign --force --options runtime --entitlements "$project_root/packaging/Audio.entitlements" \
+    --sign "$signing_identity" --timestamp=none "$staged_app"
+fi
+/usr/bin/codesign --verify --strict --deep "$staged_app"
 
 rm -rf "$app"
 mv "$staged_app" "$app"

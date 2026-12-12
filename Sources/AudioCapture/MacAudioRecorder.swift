@@ -29,6 +29,11 @@ public final class MacAudioRecorder: AudioRecorder {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
+    public static var microphonePermission: PermissionStep {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        return .microphone(authorized: status == .authorized, undetermined: status == .notDetermined)
+    }
+
     public static func requestMicrophoneAccess() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
