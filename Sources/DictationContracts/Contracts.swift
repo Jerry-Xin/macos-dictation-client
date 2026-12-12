@@ -52,20 +52,17 @@ public struct FocusAnchor: Sendable {
     public let bundleIdentifier: String?
     public let isEditable: Bool
     public let isProtected: Bool
-    public let canPasteManually: Bool
     public let selectedText: String?
 
     public init(
         id: UUID = UUID(), appName: String, bundleIdentifier: String?,
-        isEditable: Bool, isProtected: Bool = false, selectedText: String? = nil,
-        canPasteManually: Bool = false
+        isEditable: Bool, isProtected: Bool = false, selectedText: String? = nil
     ) {
         self.id = id
         self.appName = appName
         self.bundleIdentifier = bundleIdentifier
         self.isEditable = isEditable
         self.isProtected = isProtected
-        self.canPasteManually = canPasteManually
         self.selectedText = selectedText
     }
 }
@@ -112,12 +109,7 @@ public enum DeliveryResult: Equatable, Sendable {
 @MainActor public protocol TextTargeting: AnyObject {
     func capture(includeSelection: Bool) -> FocusAnchor?
     func deliver(_ text: String, to anchor: FocusAnchor, replaceSelection: Bool) async -> DeliveryResult
-    func pasteManually(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult
     func discard(_ anchor: FocusAnchor)
-}
-
-public extension TextTargeting {
-    func pasteManually(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult { .previewRequired }
 }
 
 public protocol SpeechProvider: Sendable {
@@ -176,13 +168,12 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var sourceText: String?
     public var canRetry: Bool
     public var canReplace: Bool
-    public var canPasteManually: Bool
     public var needsAccessibility: Bool
 
     public init(
         phase: SessionPhase = .idle, message: String = "就绪", result: String? = nil,
         sourceText: String? = nil, canRetry: Bool = false, canReplace: Bool = false,
-        needsAccessibility: Bool = false, canPasteManually: Bool = false
+        needsAccessibility: Bool = false
     ) {
         self.phase = phase
         self.message = message
@@ -190,7 +181,6 @@ public struct SessionSnapshot: Equatable, Sendable {
         self.sourceText = sourceText
         self.canRetry = canRetry
         self.canReplace = canReplace
-        self.canPasteManually = canPasteManually
         self.needsAccessibility = needsAccessibility
     }
 }

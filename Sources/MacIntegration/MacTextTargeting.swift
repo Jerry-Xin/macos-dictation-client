@@ -11,8 +11,6 @@ public final class MacTextTargeting: TextTargeting {
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "writeback")
     private var snapshot: Snapshot?
     private var deferredEditor: DeferredEditor?
-    private var manualDestination: ManualDestination?
-    private var preparedCodexProcess: NSRunningApplication?
     private var delivering = false
     private var correctionObservation: MacCorrectionObservation?
 
@@ -23,25 +21,10 @@ public final class MacTextTargeting: TextTargeting {
 
     public init() {}
 
-    public func prepareFrontmostCodexAccessibility() {
-        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-              let app = NSWorkspace.shared.frontmostApplication,
-              prefersWebPaste(bundleIdentifier: app.bundleIdentifier, hasWebAreaAncestor: false),
-              app != preparedCodexProcess || preparedCodexProcess?.isTerminated == true
-        else { return }
-        let element = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(element, 0.12)
-        let attribute = "AXEnhancedUserInterface"
-        let status = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
-        if status != .cannotComplete { preparedCodexProcess = app }
-        logger.notice("Codex renderer accessibility request status=\(status.rawValue, privacy: .public)")
-    }
-
     public func capture(includeSelection: Bool) -> FocusAnchor? {
         stopObservingCorrection()
         snapshot = nil
         deferredEditor = nil
-        manualDestination = nil
         guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
 
         let appName = application.localizedName ?? application.bundleIdentifier ?? "Unknown app"
@@ -49,39 +32,34 @@ public final class MacTextTargeting: TextTargeting {
         let secured = IsSecureEventInputEnabled() || Self.isCredentialApp(bundle)
         let anchorID = UUID()
         let trusted = AXIsProcessTrusted()
-        let codex = prefersWebPaste(bundleIdentifier: bundle, hasWebAreaAncestor: false)
-        if codex, trusted, !secured {
-            prepareFrontmostCodexAccessibility()
-            let pid = application.processIdentifier
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.12)
-            manualDestination = ManualDestination(id: anchorID, pid: pid, window: focusedOrOnlyWindow(in: app))
-        }
         let unidentified = FocusAnchor(
             id: anchorID,
             appName: appName,
             bundleIdentifier: bundle,
             isEditable: false,
-            isProtected: secured,
-            canPasteManually: manualDestination != nil
+            isProtected: secured
         )
         guard !secured, trusted else {
             logger.notice("capture skipped: permission or protected input anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
-        guard let focus = focusedField(in: application, diagnosticID: anchorID) else {
+        guard application.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              !Self.isTerminal(bundle) else { return unidentified }
+        var resolvedFocus = focusedField(in: application, diagnosticID: anchorID)
+        if resolvedFocus.map({ !looksLikeEditor($0.field) && !isSecureField($0.field) }) ?? true,
+           requestRendererAccessibility(in: application, anchorID: anchorID) {
+            resolvedFocus = focusedField(in: application, diagnosticID: anchorID)
+        }
+        guard let focus = resolvedFocus else {
             logger.notice("capture skipped: focused field or window unavailable anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
 
         if isSecureField(focus.field) {
-            manualDestination = nil
             logger.notice("capture skipped: protected field")
             return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: false, isProtected: true)
         }
-        guard application.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !Self.isTerminal(bundle) else { return unidentified }
-        let web = prefersWebPaste(bundleIdentifier: bundle, hasWebAreaAncestor: hasWebAreaAncestor(of: focus))
+        let web = usesWebEditor(focus)
         let capability = writebackCapability(of: focus.field, web: web)
         guard capability != .denied else {
             let role = attribute(kAXRoleAttribute, in: focus.field) as? String
@@ -92,11 +70,10 @@ public final class MacTextTargeting: TextTargeting {
         guard let state = fieldState(in: focus.field, web: web, includeSelection: includeSelection, diagnosticID: anchorID)
         else {
             logger.notice("capture skipped: caret could not be verified anchor=\(anchorID.uuidString, privacy: .public) web=\(web, privacy: .public)")
-            if codex, !includeSelection {
+            if web, !includeSelection {
                 deferredEditor = DeferredEditor(id: anchorID, focus: focus,
                                                 contents: boundedEditorContents(in: focus.field, readWebChildren: true))
-                return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: true,
-                                   canPasteManually: true)
+                return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: true)
             }
             return unidentified
         }
@@ -105,8 +82,7 @@ public final class MacTextTargeting: TextTargeting {
             appName: appName,
             bundleIdentifier: bundle,
             isEditable: true,
-            selectedText: state.selectionText,
-            canPasteManually: manualDestination != nil
+            selectedText: state.selectionText
         )
         let menuOnly = capability == .menuOnly || state.caret == .emptyEditor
         let webTextAtCapture = web ? (state.editorContents ?? boundedEditorContents(in: focus.field, readWebChildren: true)) : nil
@@ -175,19 +151,18 @@ public final class MacTextTargeting: TextTargeting {
         guard state.selection.map({ $0.length == 0 }) ?? true,
               let contents = state.editorContents ?? boundedEditorContents(in: current.field, readWebChildren: true),
               original.contents.map({ $0 == contents }) ?? contents.isEmpty else { return nil }
-        logger.notice("recovered original Codex editor anchor=\(anchor.id.uuidString, privacy: .public)")
+        logger.notice("recovered original editor anchor=\(anchor.id.uuidString, privacy: .public)")
         return Snapshot(id: anchor.id, focus: current, state: state, web: true,
                         menuOnly: capability == .menuOnly || state.caret == .emptyEditor, webTextAtCapture: contents)
     }
 
     private func paste(_ text: String, into target: Snapshot, replaceSelection: Bool) async -> DeliveryResult {
-        // For a verified Codex editor, send the same shortcut as a normal
-        // keyboard paste. The edit menu can accept an AX action before the
-        // renderer consumes the clipboard.
-        let preferKeyboard = !replaceSelection && !target.menuOnly && manualDestination?.id == target.id
+        // A renderer can accept a menu action before its editor consumes the
+        // clipboard. Use the standard keyboard shortcut for a verified caret.
+        let preferKeyboard = !replaceSelection && !target.menuOnly && target.web
             && CGPreflightPostEventAccess() && PasteShortcut.currentKeyCode() != nil
         let menuItem = target.web && !preferKeyboard ? pasteMenuItem(pid: target.focus.pid) : nil
-        if target.web, menuItem == nil { logger.info("prepare: standard Paste menu item unavailable") }
+        if target.web, !preferKeyboard, menuItem == nil { logger.info("prepare: standard Paste menu item unavailable") }
         if target.menuOnly, menuItem == nil { return .previewRequired }
         if menuItem == nil, target.web {
             for _ in 0..<8 {
@@ -201,79 +176,6 @@ public final class MacTextTargeting: TextTargeting {
             await dispatchPaste(text, into: target, replaceSelection: replaceSelection, menuItem: menuItem,
                                 pasteboard: pasteboard, ownedCount: ownedCount)
         }
-    }
-
-    public func pasteManually(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult {
-        guard !delivering, !anchor.isProtected, let destination = manualDestination,
-              destination.id == anchor.id, let window = manualWindow(for: destination),
-              !physicalPasteModifiersHeld()
-        else {
-            logger.notice("manual Codex paste blocked anchor=\(anchor.id.uuidString, privacy: .public)")
-            return .previewRequired
-        }
-        let events = CGPreflightPostEventAccess()
-            ? PasteShortcut.currentKeyCode().flatMap { makePasteEvents(keyCode: $0) } : nil
-        let menuItem = events == nil ? pasteMenuItem(pid: destination.pid) : nil
-        guard events != nil || menuItem != nil else { return .previewRequired }
-        let original = NSWorkspace.shared.frontmostApplication.flatMap { app -> Focus? in
-            guard app.processIdentifier == destination.pid, !IsSecureEventInputEnabled(),
-                  let focus = focusedField(in: app), !isSecureField(focus.field) else { return nil }
-            return focus
-        }
-        let before = original.flatMap { boundedEditorContents(in: $0.field, readWebChildren: true) }
-        delivering = true
-        defer { delivering = false }
-        return await withPasteboard(text) { pasteboard, ownedCount in
-            guard let current = manualWindow(for: destination), CFEqual(current, window),
-                  !physicalPasteModifiersHeld(), pasteboard.changeCount == ownedCount
-            else { return .previewRequired }
-            if let events {
-                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == destination.pid else {
-                    return .previewRequired
-                }
-                // The user explicitly requested a keyboard paste. Let macOS
-                // deliver the shortcut through its normal foreground input path.
-                events.down.post(tap: .cgSessionEventTap)
-                events.up.post(tap: .cgSessionEventTap)
-            } else if let menuItem, attribute(kAXEnabledAttribute, in: menuItem) as? Bool == true {
-                let status = AXUIElementPerformAction(menuItem, kAXPressAction as CFString)
-                if canUseKeyPasteAfterMenuError(status) { return .previewRequired }
-                if status != .success {
-                    await waitForDelivery(milliseconds: 830)
-                    return .unknown
-                }
-            } else {
-                return .previewRequired
-            }
-            logger.notice("manual Codex paste requested anchor=\(anchor.id.uuidString, privacy: .public) keyboard=\(events != nil, privacy: .public)")
-            for delay in [180, 250, 400] {
-                await waitForDelivery(milliseconds: delay)
-                if let original, let before, let app = NSWorkspace.shared.frontmostApplication,
-                   app.processIdentifier == destination.pid, !IsSecureEventInputEnabled(),
-                   let current = focusedField(in: app), original.matches(current), !isSecureField(current.field),
-                   let after = boundedEditorContents(in: current.field, readWebChildren: true),
-                   confirmsOnlyInsertion(normalizeWebLineEndings(text), before: before, after: after) {
-                    logger.notice("manual Codex paste verified anchor=\(anchor.id.uuidString, privacy: .public)")
-                    return .inserted
-                }
-            }
-            logger.notice("manual Codex paste unconfirmed anchor=\(anchor.id.uuidString, privacy: .public)")
-            return .unknown
-        }
-    }
-
-    private func manualWindow(for destination: ManualDestination) -> AXUIElement? {
-        guard !Task.isCancelled, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-              let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == destination.pid,
-              prefersWebPaste(bundleIdentifier: app.bundleIdentifier, hasWebAreaAncestor: false)
-        else { return nil }
-        let application = AXUIElementCreateApplication(destination.pid)
-        AXUIElementSetMessagingTimeout(application, 0.12)
-        guard let window = focusedOrOnlyWindow(in: application),
-              destination.window.map({ CFEqual($0, window) }) ?? true
-        else { return nil }
-        if let focus = focusedField(in: app), isSecureField(focus.field) { return nil }
-        return window
     }
 
     private func focusedOrOnlyWindow(in application: AXUIElement) -> AXUIElement? {
@@ -341,10 +243,10 @@ public final class MacTextTargeting: TextTargeting {
         guard canDispatchPaste(to: target, replaceSelection: replaceSelection, clipboard: pasteboard,
                                ownedCount: ownedCount) else { return .previewRequired }
 
-        if manualDestination?.id == target.id {
+        if target.web {
             events.down.post(tap: .cgSessionEventTap)
             events.up.post(tap: .cgSessionEventTap)
-            logger.notice("dispatch: Codex foreground keyboard paste anchor=\(target.id.uuidString, privacy: .public)")
+            logger.notice("dispatch: foreground keyboard paste anchor=\(target.id.uuidString, privacy: .public)")
         } else {
             events.down.postToPid(target.focus.pid)
             events.up.postToPid(target.focus.pid)
@@ -403,7 +305,6 @@ public final class MacTextTargeting: TextTargeting {
     public func discard(_ anchor: FocusAnchor) {
         if snapshot?.id == anchor.id { snapshot = nil }
         if deferredEditor?.id == anchor.id { deferredEditor = nil }
-        if manualDestination?.id == anchor.id { manualDestination = nil }
     }
 
     public func stopObservingCorrection() {
@@ -610,12 +511,6 @@ public final class MacTextTargeting: TextTargeting {
         let contents: String?
     }
 
-    private struct ManualDestination {
-        let id: UUID
-        let pid: pid_t
-        let window: AXUIElement?
-    }
-
     private struct Focus {
         let pid: pid_t
         let field: AXUIElement
@@ -746,6 +641,28 @@ public final class MacTextTargeting: TextTargeting {
         return readText(in: field, range: CFRange(location: start, length: length), info: info) == text
     }
 
+    private func requestRendererAccessibility(in application: NSRunningApplication, anchorID: UUID) -> Bool {
+        let pid = application.processIdentifier
+        guard !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            return false
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        // Some renderers activate their basic accessibility tree when an
+        // assistive client reads the application's standard role attribute.
+        let canReadAppRole = attribute(kAXRoleAttribute, in: app) != nil
+        let name = "AXEnhancedUserInterface"
+        if attribute(name, in: app) as? Bool == true { return true }
+        let receiver = isSettable(name, in: app)
+            ? app
+            : element(kAXFocusedWindowAttribute, in: app).flatMap { isSettable(name, in: $0) ? $0 : nil }
+        guard let receiver else { return canReadAppRole }
+        if attribute(name, in: receiver) as? Bool == true { return true }
+        let status = AXUIElementSetAttributeValue(receiver, name as CFString, kCFBooleanTrue)
+        logger.notice("capture requested enhanced accessibility anchor=\(anchorID.uuidString, privacy: .public) status=\(status.rawValue, privacy: .public)")
+        return canReadAppRole || status == .success
+    }
+
     private func focusedField(in application: NSRunningApplication, diagnosticID: UUID? = nil) -> Focus? {
         let pid = application.processIdentifier
         let applicationElement = AXUIElementCreateApplication(pid)
@@ -792,10 +709,6 @@ public final class MacTextTargeting: TextTargeting {
             focus = Focus(pid: pid, field: child, window: window)
         }
         if looksLikeEditor(focus.field) || isSecureField(focus.field) { return focus }
-
-        let isWebProxy = attribute(kAXRoleAttribute, in: focus.field) as? String == "AXWebArea"
-            || prefersWebPaste(bundleIdentifier: application.bundleIdentifier, hasWebAreaAncestor: hasWebAreaAncestor(of: focus))
-        guard isWebProxy else { return focus }
 
         if let systemFocus = systemFocusedElement(), belongsToWindow(systemFocus, pid: pid, window: window),
            looksLikeEditor(systemFocus) || isSecureField(systemFocus) {
@@ -887,8 +800,19 @@ public final class MacTextTargeting: TextTargeting {
                                        && attribute("AXEditable", in: field) as? Bool == true)
     }
 
-    private func hasWebAreaAncestor(of focus: Focus) -> Bool {
-        webArea(above: focus.field, window: focus.window) != nil
+    private func usesWebEditor(_ focus: Focus) -> Bool {
+        if webArea(above: focus.field, window: focus.window) != nil { return true }
+        let role = attribute(kAXRoleAttribute, in: focus.field) as? String
+        if !isTextEntryRole(role), looksLikeEditor(focus.field) { return true }
+        guard isTextEntryRole(role) else { return false }
+        // Some renderers export a detached editor with no AXWebArea parent.
+        var names: CFArray?
+        let exposesRendererMarkers = AXUIElementCopyParameterizedAttributeNames(focus.field, &names) == .success
+            && (names as? [String])?.contains("AXTextMarkerRangeForUIElement") == true
+        return prefersDetachedWebPaste(
+            exposesRendererMarkers: exposesRendererMarkers,
+            supportsNativeSelectedText: exposesRendererMarkers && isSettable(kAXSelectedTextAttribute, in: focus.field)
+        )
     }
 
     private func webArea(above field: AXUIElement, window: AXUIElement? = nil) -> AXUIElement? {
@@ -1420,9 +1344,8 @@ func standardEditShortcut(_ character: String, modifiers: Int?) -> StandardEditS
     }
 }
 
-func prefersWebPaste(bundleIdentifier: String?, hasWebAreaAncestor: Bool) -> Bool {
-    // Codex's Chromium composer can be exposed without its renderer ancestors.
-    hasWebAreaAncestor || bundleIdentifier?.lowercased() == "com.openai.codex"
+func prefersDetachedWebPaste(exposesRendererMarkers: Bool, supportsNativeSelectedText: Bool) -> Bool {
+    exposesRendererMarkers && !supportsNativeSelectedText
 }
 
 func normalizeWebLineEndings(_ text: String) -> String {

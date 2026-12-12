@@ -4,38 +4,6 @@ import SessionCore
 import XCTest
 
 final class SessionTests: XCTestCase {
-    @MainActor func testCodexPreviewCanPasteTheSameTranscriptOnceAfterARejectedAttempt() async {
-        for initiallyEditable in [false, true] {
-            let target = TargetDouble()
-            let anchor = FocusAnchor(appName: "ChatGPT", bundleIdentifier: "com.openai.codex",
-                                     isEditable: initiallyEditable, canPasteManually: true)
-            target.anchor = anchor
-            target.result = .previewRequired
-            target.manualResult = .previewRequired
-            let session = makeSession(RecorderDouble(), target, ProviderDouble { _ in "同一段文字" })
-
-            session.toggle(settings: DictationSettings())
-            session.toggle(settings: DictationSettings())
-            await waitUntil { session.snapshot.phase == .preview }
-            XCTAssertEqual(session.snapshot.canPasteManually, true)
-            XCTAssertEqual(target.deliveries.count, initiallyEditable ? 1 : 0)
-            XCTAssertEqual(target.discarded, 0)
-
-            session.pastePreview()
-            await waitUntil { target.manualPastes.count == 1 && session.snapshot.phase == .preview }
-            XCTAssertEqual(session.snapshot.result, "同一段文字")
-            target.manualResult = .pasteRequested
-            session.pastePreview()
-            session.pastePreview()
-            await waitUntil { session.snapshot.phase == .idle }
-            XCTAssertEqual(target.manualPastes.map(\.0), ["同一段文字", "同一段文字"])
-            XCTAssertEqual(target.manualPastes.map(\.1), [anchor.id, anchor.id])
-            XCTAssertEqual(target.captureCount, 1)
-            XCTAssertEqual(target.discarded, 1)
-            XCTAssertFalse(session.snapshot.canPasteManually)
-        }
-    }
-
     @MainActor func testLateResultAfterCancellationDoesNotInsert() async {
         let audio = RecorderDouble()
         let target = TargetDouble()
@@ -404,8 +372,6 @@ final class SessionTests: XCTestCase {
     var captureCount = 0
     var deliveryAnchorIDs: [UUID] = []
     var result: DeliveryResult = .inserted
-    var manualResult: DeliveryResult = .previewRequired
-    var manualPastes: [(String, UUID)] = []
 
     func capture(includeSelection: Bool) -> FocusAnchor? {
         captureCount += 1
@@ -415,10 +381,6 @@ final class SessionTests: XCTestCase {
         deliveryAnchorIDs.append(anchor.id)
         deliveries.append((text, replaceSelection))
         return result
-    }
-    func pasteManually(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult {
-        manualPastes.append((text, anchor.id))
-        return manualResult
     }
     func discard(_ anchor: FocusAnchor) { discarded += 1 }
 }

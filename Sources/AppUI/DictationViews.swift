@@ -45,13 +45,12 @@ public struct SessionPanelView: View {
     let onReplace: () -> Void
     let onRetry: () -> Void
     let onRequestAccessibility: () -> Void
-    let onPaste: () -> Void
     let onHeightChange: (CGFloat) -> Void
 
     public init(
         snapshot: SessionSnapshot, language: InterfaceLanguage = .chinese, onClose: @escaping () -> Void,
         onCopy: @escaping () -> Void, onReplace: @escaping () -> Void, onRetry: @escaping () -> Void,
-        onRequestAccessibility: @escaping () -> Void = {}, onPaste: @escaping () -> Void = {},
+        onRequestAccessibility: @escaping () -> Void = {},
         onHeightChange: @escaping (CGFloat) -> Void = { _ in }
     ) {
         self.snapshot = snapshot
@@ -61,7 +60,6 @@ public struct SessionPanelView: View {
         self.onReplace = onReplace
         self.onRetry = onRetry
         self.onRequestAccessibility = onRequestAccessibility
-        self.onPaste = onPaste
         self.onHeightChange = onHeightChange
     }
 
@@ -130,9 +128,6 @@ public struct SessionPanelView: View {
             }
             if snapshot.canReplace {
                 HUDActionButton(language.text("替换原选区", "Replace selection"), emphasized: true, action: onReplace)
-            }
-            if snapshot.canPasteManually {
-                HUDActionButton(language.text("粘贴到 Codex", "Paste into Codex"), emphasized: true, action: onPaste)
             }
             if snapshot.result != nil {
                 HUDActionButton(language.text("复制", "Copy"), action: onCopy)

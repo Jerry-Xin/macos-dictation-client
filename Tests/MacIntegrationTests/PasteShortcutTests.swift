@@ -56,12 +56,10 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertNil(standardEditShortcut("b", modifiers: 0))
     }
 
-    func testWebRoutingUsesFieldAncestryAndKnownCodexBundle() {
-        XCTAssertTrue(prefersWebPaste(bundleIdentifier: "com.openai.codex", hasWebAreaAncestor: false))
-        XCTAssertTrue(prefersWebPaste(bundleIdentifier: "com.apple.Safari", hasWebAreaAncestor: true))
-        XCTAssertFalse(prefersWebPaste(bundleIdentifier: "com.apple.Safari", hasWebAreaAncestor: false))
-        XCTAssertFalse(prefersWebPaste(bundleIdentifier: "com.apple.TextEdit", hasWebAreaAncestor: false))
-        XCTAssertFalse(prefersWebPaste(bundleIdentifier: "com.openai.codex-unrelated", hasWebAreaAncestor: false))
+    func testDetachedWebRoutingUsesEditorCapabilities() {
+        XCTAssertTrue(prefersDetachedWebPaste(exposesRendererMarkers: true, supportsNativeSelectedText: false))
+        XCTAssertFalse(prefersDetachedWebPaste(exposesRendererMarkers: true, supportsNativeSelectedText: true))
+        XCTAssertFalse(prefersDetachedWebPaste(exposesRendererMarkers: false, supportsNativeSelectedText: false))
     }
 
     func testMenuPasteOnlyFallsBackAfterExplicitUnsupportedError() {

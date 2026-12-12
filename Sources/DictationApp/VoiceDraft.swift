@@ -283,7 +283,6 @@ import SwiftUI
     @objc private func refreshPermissions() {
         let microphoneAllowed = MacAudioRecorder.isMicrophoneAuthorized
         let accessibilityAllowed = MacHotkeyMonitor.isTrusted
-        if accessibilityAllowed { textTarget.prepareFrontmostCodexAccessibility() }
         if preferences.microphoneAllowed != microphoneAllowed {
             logger.notice("microphone permission changed allowed=\(microphoneAllowed, privacy: .public)")
             preferences.microphoneAllowed = microphoneAllowed
@@ -676,7 +675,6 @@ import SwiftUI
                 onReplace: { [weak self] in self?.coordinator.confirmReplacement() },
                 onRetry: { [weak self] in self?.coordinator.retry() },
                 onRequestAccessibility: { [weak self] in self?.requestAccessibility() },
-                onPaste: { [weak self] in self?.coordinator.pastePreview() },
                 onHeightChange: { [weak self] height in self?.resizePreview(height: height) }
             ))
             size = content.fittingSize
