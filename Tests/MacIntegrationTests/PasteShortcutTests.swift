@@ -87,16 +87,27 @@ final class PasteShortcutTests: XCTestCase {
 
     func testUnavailableOffsetsRequireMarkerOrExplicitlyEmptyEditor() {
         let marker = Data([2, 4, 6])
-        XCTAssertEqual(webCaretWithoutOffsets(contents: "draft", selectedText: nil, markerExposed: true,
-                                               collapsedMarker: marker), .marker(marker))
-        XCTAssertEqual(webCaretWithoutOffsets(contents: "", selectedText: "", markerExposed: false,
-                                               collapsedMarker: nil), .emptyEditor)
-        XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: nil, markerExposed: false,
-                                             collapsedMarker: nil))
-        XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: "dr", markerExposed: true,
-                                             collapsedMarker: marker))
-        XCTAssertNil(webCaretWithoutOffsets(contents: "", selectedText: nil, markerExposed: true,
-                                             collapsedMarker: nil))
+        XCTAssertEqual(webCaretWithoutOffsets(contents: "draft", selectedText: nil, marker: .caret(marker)), .marker(marker))
+        XCTAssertEqual(webCaretWithoutOffsets(contents: "", selectedText: "", marker: .unavailable), .emptyEditor)
+        XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: nil, marker: .unavailable))
+        XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: "dr", marker: .caret(marker)))
+        XCTAssertNil(webCaretWithoutOffsets(contents: "", selectedText: nil, marker: .selection))
+    }
+
+    func testWebAreaProxyIsNotTreatedAsTheEditor() {
+        XCTAssertFalse(isEditorRole("AXWebArea", allowEditableWebContainers: true))
+        XCTAssertTrue(isEditorRole("AXTextArea", allowEditableWebContainers: false))
+        XCTAssertTrue(isEditorRole("AXGroup", allowEditableWebContainers: true))
+        XCTAssertFalse(isEditorRole("AXGroup", allowEditableWebContainers: false))
+    }
+
+    func testVerifiedEmptyEditorCanGainOrLoseExplicitCaretOffsets() {
+        let zero = WritebackCaret.offsets(location: 0, length: 0)
+        XCTAssertTrue(isEmptyWebCaretTransition(from: .emptyEditor, to: zero))
+        XCTAssertTrue(isEmptyWebCaretTransition(from: zero, to: .emptyEditor))
+        XCTAssertTrue(isEmptyWebCaretTransition(from: .marker(Data([1])), to: .emptyEditor))
+        XCTAssertFalse(isEmptyWebCaretTransition(from: .emptyEditor, to: .offsets(location: 3, length: 0)))
+        XCTAssertFalse(isEmptyWebCaretTransition(from: .emptyEditor, to: .offsets(location: 0, length: 1)))
     }
 
     func testWebReceiptCanConfirmTextWhenCaretReadbackIsStale() {

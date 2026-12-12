@@ -28,47 +28,51 @@ public final class MacTextTargeting: TextTargeting {
         let appName = application.localizedName ?? application.bundleIdentifier ?? "Unknown app"
         let bundle = application.bundleIdentifier
         let secured = IsSecureEventInputEnabled() || Self.isCredentialApp(bundle)
+        let anchorID = UUID()
         let unidentified = FocusAnchor(
+            id: anchorID,
             appName: appName,
             bundleIdentifier: bundle,
             isEditable: false,
             isProtected: secured
         )
         guard !secured, AXIsProcessTrusted() else {
-            logger.notice("capture skipped: permission or protected input")
+            logger.notice("capture skipped: permission or protected input anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
         guard let focus = focusedField(in: application) else {
-            logger.notice("capture skipped: focused field or window unavailable")
+            logger.notice("capture skipped: focused field or window unavailable anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
 
         if isSecureField(focus.field) {
             logger.notice("capture skipped: protected field")
-            return FocusAnchor(appName: appName, bundleIdentifier: bundle, isEditable: false, isProtected: true)
+            return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: false, isProtected: true)
         }
         guard application.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               !Self.isTerminal(bundle) else { return unidentified }
         let web = prefersWebPaste(bundleIdentifier: bundle, hasWebAreaAncestor: hasWebAreaAncestor(of: focus))
         let capability = writebackCapability(of: focus.field, web: web)
         guard capability != .denied else {
-            logger.notice("capture skipped: field is not eligible for editing")
+            let role = attribute(kAXRoleAttribute, in: focus.field) as? String
+            logger.notice("capture skipped: field is not eligible for editing anchor=\(anchorID.uuidString, privacy: .public) role=\(role ?? "unknown", privacy: .private)")
             return unidentified
         }
 
-        guard let state = fieldState(in: focus.field, web: web, includeSelection: includeSelection)
+        guard let state = fieldState(in: focus.field, web: web, includeSelection: includeSelection, diagnosticID: anchorID)
         else {
-            logger.notice("capture skipped: no stable caret or empty web editor")
+            logger.notice("capture skipped: caret could not be verified anchor=\(anchorID.uuidString, privacy: .public) web=\(web, privacy: .public)")
             return unidentified
         }
         let anchor = FocusAnchor(
+            id: anchorID,
             appName: appName,
             bundleIdentifier: bundle,
             isEditable: true,
             selectedText: state.selectionText
         )
         let menuOnly = capability == .menuOnly || state.selection == nil
-        let webTextAtCapture = web ? (state.editorContents ?? boundedEditorContents(in: focus.field)) : nil
+        let webTextAtCapture = web ? (state.editorContents ?? boundedEditorContents(in: focus.field, readWebChildren: true)) : nil
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
                             webTextAtCapture: webTextAtCapture)
         logger.info("capture ready: anchor=\(anchor.id.uuidString, privacy: .public) web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
@@ -492,14 +496,20 @@ public final class MacTextTargeting: TextTargeting {
             logger.notice("validation failed: editing capability changed")
             return nil
         }
-        guard
-            let state = fieldState(in: current.field, web: target.web, includeSelection: includeSelection),
-            target.state.matches(state)
-        else {
+        guard let state = fieldState(in: current.field, web: target.web, includeSelection: includeSelection) else {
+            logger.notice("validation failed: current caret unavailable")
+            return nil
+        }
+        if target.state.matches(state) { return current }
+        if target.web, !includeSelection,
+           target.webTextAtCapture?.isEmpty == true,
+           isEmptyWebCaretTransition(from: target.state.caret, to: state.caret),
+           (state.editorContents ?? boundedEditorContents(in: current.field, readWebChildren: true))?.isEmpty == true {
+            return current
+        } else {
             logger.notice("validation failed: caret or field state changed")
             return nil
         }
-        return current
     }
 
     private func confirmInsertion(_ text: String, into target: Snapshot, maySelectInsertedText: Bool) -> Bool {
@@ -514,7 +524,7 @@ public final class MacTextTargeting: TextTargeting {
 
         if target.web {
             let expected = normalizeWebLineEndings(text)
-            if let before = target.webTextAtCapture, let after = boundedEditorContents(in: current.field) {
+            if let before = target.webTextAtCapture, let after = boundedEditorContents(in: current.field, readWebChildren: true) {
                 if let range = target.state.selection {
                     // Some Chromium editors expose the new text before updating their caret or character count.
                     if confirmsWebReplacement(expected, before: before, after: after, in: range) {
@@ -565,11 +575,15 @@ public final class MacTextTargeting: TextTargeting {
         let pid = application.processIdentifier
         let applicationElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(applicationElement, 0.12)
-        guard let reported = element(kAXFocusedUIElementAttribute, in: applicationElement) ?? systemFocusedElement(),
+        guard var reported = element(kAXFocusedUIElementAttribute, in: applicationElement) ?? systemFocusedElement(),
               let window = element(kAXFocusedWindowAttribute, in: applicationElement)
-                ?? element(kAXWindowAttribute, in: reported),
-              belongsToWindow(reported, pid: pid, window: window)
+                ?? element(kAXWindowAttribute, in: reported)
         else { return nil }
+        if !belongsToWindow(reported, pid: pid, window: window) {
+            guard let systemFocus = systemFocusedElement(),
+                  belongsToWindow(systemFocus, pid: pid, window: window) else { return nil }
+            reported = systemFocus
+        }
 
         var focus = Focus(pid: pid, field: reported, window: window)
         // Some Chromium accessibility wrappers expose the renderer focus through
@@ -633,7 +647,7 @@ public final class MacTextTargeting: TextTargeting {
 
     private func enclosingEditor(of focus: Focus) -> AXUIElement? {
         let role = attribute(kAXRoleAttribute, in: focus.field) as? String
-        guard role == kAXStaticTextRole || role == "AXInlineTextBox" else { return nil }
+        guard role == kAXStaticTextRole || role == "AXInlineTextBox" || role == "AXParagraph" else { return nil }
         var current = focus.field
         for _ in 0..<8 {
             guard let parent = element(kAXParentAttribute, in: current),
@@ -650,8 +664,9 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func looksLikeEditor(_ field: AXUIElement) -> Bool {
-        isTextEntryRole(attribute(kAXRoleAttribute, in: field) as? String)
-            || attribute("AXEditable", in: field) as? Bool == true
+        let role = attribute(kAXRoleAttribute, in: field) as? String
+        return isTextEntryRole(role) || (isEditorRole(role, allowEditableWebContainers: true)
+                                       && attribute("AXEditable", in: field) as? Bool == true)
     }
 
     private func hasWebAreaAncestor(of focus: Focus) -> Bool {
@@ -750,7 +765,7 @@ public final class MacTextTargeting: TextTargeting {
         let role = attribute(kAXRoleAttribute, in: field) as? String
         let editable = attribute("AXEditable", in: field) as? Bool
         guard
-            isTextEntryRole(role) || (web && editable == true && ["AXGroup", "AXLayoutArea"].contains(role)),
+            isEditorRole(role, allowEditableWebContainers: web && editable == true),
             !([kAXTitleAttribute, kAXDescriptionAttribute].contains { name in
                 let label = attribute(name, in: field) as? String
                 return label?.range(of: "terminal", options: .caseInsensitive) != nil
@@ -768,14 +783,24 @@ public final class MacTextTargeting: TextTargeting {
             || attribute(kAXRoleAttribute, in: field) as? String == kAXSecureTextFieldSubrole
     }
 
-    private func fieldState(in field: AXUIElement, web: Bool, includeSelection: Bool) -> FieldState? {
+    private func fieldState(
+        in field: AXUIElement, web: Bool, includeSelection: Bool, diagnosticID: UUID? = nil
+    ) -> FieldState? {
         guard let selection = selectionRange(in: field) else {
-            return web ? webFieldState(in: field) : nil
+            return web ? webFieldState(in: field, diagnosticID: diagnosticID) : nil
         }
         let info = textInfo(in: field)
         let start = max(0, selection.location - observationLength)
         let end = selection.location + selection.length
-        if let count = info.count, end > count { return nil }
+        if let count = info.count, end > count {
+            if let diagnosticID {
+                logger.notice("capture caret offsets exceeded reported count anchor=\(diagnosticID.uuidString, privacy: .public) collapsed=\(selection.length == 0, privacy: .public)")
+            }
+            // Web renderers can update their exported count and offsets on
+            // different frames. Fall back to independent caret information.
+            guard web, selection.length == 0 else { return nil }
+            return webFieldState(in: field, diagnosticID: diagnosticID)
+        }
         let before = CFRange(location: start, length: selection.location - start)
         let after = info.count.map { CFRange(location: end, length: min(observationLength, $0 - end)) }
         let selectedText: String? = if includeSelection, selection.length > 0, selection.length <= maximumSelectionLength {
@@ -796,28 +821,39 @@ public final class MacTextTargeting: TextTargeting {
         )
     }
 
-    private func webFieldState(in field: AXUIElement) -> FieldState? {
-        guard let contents = boundedEditorContents(in: field) else { return nil }
-        let selectedRange = attribute("AXSelectedTextMarkerRange", in: field)
+    private func webFieldState(in field: AXUIElement, diagnosticID: UUID?) -> FieldState? {
+        guard let contents = boundedEditorContents(in: field, readWebChildren: true) else {
+            if let diagnosticID {
+                logger.notice("capture editor contents unavailable anchor=\(diagnosticID.uuidString, privacy: .public)")
+            }
+            return nil
+        }
+        let marker = textMarkerSelection(in: field)
         let selectedText = attribute(kAXSelectedTextAttribute, in: field) as? String
-        let caret = webCaretWithoutOffsets(contents: contents, selectedText: selectedText,
-            markerExposed: selectedRange != nil, collapsedMarker: selectedRange.flatMap(collapsedMarkerBytes))
-        guard let caret else { return nil }
+        guard let caret = webCaretWithoutOffsets(contents: contents, selectedText: selectedText, marker: marker) else {
+            if let diagnosticID {
+                logger.notice("capture text marker could not verify caret anchor=\(diagnosticID.uuidString, privacy: .public) editor_empty=\(contents.isEmpty, privacy: .public) has_selected_text=\(selectedText?.isEmpty == false, privacy: .public) marker=\(marker.kind, privacy: .public)")
+            }
+            return nil
+        }
         return FieldState(caret: caret, characterCount: nil, beforeCaret: nil, afterCaret: nil,
                           selectionText: nil, editorContents: contents)
     }
 
-    private func collapsedMarkerBytes(_ value: CFTypeRef) -> Data? {
-        guard CFGetTypeID(value) == AXTextMarkerRangeGetTypeID() else { return nil }
+    private func textMarkerSelection(in field: AXUIElement) -> WebTextMarkerSelection {
+        guard let value = attribute("AXSelectedTextMarkerRange", in: field),
+              CFGetTypeID(value) == AXTextMarkerRangeGetTypeID() else { return .unavailable }
         let range = value as! AXTextMarkerRange
         let start = AXTextMarkerRangeCopyStartMarker(range)
         let end = AXTextMarkerRangeCopyEndMarker(range)
         let length = AXTextMarkerGetLength(start)
-        guard (1...1_024).contains(length), AXTextMarkerGetLength(end) == length else { return nil }
+        let endLength = AXTextMarkerGetLength(end)
+        guard (1...1_024).contains(length), (1...1_024).contains(endLength) else { return .unavailable }
+        guard endLength == length else { return .selection }
         let startBytes = AXTextMarkerGetBytePtr(start)
         let endBytes = AXTextMarkerGetBytePtr(end)
         let bytes = Data(bytes: startBytes, count: length)
-        return bytes == Data(bytes: endBytes, count: length) ? bytes : nil
+        return bytes == Data(bytes: endBytes, count: length) ? .caret(bytes) : .selection
     }
 
     private func boundedEditorContents(in field: AXUIElement, readWebChildren: Bool = false) -> String? {
@@ -1012,6 +1048,10 @@ func isTextEntryRole(_ role: String?) -> Bool {
     role == kAXTextAreaRole || role == kAXTextFieldRole || role == kAXComboBoxRole
 }
 
+func isEditorRole(_ role: String?, allowEditableWebContainers: Bool) -> Bool {
+    isTextEntryRole(role) || (allowEditableWebContainers && (role == kAXGroupRole || role == "AXLayoutArea"))
+}
+
 enum WritebackCaret: Equatable {
     case offsets(location: Int, length: Int)
     case marker(Data)
@@ -1031,13 +1071,34 @@ enum WritebackCaret: Equatable {
     }
 }
 
-func webCaretWithoutOffsets(
-    contents: String, selectedText: String?, markerExposed: Bool, collapsedMarker: Data?
-) -> WritebackCaret? {
+enum WebTextMarkerSelection {
+    case unavailable, selection, caret(Data)
+
+    var kind: String {
+        switch self {
+        case .unavailable: "unavailable"
+        case .selection: "selection"
+        case .caret: "caret"
+        }
+    }
+}
+
+// The caret encodings may change while the same verified empty editor remains focused.
+func isEmptyWebCaretTransition(from original: WritebackCaret, to current: WritebackCaret) -> Bool {
+    switch (original, current) {
+    case (.emptyEditor, .offsets(0, 0)), (.offsets(0, 0), .emptyEditor),
+         (.emptyEditor, .marker), (.marker, .emptyEditor): true
+    default: false
+    }
+}
+
+func webCaretWithoutOffsets(contents: String, selectedText: String?, marker: WebTextMarkerSelection) -> WritebackCaret? {
     guard selectedText?.isEmpty != false else { return nil }
-    if let collapsedMarker { return .marker(collapsedMarker) }
-    guard !markerExposed, contents.isEmpty else { return nil }
-    return .emptyEditor
+    switch marker {
+    case .caret(let bytes): return .marker(bytes)
+    case .selection: return nil
+    case .unavailable: return contents.isEmpty ? .emptyEditor : nil
+    }
 }
 
 func confirmsWebReplacement(_ text: String, before: String, after: String, in range: CFRange) -> Bool {
