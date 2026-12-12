@@ -675,6 +675,7 @@ import SwiftUI
                 onReplace: { [weak self] in self?.coordinator.confirmReplacement() },
                 onRetry: { [weak self] in self?.coordinator.retry() },
                 onRequestAccessibility: { [weak self] in self?.requestAccessibility() },
+                onPaste: { [weak self] in self?.coordinator.pastePreview() },
                 onHeightChange: { [weak self] height in self?.resizePreview(height: height) }
             ))
             size = content.fittingSize

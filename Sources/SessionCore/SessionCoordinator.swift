@@ -80,6 +80,24 @@ import OSLog
         }
     }
 
+    public func pastePreview() {
+        guard snapshot.phase == .preview, snapshot.canPasteManually, let session,
+              let anchor = session.anchor, let result = snapshot.result else { return }
+        snapshot = SessionSnapshot(
+            phase: .delivering, message: language.text("正在粘贴到 Codex…", "Pasting into Codex…"), result: result
+        )
+        task = Task { [weak self] in
+            guard let self else { return }
+            let delivery = await target.pasteManually(result, to: anchor)
+            guard self.session?.id == session.id else { return }
+            if delivery == .previewRequired {
+                showWritebackPreview(result, manualAttempt: true)
+            } else {
+                finishDelivery(delivery, text: result, replacing: false)
+            }
+        }
+    }
+
     public func invalidatePreparedCredential(for provider: ProviderID) {
         if session?.settings.provider == provider { session?.authorizedKey = nil }
     }
@@ -232,6 +250,10 @@ import OSLog
         }
         guard let anchor = session.anchor, anchor.isEditable else {
             logger.notice("preview session=\(session.id.uuidString, privacy: .public) reason=no_editable_field")
+            if session.anchor?.canPasteManually == true {
+                showWritebackPreview(text)
+                return
+            }
             releaseAnchor()
             let needsAccessibility = !accessibilityAllowed()
             let message = needsAccessibility
@@ -252,6 +274,10 @@ import OSLog
         if let id = session?.id {
             logger.notice("writeback session=\(id.uuidString, privacy: .public) result=\(String(describing: delivery), privacy: .public) replacing=\(replacing, privacy: .public)")
         }
+        if delivery == .previewRequired, !replacing, session?.anchor?.canPasteManually == true {
+            showWritebackPreview(text)
+            return
+        }
         releaseAnchor()
         switch delivery {
         case .inserted:
@@ -271,6 +297,16 @@ import OSLog
         case .unknown:
             snapshot = SessionSnapshot(phase: .preview, message: language.text("粘贴结果未确认，请先检查目标字段。", "Paste could not be confirmed. Check the target field."), result: text)
         }
+    }
+
+    private func showWritebackPreview(_ text: String, manualAttempt: Bool = false) {
+        let message = manualAttempt
+            ? language.text("请把光标放回原来的 Codex 窗口，再点「粘贴到 Codex」。",
+                            "Place the cursor back in the original Codex window, then click Paste into Codex.")
+            : language.text("未能验证 Codex 的光标位置。光标已经在输入框里时，可以点「粘贴到 Codex」。",
+                            "Could not verify the Codex cursor. If the cursor is in the composer, click Paste into Codex.")
+        snapshot = SessionSnapshot(phase: .preview, message: message, result: text,
+                                   needsAccessibility: !accessibilityAllowed(), canPasteManually: true)
     }
 
     private func recoverableFailure(_ error: Error) {
