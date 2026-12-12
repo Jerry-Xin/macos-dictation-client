@@ -95,7 +95,7 @@ public struct ProviderRequest: Sendable {
 
 public enum DeliveryResult: Equatable, Sendable {
     case inserted
-    // The target's Paste menu accepted the action, but its text could not be read back.
+    // The editor changed or accepted Paste, but an exact insertion is unconfirmed.
     case pasteRequested
     case previewRequired, unknown
 }

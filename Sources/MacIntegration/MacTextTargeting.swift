@@ -151,7 +151,7 @@ public final class MacTextTargeting: TextTargeting {
             logger.info("dispatch: selected-text status=\(status.rawValue, privacy: .public)")
             if status == .success {
                 return await observeDelivery(text, target: target, transport: .selectedText,
-                                             observeCorrection: !replaceSelection)
+                                             replacing: replaceSelection)
             }
             guard canUsePasteAfterSelectedTextError(status) else { return .unknown }
         }
@@ -242,7 +242,7 @@ public final class MacTextTargeting: TextTargeting {
             // through the observation window and never post a second command.
             if status == .success || status == .cannotComplete {
                 return await observeDelivery(text, target: target, transport: .menu,
-                                             observeCorrection: !replaceSelection,
+                                             replacing: replaceSelection,
                                              unverifiedResult: status == .success ? .pasteRequested : .unknown)
             }
             guard canUseKeyPasteAfterMenuError(status) else { return .unknown }
@@ -274,7 +274,7 @@ public final class MacTextTargeting: TextTargeting {
             logger.info("dispatch: processKey")
         }
         return await observeDelivery(text, target: target, transport: .processKey,
-                                     observeCorrection: !replaceSelection)
+                                     replacing: replaceSelection)
     }
 
     private func canDispatchPaste(
@@ -294,7 +294,7 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func observeDelivery(
-        _ text: String, target: Snapshot, transport: WritebackTransport, observeCorrection: Bool,
+        _ text: String, target: Snapshot, transport: WritebackTransport, replacing: Bool,
         unverifiedResult: DeliveryResult = .unknown
     ) async -> DeliveryResult {
         // A browser may consume the clipboard on a later run-loop turn. Keep it until
@@ -303,19 +303,19 @@ public final class MacTextTargeting: TextTargeting {
         var receipt = InsertionReceipt.unavailable
         for interval in intervals {
             if interval > 0 { await waitForDelivery(milliseconds: interval) }
+            let previous = receipt
             receipt = insertionReceipt(text, into: target, maySelectInsertedText: transport == .selectedText)
-            if receipt.confirmsInsertion {
-                logger.notice("confirm: \(transport.rawValue, privacy: .public) receipt=\(receipt.rawValue, privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
-                if observeCorrection, !Task.isCancelled { armCorrectionObservation(for: text, in: target) }
-                return .inserted
-            }
+            if receipt.confirmsInsertion { break }
+            // A user may already be editing or sending. Don't hold the clipboard
+            // for two seconds when the same editor has changed on both reads.
+            if !replacing, previous == .changed, receipt == .changed { break }
         }
-        logger.notice("confirm: \(transport.rawValue, privacy: .public) receipt=\(receipt.rawValue, privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
-        if receipt == .unchanged { return .unknown }
-        if observeCorrection, !Task.isCancelled, unverifiedResult == .pasteRequested {
-            armCorrectionObservation(for: text, in: target, awaitingPasteReadback: true)
+        let result = receipt.deliveryResult(replacing: replacing, fallback: unverifiedResult)
+        logger.notice("confirm: \(transport.rawValue, privacy: .public) receipt=\(receipt.rawValue, privacy: .public) result=\(String(describing: result), privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
+        if !replacing, !Task.isCancelled, result == .inserted || result == .pasteRequested {
+            armCorrectionObservation(for: text, in: target, awaitingPasteReadback: result == .pasteRequested)
         }
-        return unverifiedResult
+        return result
     }
 
     private func waitForDelivery(milliseconds: Int) async {
@@ -341,7 +341,13 @@ public final class MacTextTargeting: TextTargeting {
         guard onSubmittedCorrection != nil else { return }
         let inserted = target.web ? normalizeWebLineEndings(text) : text
         let span: DictatedCorrectionSpan?
-        if awaitingPasteReadback {
+        var needsReadback = awaitingPasteReadback
+        if awaitingPasteReadback, let before = target.textAtCapture,
+           let baseline = correctionDraft(at: target).text,
+           let observed = newlyVisibleSpan(inserted, before: before, after: baseline) {
+            span = observed
+            needsReadback = false
+        } else if awaitingPasteReadback {
             span = expectedCorrectionSpan(inserting: inserted, in: target)
         } else if let baseline = correctionDraft(at: target).text {
             // Learn edits relative to the editor's actual paragraph representation.
@@ -361,7 +367,7 @@ public final class MacTextTargeting: TextTargeting {
             return
         }
         let observer = MacCorrectionObservation(
-            anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: awaitingPasteReadback,
+            anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: needsReadback,
             readDraft: { [weak self] in
                 self?.correctionDraft(at: target, allowingFocusOn: $0) ?? CorrectionEditorRead(failure: .ownerUnavailable)
             },
@@ -633,6 +639,7 @@ public final class MacTextTargeting: TextTargeting {
             if let value = shortValue(in: current.field) as String?, value != after {
                 let direct = editorReceipt(text, before: before, after: value, range: target.state.selection)
                 if direct.confirmsInsertion { return direct }
+                if direct == .changed { receipt = direct }
             }
         }
         let expected = target.web ? normalizeWebLineEndings(text) : text
@@ -1303,15 +1310,27 @@ func webCaretWithoutOffsets(contents: String?, selectedText: String?, marker: We
 }
 
 enum InsertionReceipt: String {
-    case verified, formatted, unchanged, changed, unavailable, focusUnavailable
+    case verified, formatted, unchanged, changed, cleared, unavailable, focusUnavailable
 
     var confirmsInsertion: Bool { self == .verified || self == .formatted }
+
+    func deliveryResult(replacing: Bool, fallback: DeliveryResult) -> DeliveryResult {
+        switch self {
+        case .verified, .formatted: return .inserted
+        case .unchanged, .cleared: return .unknown
+        // The same editor changed after a single paste, but its serialization
+        // differs. Keep the draft accessible without prompting a second paste.
+        case .changed: return replacing ? .unknown : .pasteRequested
+        case .unavailable, .focusUnavailable: return fallback
+        }
+    }
 }
 
 func editorReceipt(_ text: String, before: String, after: String?, range: CFRange?) -> InsertionReceipt {
     guard let after else { return .unavailable }
     let expected = normalizeWebLineEndings(text)
     if normalizeWebLineEndings(before) == normalizeWebLineEndings(after) { return .unchanged }
+    if after.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .cleared }
     if let range {
         if confirmsEditorReplacement(expected, before: before, after: after, in: range) { return .verified }
         guard range.length == 0,
@@ -1322,6 +1341,15 @@ func editorReceipt(_ text: String, before: String, after: String?, range: CFRang
     if confirmsOnlyInsertion(expected, before: before, after: after) { return .verified }
     if before.isEmpty, equivalentPasteText(expected, after) { return .formatted }
     return .changed
+}
+
+// A placeholder or an attachment may disappear from AXValue on first input.
+// Anchor learning only to a complete, unique, newly visible transcript.
+func newlyVisibleSpan(_ text: String, before: String, after: String) -> DictatedCorrectionSpan? {
+    guard !text.isEmpty, !before.contains(text),
+          let first = after.range(of: text),
+          first == after.range(of: text, options: .backwards) else { return nil }
+    return DictatedCorrectionSpan(insertedText: text, in: after, at: first.lowerBound.utf16Offset(in: after))
 }
 
 // Some editors serialize paragraph breaks as a single separator or expose

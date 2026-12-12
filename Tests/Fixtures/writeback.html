@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Voice Draft 写回回归测试</title>
+<style>
+body { margin: 4em auto; max-width: 42em; font: 18px system-ui; }
+textarea { display: block; width: 100%; font: inherit; margin: .5em 0 2em; }
+</style>
+<h1>Voice Draft 写回回归测试</h1>
+<p>在「常规」启动「测试写回」，切回此页，点击要测试的输入框。刷新可重置。</p>
+<label>编辑器自动加前缀 · 预期 pasteRequested，仅一次粘贴
+<textarea id="formatted" rows="4" autofocus></textarea></label>
+<label>编辑器拒绝粘贴 · 预期 unknown，保留成稿
+<textarea id="blocked" rows="3"></textarea></label>
+<label>普通编辑器 · 预期 inserted
+<textarea id="plain" rows="3"></textarea></label>
+<output>等待测试</output>
+<script>
+for (const field of document.querySelectorAll('textarea')) {
+  let pastes = 0, inputs = 0;
+  function report() {
+    document.querySelector('output').textContent =
+      field.id + ' · paste=' + pastes + ' · input=' + inputs;
+  }
+  field.addEventListener('paste', event => {
+    pastes++;
+    if (field.id === 'blocked') event.preventDefault();
+    report();
+  });
+  field.addEventListener('input', event => {
+    inputs++;
+    if (field.id === 'formatted' && event.inputType === 'insertFromPaste') {
+      field.value = '【草稿】' + field.value;
+    }
+    report();
+  });
+}
+</script>
+</html>

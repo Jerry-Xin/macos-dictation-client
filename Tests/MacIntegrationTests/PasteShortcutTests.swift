@@ -1,5 +1,6 @@
 import ApplicationServices
 import Carbon
+import DictationContracts
 import Foundation
 import XCTest
 
@@ -152,6 +153,32 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertFalse(equivalentPasteText("two words", "twowords"))
         XCTAssertFalse(equivalentPasteText("第一段。\n第二段。", "第一段。"))
         XCTAssertFalse(equivalentPasteText(" ", "\n"))
+    }
+
+    func testChangedKeyboardPasteDoesNotRequestAnotherPaste() {
+        let text = "这是一句测试文字。"
+        let caret = CFRange(location: 0, length: 0)
+        let receipt = editorReceipt(text, before: "\u{FFFC}", after: text, range: caret)
+        XCTAssertEqual(receipt, .changed)
+        XCTAssertFalse(receipt.confirmsInsertion)
+        XCTAssertEqual(receipt.deliveryResult(replacing: false, fallback: .unknown), .pasteRequested)
+        XCTAssertEqual(receipt.deliveryResult(replacing: true, fallback: .unknown), .unknown)
+
+        for after in ["原文", "", "  \n"] {
+            let failed = editorReceipt(text, before: "原文", after: after, range: caret)
+            XCTAssertEqual(failed.deliveryResult(replacing: false, fallback: .pasteRequested), .unknown)
+        }
+        for failed in [InsertionReceipt.unavailable, .focusUnavailable] {
+            XCTAssertEqual(failed.deliveryResult(replacing: false, fallback: .unknown), .unknown)
+        }
+    }
+
+    func testCorrectionBaselineRequiresNewUniqueText() {
+        let span = newlyVisibleSpan("Cloud", before: "\u{FFFC}", after: "🎤 Cloud。")
+        XCTAssertEqual(span?.editedText(in: "🎤 Claude。"), "Claude")
+        XCTAssertNil(newlyVisibleSpan("Cloud", before: "Cloud", after: "Cloud。"))
+        XCTAssertNil(newlyVisibleSpan("Cloud", before: "", after: "Cloud Cloud"))
+        XCTAssertNil(newlyVisibleSpan("Cloud", before: "", after: "Clou"))
     }
 
     func testWebReceiptCanConfirmTextWhenCaretReadbackIsStale() {
