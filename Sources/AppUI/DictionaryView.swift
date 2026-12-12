@@ -2,10 +2,13 @@ import DictationContracts
 import SwiftUI
 import UniformTypeIdentifiers
 
-public struct DictionaryView: View {
-    @Binding private var terms: [String]
-    @Binding private var learnsCorrections: Bool
-    private let language: InterfaceLanguage
+@MainActor struct DictionaryView: View {
+    @ObservedObject var model: PreferencesModel
+    private var language: InterfaceLanguage { model.settings.interfaceLanguage }
+    private var terms: [String] {
+        get { model.settings.vocabulary }
+        nonmutating set { model.settings.vocabulary = newValue }
+    }
     @State private var draft = ""
     @State private var query = ""
     @State private var feedback: Feedback?
@@ -13,13 +16,7 @@ public struct DictionaryView: View {
     @State private var exporting = false
     @State private var exportDocument: DictionaryDocument?
 
-    public init(terms: Binding<[String]>, learnsCorrections: Binding<Bool>, language: InterfaceLanguage) {
-        _terms = terms
-        _learnsCorrections = learnsCorrections
-        self.language = language
-    }
-
-    public var body: some View {
+    var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text(language.text(
@@ -27,13 +24,7 @@ public struct DictionaryView: View {
                     "Save names, product names, and technical terms to improve recognition."
                 ))
                 .foregroundStyle(.secondary)
-                Toggle(isOn: $learnsCorrections) {
-                    Text(language.text("提交后学习手动纠正", "Learn corrections after submitting"))
-                    Text(language.text(
-                        "从刚写入的听写文字中识别你修改的词。入词典后会用于后续听写。",
-                        "Learn words you correct in freshly dictated text. Added words are used in future dictation."
-                    ))
-                }
+                CorrectionSettingsView(model: model)
                 editor
                 toolbar
                 termList

@@ -13,7 +13,7 @@ public final class MacTextTargeting: TextTargeting {
     private var deferredEditor: DeferredEditor?
     private var preparedApplication: NSRunningApplication?
     private var delivering = false
-    private var correctionObservation: MacCorrectionObservation?
+    private var correction: (observer: MacCorrectionObservation, focus: Focus, placeholder: String?)?
 
     /// Only confirmed ordinary insertions can produce these term candidates.
     public var onSubmittedCorrection: ((String, String, UUID) -> Void)? {
@@ -38,7 +38,13 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     public func capture(includeSelection: Bool) -> FocusAnchor? {
-        stopObservingCorrection()
+        // Starting another recording in this field is not a submission. Leave
+        // the prior observer alive until delivery, including on silent recordings.
+        defer {
+            let focus = snapshot?.focus ?? deferredEditor?.focus
+            let sameEditor = focus.map { correction?.focus.matches($0) == true } ?? false
+            if includeSelection || !sameEditor { stopObservingCorrection() }
+        }
         snapshot = nil
         deferredEditor = nil
         guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
@@ -105,6 +111,9 @@ public final class MacTextTargeting: TextTargeting {
             ?? boundedEditorContents(in: focus.field, readWebChildren: web)
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
                             textAtCapture: textAtCapture)
+        if onSubmittedCorrection != nil {
+            snapshot?.placeholder = attribute("AXPlaceholderValue", in: focus.field) as? String
+        }
         logger.info("capture ready: anchor=\(anchor.id.uuidString, privacy: .public) web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
         return anchor
     }
@@ -120,7 +129,7 @@ public final class MacTextTargeting: TextTargeting {
             !text.isEmpty,
             !anchor.isProtected,
             anchor.isEditable,
-            let target = snapshot ?? resolvedDeferredEditor(for: anchor, replaceSelection: replaceSelection),
+            var target = snapshot ?? resolvedDeferredEditor(for: anchor, replaceSelection: replaceSelection),
             target.id == anchor.id
         else { return .previewRequired }
 
@@ -138,6 +147,12 @@ public final class MacTextTargeting: TextTargeting {
         }
 
         guard let focus = validatedFocus(target, includeSelection: replaceSelection) else { return .previewRequired }
+        if !replaceSelection, let correction, correction.focus.matches(target.focus),
+           let before = target.textAtCapture {
+            target.prior = correction.observer.continuation(matching: target.web ? normalizeWebLineEndings(before) : before)
+            if target.prior != nil, target.placeholder == nil { target.placeholder = correction.placeholder }
+        }
+        stopObservingCorrection()
         // A writable AXSelectedText may acknowledge an insertion without ever
         // delivering an edit to the application. Only use it for an explicit replacement.
         if usesSelectedTextReplacement(replacing: replaceSelection, web: target.web,
@@ -332,40 +347,46 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     public func stopObservingCorrection() {
-        let observer = correctionObservation
-        correctionObservation = nil
+        let observer = correction?.observer
+        correction = nil
         observer?.stop()
     }
 
     private func armCorrectionObservation(for text: String, in target: Snapshot, awaitingPasteReadback: Bool = false) {
         guard onSubmittedCorrection != nil else { return }
         let inserted = target.web ? normalizeWebLineEndings(text) : text
-        let span: DictatedCorrectionSpan?
+        let insertionSpan: DictatedCorrectionSpan?
         var needsReadback = awaitingPasteReadback
         if awaitingPasteReadback, let before = target.textAtCapture,
            let baseline = correctionDraft(at: target).text,
            let observed = newlyVisibleSpan(inserted, before: before, after: baseline) {
-            span = observed
+            insertionSpan = observed
             needsReadback = false
         } else if awaitingPasteReadback {
-            span = expectedCorrectionSpan(inserting: inserted, in: target)
+            insertionSpan = expectedCorrectionSpan(inserting: inserted, in: target)
         } else if let baseline = correctionDraft(at: target).text {
             // Learn edits relative to the editor's actual paragraph representation.
             if let expected = expectedCorrectionSpan(inserting: inserted, in: target),
                let actual = expected.editedText(in: baseline), equivalentPasteText(inserted, actual) {
-                span = expected.withInsertedText(actual)
+                insertionSpan = expected.withInsertedText(actual)
             } else if let offset = correctionOffset(of: inserted, in: baseline, target: target) {
-                span = DictatedCorrectionSpan(insertedText: inserted, in: baseline, at: offset)
+                insertionSpan = DictatedCorrectionSpan(insertedText: inserted, in: baseline, at: offset)
             } else {
-                span = nil
+                insertionSpan = nil
             }
         } else {
-            span = nil
+            insertionSpan = nil
         }
-        guard let span else {
+        guard let insertion = insertionSpan else {
             logger.notice("correction baseline unavailable anchor=\(target.id.uuidString, privacy: .public) acknowledged_paste=\(awaitingPasteReadback, privacy: .public)")
             return
         }
+        let before = target.textAtCapture.map { target.web ? normalizeWebLineEndings($0) : $0 }
+        let combined = before.flatMap { target.prior?.extending(with: insertion, before: $0) }
+        if target.prior != nil {
+            logger.notice("correction continuation anchor=\(target.id.uuidString, privacy: .public) merged=\(combined != nil, privacy: .public)")
+        }
+        let span = combined ?? insertion.observationBounds()
         let observer = MacCorrectionObservation(
             anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: needsReadback,
             readDraft: { [weak self] in
@@ -379,10 +400,12 @@ public final class MacTextTargeting: TextTargeting {
             readPageState: { [weak self] in self?.correctionPageState(in: target, includeURL: $0) ?? (false, nil) },
             onCorrection: { [weak self] in self?.onSubmittedCorrection?($0, $1, target.id) },
             onEnd: { [weak self] observer in
-                if self?.correctionObservation === observer { self?.correctionObservation = nil }
+                if self?.correction?.observer === observer { self?.correction = nil }
             }
         )
-        if observer.start() { correctionObservation = observer }
+        if observer.start() {
+            correction = (observer, target.focus, target.placeholder)
+        }
     }
 
     private func expectedCorrectionSpan(inserting text: String, in target: Snapshot) -> DictatedCorrectionSpan? {
@@ -451,7 +474,13 @@ public final class MacTextTargeting: TextTargeting {
         guard let contents = boundedEditorContents(in: target.focus.field, readWebChildren: target.web) else {
             return CorrectionEditorRead(failure: .textUnavailable)
         }
-        return CorrectionEditorRead(text: target.web ? normalizeWebLineEndings(contents) : contents)
+        // Some editors report AXPlaceholderValue as the field's contents on
+        // submit. Only trust the placeholder advertised by this same control.
+        let placeholder = afterSubmission
+            ? (attribute("AXPlaceholderValue", in: target.focus.field) as? String ?? target.placeholder)
+            : target.placeholder
+        return CorrectionEditorRead(text: target.web ? normalizeWebLineEndings(contents) : contents,
+                                    placeholder: placeholder)
     }
 
     private func correctionSubmitButton(at point: CGPoint, in target: Snapshot) -> MacCorrectionObservation.SubmitButton? {
@@ -540,6 +569,8 @@ public final class MacTextTargeting: TextTargeting {
         let web: Bool
         let menuOnly: Bool
         let textAtCapture: String?
+        var placeholder: String?
+        var prior: DictatedCorrectionSpan?
     }
 
     private struct DeferredEditor {

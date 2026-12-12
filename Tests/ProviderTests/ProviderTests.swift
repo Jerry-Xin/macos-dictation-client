@@ -517,3 +517,48 @@ private final class StubURLProtocol: URLProtocol {
 
     override func stopLoading() {}
 }
+
+extension ProviderTests {
+    func testDictionaryGoogleUsesStructuredTextOnly() async throws {
+        let session = makeSession { request in
+            let body = try Self.jsonBody(request)
+            XCTAssertEqual(request.url?.host, "generativelanguage.googleapis.com")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"x-goog-api-key"), "test-key")
+            XCTAssertEqual(body["store"] as? Bool, false)
+            XCTAssertEqual(body["model"] as? String, "custom-lite")
+            XCTAssertEqual((body["response_format"] as? [String:Any])?["mime_type"] as? String, "application/json")
+            let input = try XCTUnwrap(body["input"] as? String)
+            XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: Data(input.utf8)),
+                           ["original":"Nexo","edited":"NEXO"])
+            return (200, Self.interactionText(#"{\"old\":\"Nexo\",\"new\":\"NEXO\"}"#))
+        }
+        let edit = try XCTUnwrap(CorrectionEdit(original:"Nexo",edited:"NEXO"))
+        let term = try await GoogleSpeechProvider(session: session).identify(edit, model:"custom-lite", apiKey:"test-key")
+        XCTAssertEqual(term, "NEXO")
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testDictionaryOpenAIUsesCustomModelAndRejectsTruncation() async throws {
+        let session = makeSession { request in
+            let body = try Self.jsonBody(request)
+            XCTAssertEqual(request.url?.host, "api.openai.com")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"Authorization"), "Bearer test-key")
+            XCTAssertEqual(body["model"] as? String, "custom-text")
+            XCTAssertEqual(body["store"] as? Bool, false)
+            XCTAssertEqual((body["response_format"] as? [String:Any])?["type"] as? String, "json_schema")
+            XCTAssertNil(body["reasoning_effort"])
+            let messages = try XCTUnwrap(body["messages"] as? [[String:String]])
+            XCTAssertEqual(messages.map { $0["role"] }, ["system","user"])
+            let reply = try Self.completionText(#"{"old":"Cloud","new":"Claude"}"#)
+            return (200, StubURLProtocol.requestCount == 1 ? reply : reply.replacingOccurrences(of:"stop",with:"length"))
+        }
+        let provider = OpenAISpeechProvider(session: session)
+        let edit = try XCTUnwrap(CorrectionEdit(original:"Cloud",edited:"Claude"))
+        let term = try await provider.identify(edit, model:"custom-text", apiKey:"test-key")
+        XCTAssertEqual(term, "Claude")
+        do {
+            _ = try await provider.identify(edit, model:"custom-text", apiKey:"test-key")
+            XCTFail("Truncated completion accepted")
+        } catch let error as DictationError { XCTAssertEqual(error, .invalidResponse) }
+    }
+}

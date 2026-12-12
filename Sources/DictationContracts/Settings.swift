@@ -70,11 +70,26 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         .rewrite: [.init(keyCode: 15, modifiers: 3, label: "⌃⌥R")],
     ]
 
-    public var provider: ProviderID = .google
+    public var provider: ProviderID = .google {
+        didSet { syncCorrectionProvider() }
+    }
+
+    /// Use the same provider and Keychain account for both stages.
+    public var followsProvider: Bool {
+        get { correction.engine != .local }
+        set { correction.engine = newValue ? providerEngine : .local }
+    }
+
+    private var providerEngine: CorrectionEngine { provider == .google ? .google : .openAI }
+
+    private mutating func syncCorrectionProvider() {
+        if followsProvider { correction.engine = providerEngine }
+    }
     public var mode: DictationMode = .dictate
     public var targetLanguage: String = "English"
     public var translationTargets: [String] = ["English"]
     public var vocabulary: [String] = []
+    public var correction = CorrectionSettings()
     public var learnDictionaryCorrections = true
     public var style: String = ""
     public var autoPaste = true
@@ -94,7 +109,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case provider, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
-        case learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
+        case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
 
     public init(from decoder: any Decoder) throws {
@@ -116,6 +131,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
             translationTargets = Array(translationTargets.prefix(3))
         }
         vocabulary = try data.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
+        correction = (try? data.decode(CorrectionSettings.self, forKey: .correction)) ?? correction
+        syncCorrectionProvider()
         learnDictionaryCorrections = try data.decodeIfPresent(Bool.self, forKey: .learnDictionaryCorrections) ?? learnDictionaryCorrections
         style = try data.decodeIfPresent(String.self, forKey: .style) ?? style
         autoPaste = try data.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? autoPaste

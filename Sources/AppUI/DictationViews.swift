@@ -11,6 +11,7 @@ import SwiftUI
     @Published public var writebackTestRunning = false
     @Published public var configuredProviders = Set<ProviderID>()
     @Published public var credentialMessage: String?
+    @Published public var correctionStatus: String?
 
     @Published public var availableMicrophones: [MicrophoneDevice] = []
     @Published public var inputLevel: Double = 0

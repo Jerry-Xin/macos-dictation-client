@@ -37,6 +37,55 @@ struct DictatedCorrectionSpan {
         DictatedCorrectionSpan(insertedText: text, in: fullDraft(containing: text), at: prefix.count)
     }
 
+    /// An AX attachment or a trailing editor paragraph may disappear on the next edit.
+    /// Never relax a boundary containing visible text from before dictation.
+    func observationBounds() -> DictatedCorrectionSpan {
+        let left = String(decoding: prefix, as: UTF16.self)
+        let right = String(decoding: suffix, as: UTF16.self)
+        let leading = correctionText(left).isEmpty ? "" : left
+        let trailing = correctionText(right).isEmpty ? "" : right
+        return DictatedCorrectionSpan(inserting: insertedText, into: leading + trailing,
+                                      at: leading.utf16.count) ?? self
+    }
+
+    /// Stitch only insertions in the original dictated region. Keep the transcript
+    /// before any manual corrections as the comparison baseline, even after more Fn cycles.
+    func extending(with next: DictatedCorrectionSpan, before: String) -> DictatedCorrectionSpan? {
+        guard next.fullDraft(containing: "") == before,
+              next.prefix.starts(with: prefix), next.suffix.reversed().starts(with: suffix.reversed()),
+              let current = editedText(in: before), !correctionText(current).isEmpty else { return nil }
+
+        let left = next.prefix.dropFirst(prefix.count)
+        let right = next.suffix.dropLast(suffix.count)
+        let original = insertedText.utf16
+        let offset: Int
+        // A prior edit can change the length of the first segment. Resolve the
+        // insertion from the unchanged side, or decline an ambiguous middle edit.
+        if right.isEmpty { offset = original.count }
+        else if left.isEmpty { offset = 0 }
+        else {
+            let matchesLeft = original.starts(with: left)
+            let matchesRight = original.reversed().starts(with: right.reversed())
+            guard matchesLeft || matchesRight,
+                  !(matchesLeft && matchesRight && left.count + right.count != original.count) else { return nil }
+            offset = matchesLeft ? left.count : original.count - right.count
+        }
+        guard let addition = DictatedCorrectionSpan(inserting: next.insertedText, into: insertedText, at: offset)
+        else { return nil }
+        let combined = addition.fullDraft(containing: next.insertedText)
+        guard combined.utf16.count <= 4_000 else { return nil }
+        return withInsertedText(combined)
+    }
+
+    func submittedEdit(_ draft: String?) -> String? {
+        guard let draft else { return nil }
+        let edited = correctionText(draft)
+        // The model may recognize a correction that the local tokenizer cannot.
+        // Eligibility for a dictionary entry is evaluated *after* submission.
+        guard !edited.isEmpty, edited != correctionText(insertedText) else { return nil }
+        return edited
+    }
+
     func editedText(in contents: String) -> String? {
         let value = Array(contents.utf16)
         guard value.count >= prefix.count + suffix.count,
@@ -69,6 +118,13 @@ struct DictatedCorrectionSpan {
     }
 }
 
+private let correctionPadding = CharacterSet.whitespacesAndNewlines
+    .union(CharacterSet(charactersIn: "\u{200B}\u{2060}\u{FEFF}\u{FFFC}"))
+
+private func correctionText(_ value: String) -> String {
+    value.trimmingCharacters(in: correctionPadding)
+}
+
 struct CorrectionDraftState {
     enum Readback: String {
         case empty, outsideSpan = "outside_span", baselineMismatch = "baseline_mismatch"
@@ -84,6 +140,7 @@ struct CorrectionDraftState {
     private(set) var readback: Readback = .empty
     private var latest: (text: String, time: TimeInterval)?
     private var lastEditInputAt: TimeInterval = 0
+    private var clearedAt: TimeInterval?
 
     init(span: DictatedCorrectionSpan, awaitingPasteReadback: Bool) {
         self.span = span
@@ -94,14 +151,35 @@ struct CorrectionDraftState {
         lastEditInputAt = time
     }
 
+    func continuation(matching contents: String) -> DictatedCorrectionSpan? {
+        guard !awaitingPasteReadback, let current = span.editedText(in: contents),
+              !correctionText(current).isEmpty else { return nil }
+        if let latest {
+            guard readback == .original || readback == .edited,
+                  correctionText(current) == correctionText(latest.text) else { return nil }
+        } else if current != span.insertedText {
+            return nil
+        }
+        return span
+    }
+
+    // Keep a short grace period for a Return callback queued behind the AX
+    // clear. A later message typed into the same empty field is a new draft.
+    func clearedWithoutSubmission(at time: TimeInterval) -> Bool {
+        guard let clearedAt else { return false }
+        return time - clearedAt > 0.4
+    }
+
     @discardableResult
     mutating func observe(_ contents: String, at time: TimeInterval) -> String? {
         // A submit event can clear the field before its observation callback.
         // Keep the last near-in-time read for that event.
         guard !contents.isEmpty else {
+            if latest != nil, clearedAt == nil { clearedAt = time }
             readback = .empty
             return nil
         }
+        clearedAt = nil
         guard let edited = span.editedText(in: contents) else {
             latest = nil
             readback = .outsideSpan
@@ -142,14 +220,27 @@ struct CorrectionEditorRead {
     let text: String?
     let status: String
 
-    init(text: String) {
-        self.text = text
-        status = text.isEmpty ? "empty" : "nonempty"
+    init(text: String, placeholder: String? = nil) {
+        let visible = correctionText(text)
+        if visible.isEmpty {
+            self.text = ""
+            status = text.isEmpty ? "empty" : "empty_padding"
+        } else if let placeholder, correctionText(placeholder) == visible {
+            self.text = ""
+            status = "empty_placeholder"
+        } else {
+            self.text = text
+            status = "nonempty"
+        }
     }
 
     init(failure: Failure) {
         text = nil
         status = failure.rawValue
+    }
+
+    var canUseRecentDraft: Bool {
+        text == "" || status == Failure.textUnavailable.rawValue
     }
 }
 
@@ -283,6 +374,12 @@ final class MacCorrectionObservation {
         return true
     }
 
+    func continuation(matching contents: String) -> DictatedCorrectionSpan? {
+        guard monitor != nil, pending == nil, click == nil,
+              ProcessInfo.processInfo.systemUptime <= expiry else { return nil }
+        return draft.continuation(matching: contents)
+    }
+
     func stop(reason: String = "scope closed") {
         guard let monitor else { return }
         logger.notice("observation ended: \(reason, privacy: .public) anchor=\(self.anchorID, privacy: .public) attempts=\(self.submissionCount, privacy: .public) last_sample=\(self.lastSampleStatus ?? "none", privacy: .public)")
@@ -322,6 +419,10 @@ final class MacCorrectionObservation {
             return
         }
 
+        if draft.clearedWithoutSubmission(at: now) {
+            stop(reason: "editor cleared without submit event")
+            return
+        }
         let read = readDraft(nil)
         if let contents = read.text { observeDraft(contents, at: now) }
         let status = read.text == nil ? read.status : draft.readback.rawValue
@@ -371,6 +472,10 @@ final class MacCorrectionObservation {
 
     private func handle(_ event: NSEvent) {
         guard monitor != nil, mayReadOriginalApp() else { return }
+        if pending == nil, click == nil, draft.clearedWithoutSubmission(at: event.timestamp) {
+            stop(reason: "editor cleared without submit event")
+            return
+        }
         let modifiers: NSEvent.ModifierFlags = [.command, .option, .shift, .control, .function]
         let unmodified = event.modifierFlags.intersection(modifiers).isEmpty
         switch event.type {
@@ -422,6 +527,9 @@ final class MacCorrectionObservation {
             return DraftCapture(text: text, source: text == nil ? .unavailable : .fresh,
                                 readStatus: draft.readback.rawValue, snapshotStatus: "not_needed")
         }
+        guard read.canUseRecentDraft else {
+            return DraftCapture(text: nil, source: .unavailable, readStatus: read.status, snapshotStatus: "wrong_scope")
+        }
         // A rapid second Return can arrive just after an IME commit. Prefer
         // the last matching read if the composer has already been cleared.
         let snapshotStatus = draft.recentSnapshotStatus(before: time).rawValue
@@ -434,15 +542,8 @@ final class MacCorrectionObservation {
     }
 
     private func beginSubmission(_ action: Submission, capture: DraftCapture, searchOrigin: URL?) {
-        let trimmed = capture.text?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let original = span.insertedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let corrected = trimmed.flatMap {
-            DictionaryCorrection.learnedTerm(original: original, edited: $0) == nil ? nil : $0
-        }
-        let candidate: String
-        if trimmed == nil { candidate = "no_draft" }
-        else if trimmed == original { candidate = "unchanged" }
-        else { candidate = corrected == nil ? "no_matching_term" : "eligible" }
+        let corrected = span.submittedEdit(capture.text)
+        let candidate = capture.text == nil ? "no_draft" : corrected == nil ? "unchanged" : "edited"
         let started = ProcessInfo.processInfo.systemUptime
         endAttempt("new_submit_attempt")
         submissionCount += 1

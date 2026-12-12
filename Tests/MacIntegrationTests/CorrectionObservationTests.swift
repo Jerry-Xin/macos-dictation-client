@@ -4,6 +4,94 @@ import XCTest
 @testable import MacIntegration
 
 final class CorrectionObservationTests: XCTestCase {
+    func testConsecutiveDictationsAllowCorrectingFirstNameAndRemovingSecondAttempt() throws {
+        let first = "我有一个好朋友，他的名字叫洛溪林。"
+        let second = "落西临。"
+        let final = "我有一个好朋友，他的名字叫骆熙琳。"
+        let firstSpan = try XCTUnwrap(DictatedCorrectionSpan(inserting: first, into: "", at: 0))
+        var state = CorrectionDraftState(span: firstSpan, awaitingPasteReadback: false)
+        state.observe(first, at: 1)
+        let prior = try XCTUnwrap(state.continuation(matching: first))
+        let next = try XCTUnwrap(DictatedCorrectionSpan(inserting: second, into: first, at: first.utf16.count))
+        XCTAssertNil(next.editedText(in: final))
+        let merged = try XCTUnwrap(prior.extending(with: next, before: first))
+        XCTAssertEqual(merged.insertedText, first + second)
+        var draft = CorrectionDraftState(span: merged, awaitingPasteReadback: false)
+        draft.observe(first + second, at: 2)
+        let edited = draft.observe(final, at: 3)
+        XCTAssertEqual(draft.readback, .edited)
+        XCTAssertEqual(merged.submittedEdit(edited), final)
+        XCTAssertNil(merged.submittedEdit(first + second))
+        XCTAssertNil(merged.submittedEdit(" \u{200B} "))
+    }
+
+    func testThreeDictationsRetainOriginalWordsAndOnlyShareDictatedRegion() throws {
+        let prefix = "前文🎤"
+        let suffix = "后文"
+        let first = try XCTUnwrap(DictatedCorrectionSpan(inserting: "Cloud", into: prefix + suffix, at: prefix.utf16.count))
+        let edited = prefix + "Claude" + suffix
+        var state = CorrectionDraftState(span: first, awaitingPasteReadback: false)
+        state.observe(edited, at: 1)
+        let prior = try XCTUnwrap(state.continuation(matching: edited))
+        let second = try XCTUnwrap(DictatedCorrectionSpan(inserting: " Code", into: edited, at: (prefix + "Claude").utf16.count))
+        let both = try XCTUnwrap(prior.extending(with: second, before: edited))
+        let current = prefix + "Claude Code" + suffix
+        let third = try XCTUnwrap(DictatedCorrectionSpan(inserting: "使用", into: current, at: prefix.utf16.count))
+        let all = try XCTUnwrap(both.extending(with: third, before: current))
+        XCTAssertEqual(all.insertedText, "使用Cloud Code")
+        XCTAssertEqual(all.editedText(in: prefix + "请使用 Claude Code。" + suffix), "请使用 Claude Code。")
+        XCTAssertNil(all.editedText(in: "无关输入 Claude Code" + suffix))
+        XCTAssertNil(all.editedText(in: prefix + "使用 Claude Code 后文已修改"))
+    }
+
+    func testContinuationCannotClaimUnrelatedOrUnconfirmedText() throws {
+        let prior = try XCTUnwrap(DictatedCorrectionSpan(inserting: "Cloud", into: "前后", at: 1))
+        let base = "前Cloud后"
+        var state = CorrectionDraftState(span: prior, awaitingPasteReadback: true)
+        XCTAssertNil(state.continuation(matching: base))
+        state.observe(base, at: 1)
+        XCTAssertNil(state.continuation(matching: "前别的内容后"))
+        let before = try XCTUnwrap(DictatedCorrectionSpan(inserting: "插入", into: base, at: 0))
+        let after = try XCTUnwrap(DictatedCorrectionSpan(inserting: "插入", into: base, at: base.utf16.count))
+        XCTAssertNil(prior.extending(with: before, before: base))
+        XCTAssertNil(prior.extending(with: after, before: base))
+        let middle = try XCTUnwrap(DictatedCorrectionSpan(inserting: "!", into: base, at: 3))
+        XCTAssertEqual(prior.extending(with: middle, before: base)?.insertedText, "Cl!oud")
+        XCTAssertNil(prior.extending(with: middle, before: "前Cloud后改"))
+        state.observe("", at: 2)
+        XCTAssertNil(state.continuation(matching: base))
+    }
+
+    func testEmptyEditorSignalsDoNotAcceptArbitraryNonemptyText() throws {
+        XCTAssertEqual(CorrectionEditorRead(text: " \u{FFFC}\u{200B}\u{FEFF}\n").text, "")
+        XCTAssertEqual(CorrectionEditorRead(text: "请输入内容\n", placeholder: "请输入内容").status, "empty_placeholder")
+        XCTAssertEqual(CorrectionEditorRead(text: "请输入内容").status, "nonempty")
+        XCTAssertEqual(CorrectionEditorRead(text: "新消息", placeholder: "请输入内容").status, "nonempty")
+        let first = try XCTUnwrap(DictatedCorrectionSpan(insertedText: "Cloud", in: "\u{FFFC}Cloud\n", at: 1))
+        XCTAssertEqual(first.observationBounds().editedText(in: "Claude"), "Claude")
+        let visible = try XCTUnwrap(DictatedCorrectionSpan(insertedText: "Cloud", in: "前Cloud后", at: 1))
+        XCTAssertNil(visible.observationBounds().editedText(in: "Claude"))
+    }
+
+    func testClearedDraftExpiresAfterSubmitRaceAndNeverFollowsOtherEditors() throws {
+        let prior = try XCTUnwrap(DictatedCorrectionSpan(inserting: "Cloud", into: "", at: 0))
+        var state = CorrectionDraftState(span: prior, awaitingPasteReadback: false)
+        state.observe("", at: 0)
+        XCTAssertFalse(state.clearedWithoutSubmission(at: 2))
+        state.observe("Claude", at: 2.1)
+        state.observe("", at: 2.2)
+        XCTAssertFalse(state.clearedWithoutSubmission(at: 2.3))
+        XCTAssertEqual(state.recentDraft(before: 2.3), "Claude")
+        state.observe("", at: 2.5)
+        XCTAssertTrue(state.clearedWithoutSubmission(at: 2.7))
+        XCTAssertTrue(CorrectionEditorRead(text: "\u{FFFC}").canUseRecentDraft)
+        XCTAssertTrue(CorrectionEditorRead(failure: .textUnavailable).canUseRecentDraft)
+        for reason in [CorrectionEditorRead.Failure.secure, .differentApplication, .differentWindow,
+                       .differentField, .focusUnavailable, .permissionDenied, .editorIneligible] {
+            XCTAssertFalse(CorrectionEditorRead(failure: reason).canUseRecentDraft)
+        }
+    }
+
     func testOnlyReadsAnEditInsideTheWrittenSpan() throws {
         let prefix = "左🎤 "
         let span = try XCTUnwrap(DictatedCorrectionSpan(

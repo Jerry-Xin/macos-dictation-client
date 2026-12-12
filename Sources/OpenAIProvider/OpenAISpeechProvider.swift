@@ -195,8 +195,8 @@ public struct OpenAISpeechProvider: SpeechProvider {
         return try Self.validText(output)
     }
 
-    private func post(to url: URL, body: Data, contentType: String, key: String) async throws -> Data {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
+    private func post(to url: URL, body: Data, contentType: String, key: String, timeout: TimeInterval = 45) async throws -> Data {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -338,5 +338,26 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+extension OpenAISpeechProvider: CorrectionProvider {
+    public func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
+        var body: [String: Any] = [
+            "model": model, "store": false, "max_completion_tokens": 256,
+            "messages": [["role": "system", "content": CorrectionEdit.instruction],
+                         ["role": "user", "content": try edit.json()]],
+            "response_format": ["type": "json_schema", "json_schema": [
+                "name": "correction", "strict": true, "schema": CorrectionEdit.schema
+            ]]
+        ]
+        if model.hasPrefix("gpt-6") || model.hasPrefix("gpt-5.4") { body["reasoning_effort"] = "none" }
+        let data = try await post(to: Self.completionURL, body: JSONSerialization.data(withJSONObject: body),
+                                  contentType: "application/json", key: apiKey, timeout: 8)
+        guard let first = try? JSONDecoder().decode(CompletionResponse.self, from: data).choices.first,
+              first.finishReason == "stop", first.message.refusal == nil, let text = first.message.content else {
+            throw DictationError.invalidResponse
+        }
+        return try edit.validatedTerm(from: text)
     }
 }

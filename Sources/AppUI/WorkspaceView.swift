@@ -3,7 +3,7 @@ import DictationContracts
 import SwiftUI
 
 public enum WorkspacePage: String, CaseIterable, Identifiable {
-    case home, history, dictionary, connection, shortcuts, languages, audio, general
+    case home, history, dictionary, connection, shortcuts, languages, audio, general, version
     public var id: Self { self }
 
     func title(_ language: InterfaceLanguage) -> String {
@@ -16,6 +16,7 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
         case .languages: language.text("语言", "Languages")
         case .audio: language.text("音频", "Audio")
         case .general: language.text("常规", "General")
+        case .version: language.text("版本", "Version")
         }
     }
 
@@ -29,6 +30,7 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
         case .languages: "character.bubble"
         case .audio: "mic"
         case .general: "gearshape"
+        case .version: "info.circle"
         }
     }
 }
@@ -50,7 +52,7 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
                     ForEach([WorkspacePage.home, .history, .dictionary], content: navigationRow)
                 }
                 Section(language.text("设置", "Settings")) {
-                    ForEach([WorkspacePage.connection, .shortcuts, .languages, .audio, .general], content: navigationRow)
+                    ForEach([WorkspacePage.connection, .shortcuts, .languages, .audio, .general, .version], content: navigationRow)
                 }
             }
             .listStyle(.sidebar)
@@ -79,9 +81,8 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
         switch model.page {
         case .home: home
         case .history: HistoryView(model: model)
-        case .dictionary:
-            DictionaryView(terms: $model.settings.vocabulary,
-                           learnsCorrections: $model.settings.learnDictionaryCorrections, language: language)
+        case .dictionary: DictionaryView(model: model)
+        case .version: VersionView(language: language)
         default: SettingsPane(model: model)
         }
     }
@@ -132,6 +133,34 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
     private var duration: String {
         let seconds = model.history.reduce(0.0) { $0 + $1.audioDuration }
         return Duration.seconds(seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated))
+    }
+}
+
+private struct VersionView: View {
+    let language: InterfaceLanguage
+    private let app = AppVersion()
+    @State private var copied = false
+
+    var body: some View {
+        Form {
+            Section("Voice Draft") {
+                LabeledContent(language.text("当前版本", "Current Version"), value: app.version)
+                LabeledContent(language.text("构建号", "Build"), value: app.build)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(app.displayString, forType: .string)
+                } label: {
+                    Label(copied ? language.text("已复制", "Copied") : language.text("复制版本信息", "Copy Version Info"),
+                          systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .task(id: copied) {
+                    guard copied else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    copied = false
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 

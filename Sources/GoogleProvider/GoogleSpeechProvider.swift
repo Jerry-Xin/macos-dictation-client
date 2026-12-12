@@ -167,15 +167,16 @@ public struct GoogleSpeechProvider: SpeechProvider {
         )
     }
 
-    private func interact(with body: [String: Any], key: String) async throws -> String {
+    private func interact(with body: [String: Any], key: String, correction: Bool = false) async throws -> String {
         var request = URLRequest(
             url: Self.endpoint,
             cachePolicy: .reloadIgnoringLocalCacheData,
-            timeoutInterval: 45
+            timeoutInterval: correction ? 8 : 45
         )
         request.httpMethod = "POST"
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if correction { request.setValue("2026-05-20", forHTTPHeaderField: "Api-Revision") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response): (Data, URLResponse)
@@ -278,5 +279,18 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+extension GoogleSpeechProvider: CorrectionProvider {
+    public func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
+        let body: [String: Any] = [
+            "model": model, "store": false, "input": try edit.json(),
+            "system_instruction": CorrectionEdit.instruction,
+            "generation_config": ["max_output_tokens": 256],
+            "response_format": ["type": "text", "mime_type": "application/json", "schema": CorrectionEdit.schema]
+        ]
+        let result = try await interact(with: body, key: apiKey, correction: true)
+        return try edit.validatedTerm(from: result)
     }
 }

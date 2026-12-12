@@ -8,6 +8,9 @@ configuration="${CONFIGURATION:-debug}"
 signing_identity="${VOICE_DRAFT_SIGNING_IDENTITY:--}"
 build_system="${VOICE_DRAFT_BUILD_SYSTEM:-auto}"
 
+# Do not replace the current app if any regression test fails.
+"$project_root/scripts/test.sh" >&2
+
 build_options=(--package-path "$project_root" --arch arm64 --configuration "$configuration" "$@")
 case "$build_system" in
   native) executable="$("$project_root/scripts/build-native.sh" "$configuration")" ;;

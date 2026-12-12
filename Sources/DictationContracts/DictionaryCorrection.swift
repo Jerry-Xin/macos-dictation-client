@@ -6,6 +6,10 @@ public enum DictionaryCorrection {
         pattern: #"(?:名字(?:叫|是)|姓名(?:叫|是)?|名叫|全名(?:叫|是)|(?:朋友|同事|同学|搭档|老师|孩子|[他她])叫)[\p{Zs}]*[：:]?[\p{Zs}]*[「『《“\"]?([\p{Unified_Ideograph}]{2,4})(?=[\p{Zs}]*(?:$|[\p{P}\r\n]))"#
     )
     private static let standaloneHan = try! NSRegularExpression(pattern: #"\A[\p{Unified_Ideograph}]{2,4}\z"#)
+    // A second dictation can append a short retry of a person's name.
+    private static let repeatedName = try! NSRegularExpression(
+        pattern: #"(?<=[。！？])\s*[\p{Unified_Ideograph}]{2,4}[。！？]?\s*\z"#
+    )
     private static let boldWord = try! NSRegularExpression(pattern: #"(?<!\*)\*\*([\p{L}\p{M}]{1,96})\*\*(?!\*)"#)
 
     /// Returns the new term when the edit corrects one word or a short Chinese name.
@@ -14,6 +18,12 @@ public enum DictionaryCorrection {
         let edited = stripWordBold(rawEdited)
         guard !original.isEmpty, !edited.isEmpty, original != edited else { return nil }
         if let name = chineseNameCorrection(original: original, edited: edited) { return name }
+        let withoutRetry = repeatedName.stringByReplacingMatches(
+            in: original, range: NSRange(original.startIndex..., in: original), withTemplate: ""
+        )
+        if withoutRetry != original, let name = chineseNameCorrection(original: withoutRetry, edited: edited) {
+            return name
+        }
         let originalWords = wordRanges(in: original)
         let editedWords = wordRanges(in: edited)
         guard originalWords.count == editedWords.count else { return nil }

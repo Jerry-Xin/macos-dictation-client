@@ -29,7 +29,10 @@ import SwiftUI
     private let textTarget = MacTextTargeting()
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "app")
     private let dictionaryLogger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
-    private var learnedTerm: String?
+    private let learner = CorrectionLearner(providers: [GoogleSpeechProvider(), OpenAISpeechProvider()])
+    private var learningTasks: [UUID: Task<Void, Never>] = [:]
+    private var learnedChange: VocabularyChange?
+    private var learnedTerm: String? { learnedChange?.term }
     private var dismissLearnedTermTask: Task<Void, Never>?
     private var hotkeyStarted = false
     private var hotkeyStartFailureReported = false
@@ -90,7 +93,7 @@ import SwiftUI
         meterTimer?.invalidate()
         writebackTestTask?.cancel()
         dismissLearnedTermTask?.cancel()
-        textTarget.stopObservingCorrection()
+        cancelLearning()
         hotkey.stop()
         coordinator.cancel()
     }
@@ -115,6 +118,7 @@ import SwiftUI
             guard let self else { return false }
             do {
                 try storage.saveKey(key, for: provider)
+                if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
                 preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已保存 \(provider.title) 的密钥。", "Saved the \(provider.title) key.")
@@ -128,6 +132,7 @@ import SwiftUI
             guard let self else { return }
             do {
                 try storage.removeKey(provider)
+                if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
                 preferences.credentialMessage = preferences.settings.interfaceLanguage.text("本机密钥已移除。", "Removed the key from this Mac.")
@@ -158,7 +163,9 @@ import SwiftUI
         if previousSettings?.showInDock != settings.showInDock {
             NSApp.setActivationPolicy(settings.showInDock ? .regular : .accessory)
         }
-        if previousSettings?.learnDictionaryCorrections != settings.learnDictionaryCorrections {
+        if previousSettings?.learnDictionaryCorrections != settings.learnDictionaryCorrections ||
+            previousSettings?.correction != settings.correction {
+            cancelLearning()
             if settings.learnDictionaryCorrections {
                 textTarget.onSubmittedCorrection = { [weak self] original, edited, anchor in
                     self?.learnCorrection(original: original, edited: edited, anchor: anchor)
@@ -173,32 +180,59 @@ import SwiftUI
         previousSettings = settings
     }
 
+    private func cancelLearning() {
+        textTarget.stopObservingCorrection()
+        learningTasks.values.forEach { $0.cancel() }
+        learningTasks.removeAll()
+        preferences.correctionStatus = nil
+    }
+
     private func learnCorrection(original: String, edited: String, anchor: UUID) {
-        let id = anchor.uuidString
-        guard preferences.settings.learnDictionaryCorrections else {
-            dictionaryLogger.notice("correction skipped: disabled anchor=\(id, privacy: .public)")
+        guard preferences.settings.learnDictionaryCorrections, learningTasks[anchor] == nil else { return }
+        let settings = preferences.settings.correction
+        let started = ProcessInfo.processInfo.systemUptime
+        learningTasks[anchor] = Task { [weak self, learner, storage] in
+            let result = await learner.identify(original: original, edited: edited, settings: settings) { provider in
+                guard !Task.isCancelled else { return nil }
+                return try storage.loadKey(provider)
+            }
+            guard let self else { return }
+            defer { learningTasks[anchor] = nil }
+            guard !Task.isCancelled, preferences.settings.learnDictionaryCorrections,
+                  preferences.settings.correction == settings else { return }
+            let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            let language = preferences.settings.interfaceLanguage
+            dictionaryLogger.notice("correction checked anchor=\(anchor.uuidString, privacy: .public) engine=\(settings.engine.rawValue, privacy: .public) route=\(result.route.rawValue, privacy: .public) duration_ms=\(ms, privacy: .public) candidate=\(result.term != nil, privacy: .public)")
+            switch result.route {
+            case .cancelled: return
+            case .model:
+                preferences.correctionStatus = language.text("上次识别用时 \(ms) 毫秒", "Last analysis took \(ms) ms")
+            case .local:
+                preferences.correctionStatus = nil
+            case .boundedLocal:
+                preferences.correctionStatus = language.text("上次修改仅在本机处理。", "The last edit was processed locally.")
+            case .missingKey, .invalidModel, .requestFailed:
+                preferences.correctionStatus = language.text(
+                    "上次已改用本地识别。请检查模型 ID、密钥或网络。", "Used local detection last time. Check the model ID, key or connection."
+                )
+            }
+            if let candidate = result.term, let term = DictionaryVocabulary.term(candidate) {
+                addLearnedTerm(term, id: anchor.uuidString)
+            }
+        }
+    }
+
+    private func addLearnedTerm(_ term: String, id: String) {
+        var vocabulary = preferences.settings.vocabulary
+        guard let change = VocabularyChange.apply(term, to: &vocabulary) else {
+            dictionaryLogger.notice("correction skipped: duplicate or full anchor=\(id, privacy: .public)")
             return
         }
-        guard let candidate = DictionaryCorrection.learnedTerm(original: original, edited: edited),
-              let term = DictionaryVocabulary.term(candidate) else {
-            dictionaryLogger.notice("correction skipped: no eligible term anchor=\(id, privacy: .public)")
-            return
-        }
-        let vocabulary = preferences.settings.vocabulary
-        let key = DictionaryVocabulary.matchKey(term)
-        guard !vocabulary.contains(where: { DictionaryVocabulary.term($0).map(DictionaryVocabulary.matchKey) == key }) else {
-            dictionaryLogger.notice("correction skipped: duplicate anchor=\(id, privacy: .public)")
-            return
-        }
-        guard vocabulary.count < DictionaryVocabulary.maxTerms else {
-            dictionaryLogger.notice("correction skipped: dictionary full anchor=\(id, privacy: .public)")
-            return
-        }
-        preferences.settings.vocabulary.append(term)
-        dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(vocabulary.count + 1, privacy: .public)")
+        preferences.settings.vocabulary = vocabulary
+        dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(vocabulary.count, privacy: .public) replaced=\(change.previous != nil, privacy: .public)")
         guard coordinator.snapshot.phase == .idle else { return }
         dismissLearnedTerm()
-        learnedTerm = term
+        learnedChange = change
         showPanel(coordinator.snapshot)
         dismissLearnedTermTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
@@ -207,19 +241,17 @@ import SwiftUI
     }
 
     private func undoLearnedTerm(_ term: String) {
-        guard learnedTerm == term else { return }
+        guard let change = learnedChange, change.term == term else { return }
         dismissLearnedTerm()
-        if let index = preferences.settings.vocabulary.firstIndex(of: term) {
-            preferences.settings.vocabulary.remove(at: index)
-            dictionaryLogger.notice("learned correction undone")
-        }
+        change.undo(in: &preferences.settings.vocabulary)
+        dictionaryLogger.notice("learned correction undone")
     }
 
     private func dismissLearnedTerm() {
         dismissLearnedTermTask?.cancel()
         dismissLearnedTermTask = nil
         guard learnedTerm != nil else { return }
-        learnedTerm = nil
+        learnedChange = nil
         statusPanel?.orderOut(nil)
     }
 
