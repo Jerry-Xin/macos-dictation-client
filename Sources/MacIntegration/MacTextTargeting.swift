@@ -12,6 +12,7 @@ public final class MacTextTargeting: TextTargeting {
     private var snapshot: Snapshot?
     private var deferredEditor: DeferredEditor?
     private var manualDestination: ManualDestination?
+    private var preparedCodexProcess: NSRunningApplication?
     private var delivering = false
     private var correctionObservation: MacCorrectionObservation?
 
@@ -21,6 +22,20 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     public init() {}
+
+    public func prepareFrontmostCodexAccessibility() {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let app = NSWorkspace.shared.frontmostApplication,
+              prefersWebPaste(bundleIdentifier: app.bundleIdentifier, hasWebAreaAncestor: false),
+              app != preparedCodexProcess || preparedCodexProcess?.isTerminated == true
+        else { return }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.12)
+        let attribute = "AXEnhancedUserInterface"
+        let status = AXUIElementSetAttributeValue(element, attribute as CFString, kCFBooleanTrue)
+        if status != .cannotComplete { preparedCodexProcess = app }
+        logger.notice("Codex renderer accessibility request status=\(status.rawValue, privacy: .public)")
+    }
 
     public func capture(includeSelection: Bool) -> FocusAnchor? {
         stopObservingCorrection()
@@ -36,6 +51,7 @@ public final class MacTextTargeting: TextTargeting {
         let trusted = AXIsProcessTrusted()
         let codex = prefersWebPaste(bundleIdentifier: bundle, hasWebAreaAncestor: false)
         if codex, trusted, !secured {
+            prepareFrontmostCodexAccessibility()
             let pid = application.processIdentifier
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.12)
@@ -53,7 +69,7 @@ public final class MacTextTargeting: TextTargeting {
             logger.notice("capture skipped: permission or protected input anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
-        guard let focus = focusedField(in: application) else {
+        guard let focus = focusedField(in: application, diagnosticID: anchorID) else {
             logger.notice("capture skipped: focused field or window unavailable anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
@@ -92,7 +108,7 @@ public final class MacTextTargeting: TextTargeting {
             selectedText: state.selectionText,
             canPasteManually: manualDestination != nil
         )
-        let menuOnly = capability == .menuOnly || state.selection == nil
+        let menuOnly = capability == .menuOnly || state.caret == .emptyEditor
         let webTextAtCapture = web ? (state.editorContents ?? boundedEditorContents(in: focus.field, readWebChildren: true)) : nil
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
                             webTextAtCapture: webTextAtCapture)
@@ -161,7 +177,7 @@ public final class MacTextTargeting: TextTargeting {
               original.contents.map({ $0 == contents }) ?? contents.isEmpty else { return nil }
         logger.notice("recovered original Codex editor anchor=\(anchor.id.uuidString, privacy: .public)")
         return Snapshot(id: anchor.id, focus: current, state: state, web: true,
-                        menuOnly: capability == .menuOnly || state.selection == nil, webTextAtCapture: contents)
+                        menuOnly: capability == .menuOnly || state.caret == .emptyEditor, webTextAtCapture: contents)
     }
 
     private func paste(_ text: String, into target: Snapshot, replaceSelection: Bool) async -> DeliveryResult {
@@ -199,6 +215,12 @@ public final class MacTextTargeting: TextTargeting {
             ? PasteShortcut.currentKeyCode().flatMap { makePasteEvents(keyCode: $0) } : nil
         let menuItem = events == nil ? pasteMenuItem(pid: destination.pid) : nil
         guard events != nil || menuItem != nil else { return .previewRequired }
+        let original = NSWorkspace.shared.frontmostApplication.flatMap { app -> Focus? in
+            guard app.processIdentifier == destination.pid, !IsSecureEventInputEnabled(),
+                  let focus = focusedField(in: app), !isSecureField(focus.field) else { return nil }
+            return focus
+        }
+        let before = original.flatMap { boundedEditorContents(in: $0.field, readWebChildren: true) }
         delivering = true
         defer { delivering = false }
         return await withPasteboard(text) { pasteboard, ownedCount in
@@ -206,8 +228,13 @@ public final class MacTextTargeting: TextTargeting {
                   !physicalPasteModifiersHeld(), pasteboard.changeCount == ownedCount
             else { return .previewRequired }
             if let events {
-                events.down.postToPid(destination.pid)
-                events.up.postToPid(destination.pid)
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == destination.pid else {
+                    return .previewRequired
+                }
+                // The user explicitly requested a keyboard paste. Let macOS
+                // deliver the shortcut through its normal foreground input path.
+                events.down.post(tap: .cgSessionEventTap)
+                events.up.post(tap: .cgSessionEventTap)
             } else if let menuItem, attribute(kAXEnabledAttribute, in: menuItem) as? Bool == true {
                 let status = AXUIElementPerformAction(menuItem, kAXPressAction as CFString)
                 if canUseKeyPasteAfterMenuError(status) { return .previewRequired }
@@ -218,9 +245,20 @@ public final class MacTextTargeting: TextTargeting {
             } else {
                 return .previewRequired
             }
-            logger.notice("manual Codex paste requested anchor=\(anchor.id.uuidString, privacy: .public)")
-            await waitForDelivery(milliseconds: 830)
-            return .pasteRequested
+            logger.notice("manual Codex paste requested anchor=\(anchor.id.uuidString, privacy: .public) keyboard=\(events != nil, privacy: .public)")
+            for delay in [180, 250, 400] {
+                await waitForDelivery(milliseconds: delay)
+                if let original, let before, let app = NSWorkspace.shared.frontmostApplication,
+                   app.processIdentifier == destination.pid, !IsSecureEventInputEnabled(),
+                   let current = focusedField(in: app), original.matches(current), !isSecureField(current.field),
+                   let after = boundedEditorContents(in: current.field, readWebChildren: true),
+                   confirmsOnlyInsertion(normalizeWebLineEndings(text), before: before, after: after) {
+                    logger.notice("manual Codex paste verified anchor=\(anchor.id.uuidString, privacy: .public)")
+                    return .inserted
+                }
+            }
+            logger.notice("manual Codex paste unconfirmed anchor=\(anchor.id.uuidString, privacy: .public)")
+            return .unknown
         }
     }
 
@@ -303,9 +341,15 @@ public final class MacTextTargeting: TextTargeting {
         guard canDispatchPaste(to: target, replaceSelection: replaceSelection, clipboard: pasteboard,
                                ownedCount: ownedCount) else { return .previewRequired }
 
-        events.down.postToPid(target.focus.pid)
-        events.up.postToPid(target.focus.pid)
-        logger.info("dispatch: processKey")
+        if manualDestination?.id == target.id {
+            events.down.post(tap: .cgSessionEventTap)
+            events.up.post(tap: .cgSessionEventTap)
+            logger.notice("dispatch: Codex foreground keyboard paste anchor=\(target.id.uuidString, privacy: .public)")
+        } else {
+            events.down.postToPid(target.focus.pid)
+            events.up.postToPid(target.focus.pid)
+            logger.info("dispatch: processKey")
+        }
         return await observeDelivery(text, target: target, transport: .processKey,
                                      observeCorrection: !replaceSelection)
     }
@@ -702,18 +746,40 @@ public final class MacTextTargeting: TextTargeting {
         return readText(in: field, range: CFRange(location: start, length: length), info: info) == text
     }
 
-    private func focusedField(in application: NSRunningApplication) -> Focus? {
+    private func focusedField(in application: NSRunningApplication, diagnosticID: UUID? = nil) -> Focus? {
         let pid = application.processIdentifier
         let applicationElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(applicationElement, 0.12)
-        guard var reported = element(kAXFocusedUIElementAttribute, in: applicationElement) ?? systemFocusedElement(),
-              let window = element(kAXFocusedWindowAttribute, in: applicationElement)
-                ?? element(kAXWindowAttribute, in: reported)
-        else { return nil }
-        if !belongsToWindow(reported, pid: pid, window: window) {
-            guard let systemFocus = systemFocusedElement(),
-                  belongsToWindow(systemFocus, pid: pid, window: window) else { return nil }
-            reported = systemFocus
+        let reportedByApp = element(kAXFocusedUIElementAttribute, in: applicationElement)
+        let initial = reportedByApp ?? systemFocusedElement()
+        let window = element(kAXFocusedWindowAttribute, in: applicationElement)
+            ?? initial.flatMap { element(kAXWindowAttribute, in: $0) }
+            ?? focusedOrOnlyWindow(in: applicationElement)
+        guard let window, belongsToWindow(window, pid: pid, window: window) else {
+            if let diagnosticID {
+                logger.notice("capture could not identify target window anchor=\(diagnosticID.uuidString, privacy: .public)")
+            }
+            return nil
+        }
+        var reported = initial
+        if let field = reported, !belongsToWindow(field, pid: pid, window: window) {
+            reported = reportedByApp == nil ? nil : systemFocusedElement()
+        }
+        if (reported.map { belongsToWindow($0, pid: pid, window: window) } ?? false) == false {
+            reported = element(kAXFocusedUIElementAttribute, in: window)
+            if let diagnosticID, let reported, belongsToWindow(reported, pid: pid, window: window) {
+                logger.notice("capture read focus from target window anchor=\(diagnosticID.uuidString, privacy: .public)")
+            }
+        }
+        guard let reported, belongsToWindow(reported, pid: pid, window: window) else {
+            let windowFocus = Focus(pid: pid, field: window, window: window)
+            if let editor = focusedEditorDescendant(of: windowFocus) {
+                return Focus(pid: pid, field: editor, window: window)
+            }
+            if let diagnosticID {
+                logger.notice("capture found window but no focused editor anchor=\(diagnosticID.uuidString, privacy: .public)")
+            }
+            return nil
         }
 
         var focus = Focus(pid: pid, field: reported, window: window)
@@ -738,6 +804,9 @@ public final class MacTextTargeting: TextTargeting {
         if let ancestor = enclosingEditor(of: focus) {
             return Focus(pid: pid, field: ancestor, window: window)
         }
+        if let editor = editorAtWebSelection(in: focus) {
+            return Focus(pid: pid, field: editor, window: window)
+        }
         if let descendant = focusedEditorDescendant(of: focus) {
             return Focus(pid: pid, field: descendant, window: window)
         }
@@ -748,6 +817,24 @@ public final class MacTextTargeting: TextTargeting {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.12)
         return element(kAXFocusedUIElementAttribute, in: system)
+    }
+
+    private func editorAtWebSelection(in focus: Focus) -> AXUIElement? {
+        let area = attribute(kAXRoleAttribute, in: focus.field) as? String == "AXWebArea"
+            ? focus.field : webArea(above: focus.field, window: focus.window)
+        guard let area, let range = selectedMarkerRange(in: area),
+              let start = markerElement(AXTextMarkerRangeCopyStartMarker(range), in: area),
+              let end = markerElement(AXTextMarkerRangeCopyEndMarker(range), in: area)
+        else { return nil }
+        var candidate = start
+        for _ in 0..<8 {
+            guard !CFEqual(candidate, area), belongsToWindow(candidate, pid: focus.pid, window: focus.window) else { return nil }
+            if isSecureField(candidate) { return candidate }
+            if looksLikeEditor(candidate), isWithin(end, ancestor: candidate) { return candidate }
+            guard let parent = element(kAXParentAttribute, in: candidate), !CFEqual(parent, candidate) else { return nil }
+            candidate = parent
+        }
+        return nil
     }
 
     private func belongsToWindow(_ field: AXUIElement, pid: pid_t, window: AXUIElement) -> Bool {
@@ -804,15 +891,25 @@ public final class MacTextTargeting: TextTargeting {
         webArea(above: focus.field, window: focus.window) != nil
     }
 
-    private func webArea(above field: AXUIElement, window: AXUIElement) -> AXUIElement? {
+    private func webArea(above field: AXUIElement, window: AXUIElement? = nil) -> AXUIElement? {
         var current = field
         for _ in 0..<12 {
             guard let parent = element(kAXParentAttribute, in: current),
-                  !CFEqual(current, parent), !CFEqual(parent, window) else { return nil }
+                  !CFEqual(current, parent), window.map({ !CFEqual(parent, $0) }) ?? true else { return nil }
             if attribute(kAXRoleAttribute, in: parent) as? String == "AXWebArea" { return parent }
             current = parent
         }
         return nil
+    }
+
+    private func isWithin(_ element: AXUIElement, ancestor: AXUIElement) -> Bool {
+        var current = element
+        for _ in 0..<8 {
+            if CFEqual(current, ancestor) { return true }
+            guard let parent = self.element(kAXParentAttribute, in: current), !CFEqual(current, parent) else { return false }
+            current = parent
+        }
+        return false
     }
 
     private func pasteMenuItem(pid: pid_t) -> AXUIElement? {
@@ -953,17 +1050,12 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func webFieldState(in field: AXUIElement, diagnosticID: UUID?) -> FieldState? {
-        guard let contents = boundedEditorContents(in: field, readWebChildren: true) else {
-            if let diagnosticID {
-                logger.notice("capture editor contents unavailable anchor=\(diagnosticID.uuidString, privacy: .public)")
-            }
-            return nil
-        }
         let marker = textMarkerSelection(in: field)
         let selectedText = attribute(kAXSelectedTextAttribute, in: field) as? String
+        let contents = boundedEditorContents(in: field, readWebChildren: true)
         guard let caret = webCaretWithoutOffsets(contents: contents, selectedText: selectedText, marker: marker) else {
             if let diagnosticID {
-                logger.notice("capture text marker could not verify caret anchor=\(diagnosticID.uuidString, privacy: .public) editor_empty=\(contents.isEmpty, privacy: .public) has_selected_text=\(selectedText?.isEmpty == false, privacy: .public) marker=\(marker.kind, privacy: .public)")
+                logger.notice("capture text marker could not verify caret anchor=\(diagnosticID.uuidString, privacy: .public) editor_readable=\(contents != nil, privacy: .public) editor_empty=\(contents?.isEmpty == true, privacy: .public) has_selected_text=\(selectedText?.isEmpty == false, privacy: .public) marker=\(marker.kind, privacy: .public)")
             }
             return nil
         }
@@ -972,19 +1064,40 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func textMarkerSelection(in field: AXUIElement) -> WebTextMarkerSelection {
+        if let range = selectedMarkerRange(in: field) { return classifyMarkerRange(range, in: field) }
+        guard let area = webArea(above: field), let range = selectedMarkerRange(in: area),
+              let start = markerElement(AXTextMarkerRangeCopyStartMarker(range), in: area), isWithin(start, ancestor: field),
+              let end = markerElement(AXTextMarkerRangeCopyEndMarker(range), in: area), isWithin(end, ancestor: field)
+        else { return .unavailable }
+        return classifyMarkerRange(range, in: area)
+    }
+
+    private func selectedMarkerRange(in field: AXUIElement) -> AXTextMarkerRange? {
         guard let value = attribute("AXSelectedTextMarkerRange", in: field),
-              CFGetTypeID(value) == AXTextMarkerRangeGetTypeID() else { return .unavailable }
-        let range = value as! AXTextMarkerRange
+              CFGetTypeID(value) == AXTextMarkerRangeGetTypeID() else { return nil }
+        return (value as! AXTextMarkerRange)
+    }
+
+    private func markerElement(_ marker: AXTextMarker, in area: AXUIElement) -> AXUIElement? {
+        guard let value = parameterizedAttribute("AXUIElementForTextMarker", in: area, parameter: marker),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    private func classifyMarkerRange(_ range: AXTextMarkerRange, in owner: AXUIElement) -> WebTextMarkerSelection {
         let start = AXTextMarkerRangeCopyStartMarker(range)
         let end = AXTextMarkerRangeCopyEndMarker(range)
         let length = AXTextMarkerGetLength(start)
         let endLength = AXTextMarkerGetLength(end)
         guard (1...1_024).contains(length), (1...1_024).contains(endLength) else { return .unavailable }
-        guard endLength == length else { return .selection }
         let startBytes = AXTextMarkerGetBytePtr(start)
         let endBytes = AXTextMarkerGetBytePtr(end)
         let bytes = Data(bytes: startBytes, count: length)
-        return bytes == Data(bytes: endBytes, count: length) ? .caret(bytes) : .selection
+        if bytes == Data(bytes: endBytes, count: endLength) { return .caret(bytes) }
+        // A caret can have two serialized positions at a text-node boundary.
+        // Require the renderer to return an actual empty string for the range.
+        let reportedSelection = parameterizedAttribute("AXStringForTextMarkerRange", in: owner, parameter: range) as? String
+        return reportedSelection?.isEmpty == true ? .caret(bytes) : .selection
     }
 
     private func boundedEditorContents(in field: AXUIElement, readWebChildren: Bool = false) -> String? {
@@ -1223,12 +1336,12 @@ func isEmptyWebCaretTransition(from original: WritebackCaret, to current: Writeb
     }
 }
 
-func webCaretWithoutOffsets(contents: String, selectedText: String?, marker: WebTextMarkerSelection) -> WritebackCaret? {
+func webCaretWithoutOffsets(contents: String?, selectedText: String?, marker: WebTextMarkerSelection) -> WritebackCaret? {
     guard selectedText?.isEmpty != false else { return nil }
     switch marker {
     case .caret(let bytes): return .marker(bytes)
     case .selection: return nil
-    case .unavailable: return contents.isEmpty ? .emptyEditor : nil
+    case .unavailable: return contents?.isEmpty == true ? .emptyEditor : nil
     }
 }
 

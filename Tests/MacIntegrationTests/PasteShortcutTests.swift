@@ -92,6 +92,9 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: nil, marker: .unavailable))
         XCTAssertNil(webCaretWithoutOffsets(contents: "draft", selectedText: "dr", marker: .caret(marker)))
         XCTAssertNil(webCaretWithoutOffsets(contents: "", selectedText: nil, marker: .selection))
+        XCTAssertEqual(webCaretWithoutOffsets(contents: nil, selectedText: nil, marker: .caret(marker)), .marker(marker))
+        XCTAssertNil(webCaretWithoutOffsets(contents: nil, selectedText: nil, marker: .unavailable))
+        XCTAssertNil(webCaretWithoutOffsets(contents: nil, selectedText: nil, marker: .selection))
     }
 
     func testWebAreaProxyIsNotTreatedAsTheEditor() {

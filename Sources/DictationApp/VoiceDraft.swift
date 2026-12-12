@@ -283,6 +283,7 @@ import SwiftUI
     @objc private func refreshPermissions() {
         let microphoneAllowed = MacAudioRecorder.isMicrophoneAuthorized
         let accessibilityAllowed = MacHotkeyMonitor.isTrusted
+        if accessibilityAllowed { textTarget.prepareFrontmostCodexAccessibility() }
         if preferences.microphoneAllowed != microphoneAllowed {
             logger.notice("microphone permission changed allowed=\(microphoneAllowed, privacy: .public)")
             preferences.microphoneAllowed = microphoneAllowed
