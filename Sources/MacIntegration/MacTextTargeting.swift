@@ -121,7 +121,11 @@ public final class MacTextTargeting: TextTargeting {
         }
 
         guard let focus = validatedFocus(target, includeSelection: replaceSelection) else { return .previewRequired }
-        if !target.web, target.state.hasReadableContext, isSettable(kAXSelectedTextAttribute, in: focus.field) {
+        // A writable AXSelectedText may acknowledge an insertion without ever
+        // delivering an edit to the application. Only use it for an explicit replacement.
+        if usesSelectedTextReplacement(replacing: replaceSelection, web: target.web,
+                                       hasContext: target.state.hasReadableContext),
+           isSettable(kAXSelectedTextAttribute, in: focus.field) {
             guard
                 let current = validatedFocus(target, includeSelection: replaceSelection),
                 !Task.isCancelled
@@ -159,12 +163,12 @@ public final class MacTextTargeting: TextTargeting {
     private func paste(_ text: String, into target: Snapshot, replaceSelection: Bool) async -> DeliveryResult {
         // A renderer can accept a menu action before its editor consumes the
         // clipboard. Use the standard keyboard shortcut for a verified caret.
-        let preferKeyboard = !replaceSelection && !target.menuOnly && target.web
+        let preferKeyboard = !replaceSelection && !target.menuOnly
             && CGPreflightPostEventAccess() && PasteShortcut.currentKeyCode() != nil
-        let menuItem = target.web && !preferKeyboard ? pasteMenuItem(pid: target.focus.pid) : nil
-        if target.web, !preferKeyboard, menuItem == nil { logger.info("prepare: standard Paste menu item unavailable") }
+        let menuItem = preferKeyboard ? nil : pasteMenuItem(pid: target.focus.pid)
+        if !preferKeyboard, menuItem == nil { logger.info("prepare: standard Paste menu item unavailable") }
         if target.menuOnly, menuItem == nil { return .previewRequired }
-        if menuItem == nil, target.web {
+        if menuItem == nil {
             for _ in 0..<8 {
                 if Task.isCancelled || !physicalPasteModifiersHeld() { break }
                 await waitForDelivery(milliseconds: 25)
@@ -233,7 +237,7 @@ public final class MacTextTargeting: TextTargeting {
         }
         guard
             CGPreflightPostEventAccess(),
-            !target.web || !physicalPasteModifiersHeld(),
+            !physicalPasteModifiersHeld(),
             let keyCode = PasteShortcut.currentKeyCode(),
             let events = makePasteEvents(keyCode: keyCode)
         else {
@@ -243,7 +247,7 @@ public final class MacTextTargeting: TextTargeting {
         guard canDispatchPaste(to: target, replaceSelection: replaceSelection, clipboard: pasteboard,
                                ownedCount: ownedCount) else { return .previewRequired }
 
-        if target.web {
+        if !replaceSelection || target.web {
             events.down.post(tap: .cgSessionEventTap)
             events.up.post(tap: .cgSessionEventTap)
             logger.notice("dispatch: foreground keyboard paste anchor=\(target.id.uuidString, privacy: .public)")
@@ -278,7 +282,7 @@ public final class MacTextTargeting: TextTargeting {
     ) async -> DeliveryResult {
         // A browser may consume the clipboard on a later run-loop turn. Keep it until
         // confirmed or until the bounded observation window ends, even if canceled.
-        let intervals = transport == .selectedText ? [0, 120] : target.web ? [180, 250, 400] : [450]
+        let intervals = transport == .selectedText ? [0, 120] : [180, 250, 400]
         for interval in intervals {
             if interval > 0 { await waitForDelivery(milliseconds: interval) }
             if confirmInsertion(text, into: target, maySelectInsertedText: transport == .selectedText) {
@@ -1354,6 +1358,10 @@ func normalizeWebLineEndings(_ text: String) -> String {
 
 func canUseKeyPasteAfterMenuError(_ error: AXError) -> Bool {
     error == .actionUnsupported || error == .notImplemented
+}
+
+func usesSelectedTextReplacement(replacing: Bool, web: Bool, hasContext: Bool) -> Bool {
+    replacing && !web && hasContext
 }
 
 func canUsePasteAfterSelectedTextError(_ error: AXError) -> Bool {

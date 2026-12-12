@@ -19,6 +19,12 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertNil(PasteShortcut.keyCode(in: empty, keyboardType: 40))
     }
 
+    func testCollapsedNativeCaretUsesPasteEvenWithReadableContext() {
+        XCTAssertFalse(usesSelectedTextReplacement(replacing: false, web: false, hasContext: true))
+        XCTAssertFalse(usesSelectedTextReplacement(replacing: true, web: true, hasContext: true))
+        XCTAssertTrue(usesSelectedTextReplacement(replacing: true, web: false, hasContext: true))
+    }
+
     func testSelectedTextWriteOnlyFallsBackAfterExplicitUnsupportedError() {
         XCTAssertTrue(canUsePasteAfterSelectedTextError(.attributeUnsupported))
         XCTAssertTrue(canUsePasteAfterSelectedTextError(.notImplemented))
