@@ -117,12 +117,24 @@ final class PasteShortcutTests: XCTestCase {
         XCTAssertFalse(isEmptyWebCaretTransition(from: .emptyEditor, to: .offsets(location: 0, length: 1)))
     }
 
+    func testNativeReceiptUsesTheActualEditWhenCursorMetadataLags() {
+        let text = String(repeating: "正文🌱中英 mixed。", count: 25)
+        let range = CFRange(location: 2, length: 0)
+        let before = "前文后文"
+        XCTAssertEqual(editorReceipt(text, before: before, after: before, range: range), .unchanged)
+        XCTAssertEqual(editorReceipt(text, before: before, after: nil, range: range), .unavailable)
+        XCTAssertEqual(editorReceipt(text, before: before, after: "前文" + text + "后文", range: range), .verified)
+        XCTAssertEqual(editorReceipt(text, before: before, after: before + text, range: range), .changed)
+        XCTAssertEqual(editorReceipt(text, before: before, after: "前文" + text + text + "后文", range: range), .changed)
+        XCTAssertEqual(editorReceipt("一\n二", before: "", after: "一\r\n二", range: CFRange(location: 0, length: 0)), .verified)
+    }
+
     func testWebReceiptCanConfirmTextWhenCaretReadbackIsStale() {
         let caret = CFRange(location: "左🙂".utf16.count, length: 0)
-        XCTAssertTrue(confirmsWebReplacement("中文\n", before: "左🙂右", after: "左🙂中文\r\n右", in: caret))
-        XCTAssertFalse(confirmsWebReplacement("中文", before: "左🙂右", after: "左🙂右中文", in: caret))
-        XCTAssertFalse(confirmsWebReplacement("中文", before: "左🙂右", after: "左🙂中文中文右", in: caret))
-        XCTAssertFalse(confirmsWebReplacement("右", before: "左🙂右", after: "左🙂右",
+        XCTAssertTrue(confirmsEditorReplacement("中文\n", before: "左🙂右", after: "左🙂中文\r\n右", in: caret))
+        XCTAssertFalse(confirmsEditorReplacement("中文", before: "左🙂右", after: "左🙂右中文", in: caret))
+        XCTAssertFalse(confirmsEditorReplacement("中文", before: "左🙂右", after: "左🙂中文中文右", in: caret))
+        XCTAssertFalse(confirmsEditorReplacement("右", before: "左🙂右", after: "左🙂右",
                                              in: CFRange(location: caret.location, length: 1)))
     }
 

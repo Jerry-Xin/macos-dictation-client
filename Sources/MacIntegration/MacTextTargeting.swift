@@ -11,6 +11,7 @@ public final class MacTextTargeting: TextTargeting {
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "writeback")
     private var snapshot: Snapshot?
     private var deferredEditor: DeferredEditor?
+    private var preparedApplication: NSRunningApplication?
     private var delivering = false
     private var correctionObservation: MacCorrectionObservation?
 
@@ -20,6 +21,21 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     public init() {}
+
+    // Give lazy accessibility trees time to initialize before the first hotkey.
+    // Only query application metadata here. Capture field contents on demand.
+    public func prepareForegroundAccessibility() {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+              !Self.isCredentialApp(app.bundleIdentifier), !Self.isTerminal(app.bundleIdentifier),
+              app != preparedApplication || preparedApplication?.isTerminated == true else { return }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.12)
+        if attribute(kAXRoleAttribute, in: element) != nil {
+            preparedApplication = app
+        }
+    }
 
     public func capture(includeSelection: Bool) -> FocusAnchor? {
         stopObservingCorrection()
@@ -85,9 +101,10 @@ public final class MacTextTargeting: TextTargeting {
             selectedText: state.selectionText
         )
         let menuOnly = capability == .menuOnly || state.caret == .emptyEditor
-        let webTextAtCapture = web ? (state.editorContents ?? boundedEditorContents(in: focus.field, readWebChildren: true)) : nil
+        let textAtCapture = state.editorContents ?? completeCorrectionContext(state)
+            ?? boundedEditorContents(in: focus.field, readWebChildren: web)
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
-                            webTextAtCapture: webTextAtCapture)
+                            textAtCapture: textAtCapture)
         logger.info("capture ready: anchor=\(anchor.id.uuidString, privacy: .public) web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
         return anchor
     }
@@ -157,7 +174,7 @@ public final class MacTextTargeting: TextTargeting {
               original.contents.map({ $0 == contents }) ?? contents.isEmpty else { return nil }
         logger.notice("recovered original editor anchor=\(anchor.id.uuidString, privacy: .public)")
         return Snapshot(id: anchor.id, focus: current, state: state, web: true,
-                        menuOnly: capability == .menuOnly || state.caret == .emptyEditor, webTextAtCapture: contents)
+                        menuOnly: capability == .menuOnly || state.caret == .emptyEditor, textAtCapture: contents)
     }
 
     private func paste(_ text: String, into target: Snapshot, replaceSelection: Bool) async -> DeliveryResult {
@@ -282,16 +299,19 @@ public final class MacTextTargeting: TextTargeting {
     ) async -> DeliveryResult {
         // A browser may consume the clipboard on a later run-loop turn. Keep it until
         // confirmed or until the bounded observation window ends, even if canceled.
-        let intervals = transport == .selectedText ? [0, 120] : [180, 250, 400]
+        let intervals = transport == .selectedText ? [0, 120] : [120, 200, 350, 550, 700]
+        var receipt = InsertionReceipt.unavailable
         for interval in intervals {
             if interval > 0 { await waitForDelivery(milliseconds: interval) }
-            if confirmInsertion(text, into: target, maySelectInsertedText: transport == .selectedText) {
+            receipt = insertionReceipt(text, into: target, maySelectInsertedText: transport == .selectedText)
+            if receipt == .verified {
                 logger.info("confirm: \(transport.rawValue, privacy: .public) verified anchor=\(target.id.uuidString, privacy: .public)")
                 if observeCorrection, !Task.isCancelled { armCorrectionObservation(for: text, in: target) }
                 return .inserted
             }
         }
-        logger.notice("confirm: \(transport.rawValue, privacy: .public) \(String(describing: unverifiedResult), privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
+        logger.notice("confirm: \(transport.rawValue, privacy: .public) receipt=\(receipt.rawValue, privacy: .public) anchor=\(target.id.uuidString, privacy: .public)")
+        if receipt == .unchanged { return .unknown }
         if observeCorrection, !Task.isCancelled, unverifiedResult == .pasteRequested {
             armCorrectionObservation(for: text, in: target, awaitingPasteReadback: true)
         }
@@ -353,7 +373,7 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func expectedCorrectionSpan(inserting text: String, in target: Snapshot) -> DictatedCorrectionSpan? {
-        guard let before = target.webTextAtCapture ?? completeCorrectionContext(target.state) else { return nil }
+        guard let before = target.textAtCapture ?? completeCorrectionContext(target.state) else { return nil }
         if before.isEmpty, target.state.selection == nil {
             return DictatedCorrectionSpan(inserting: text, into: before, at: 0)
         }
@@ -370,11 +390,11 @@ public final class MacTextTargeting: TextTargeting {
     private func correctionOffset(of text: String, in baseline: String, target: Snapshot) -> Int? {
         guard target.web else { return target.state.selection?.location }
         let inserted = normalizeWebLineEndings(text)
-        guard let before = target.webTextAtCapture ?? completeCorrectionContext(target.state) else { return nil }
+        guard let before = target.textAtCapture ?? completeCorrectionContext(target.state) else { return nil }
         guard let range = target.state.selection else {
             return uniqueWebInsertionOffset(inserted, before: before, after: baseline)
         }
-        guard range.length == 0, confirmsWebReplacement(inserted, before: before, after: baseline, in: range) else {
+        guard range.length == 0, confirmsEditorReplacement(inserted, before: before, after: baseline, in: range) else {
             return nil
         }
         let prefix = String(decoding: before.utf16.prefix(range.location), as: UTF16.self)
@@ -506,7 +526,7 @@ public final class MacTextTargeting: TextTargeting {
         let state: FieldState
         let web: Bool
         let menuOnly: Bool
-        let webTextAtCapture: String?
+        let textAtCapture: String?
     }
 
     private struct DeferredEditor {
@@ -576,7 +596,7 @@ public final class MacTextTargeting: TextTargeting {
         }
         if target.state.matches(state) { return current }
         if target.web, !includeSelection,
-           target.webTextAtCapture?.isEmpty == true,
+           target.textAtCapture?.isEmpty == true,
            isEmptyWebCaretTransition(from: target.state.caret, to: state.caret),
            (state.editorContents ?? boundedEditorContents(in: current.field, readWebChildren: true))?.isEmpty == true {
             return current
@@ -586,33 +606,34 @@ public final class MacTextTargeting: TextTargeting {
         }
     }
 
-    private func confirmInsertion(_ text: String, into target: Snapshot, maySelectInsertedText: Bool) -> Bool {
-        guard
-            !IsSecureEventInputEnabled(),
-            let application = NSWorkspace.shared.frontmostApplication,
-            application.processIdentifier == target.focus.pid,
-            let current = focusedField(in: application),
-            target.focus.matches(current),
-            !isSecureField(current.field)
-        else { return false }
+    private func insertionReceipt(
+        _ text: String, into target: Snapshot, maySelectInsertedText: Bool
+    ) -> InsertionReceipt {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier == target.focus.pid,
+              let current = focusedField(in: application), target.focus.matches(current),
+              !isSecureField(current.field) else { return .focusUnavailable }
 
-        if target.web {
-            let expected = normalizeWebLineEndings(text)
-            if let before = target.webTextAtCapture, let after = boundedEditorContents(in: current.field, readWebChildren: true) {
-                if let range = target.state.selection {
-                    // Some Chromium editors expose the new text before updating their caret or character count.
-                    if confirmsWebReplacement(expected, before: before, after: after, in: range) {
-                        return true
-                    }
-                } else {
-                    return confirmsOnlyInsertion(expected, before: before, after: after)
-                }
+        // Native-looking editors can update AXValue before exporting the new
+        // caret or character count. An exact text delta already proves delivery.
+        var receipt = InsertionReceipt.unavailable
+        if let before = target.textAtCapture {
+            let after = boundedEditorContents(in: current.field, readWebChildren: target.web)
+            receipt = editorReceipt(text, before: before, after: after, range: target.state.selection)
+            if receipt == .verified { return receipt }
+            // A stale count can truncate a range read even when AXValue is current.
+            if let value = shortValue(in: current.field) as String?, value != after,
+               editorReceipt(text, before: before, after: value, range: target.state.selection) == .verified {
+                return .verified
             }
-            return confirmAgainstOffsets(expected, original: target.state, in: current.field,
-                                         maySelectInsertedText: maySelectInsertedText)
         }
-        return confirmAgainstOffsets(text, original: target.state, in: current.field,
-                                     maySelectInsertedText: maySelectInsertedText)
+        let expected = target.web ? normalizeWebLineEndings(text) : text
+        if confirmAgainstOffsets(expected, original: target.state, in: current.field,
+                                 maySelectInsertedText: maySelectInsertedText) {
+            return .verified
+        }
+        return receipt
     }
 
     private func confirmAgainstOffsets(
@@ -1029,8 +1050,9 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func boundedEditorContents(in field: AXUIElement, readWebChildren: Bool = false) -> String? {
-        let value = shortValue(in: field)
         let count = attribute(kAXNumberOfCharactersAttribute, in: field) as? Int
+        if let count, count > maximumSelectionLength { return nil }
+        let value = shortValue(in: field)
         if let value, value.length > 0, count == value.length || count == nil { return value as String }
         if let count, count > 0 {
             guard count <= maximumSelectionLength else { return nil }
@@ -1273,7 +1295,21 @@ func webCaretWithoutOffsets(contents: String?, selectedText: String?, marker: We
     }
 }
 
-func confirmsWebReplacement(_ text: String, before: String, after: String, in range: CFRange) -> Bool {
+enum InsertionReceipt: String {
+    case verified, unchanged, changed, unavailable, focusUnavailable
+}
+
+func editorReceipt(_ text: String, before: String, after: String?, range: CFRange?) -> InsertionReceipt {
+    guard let after else { return .unavailable }
+    let expected = normalizeWebLineEndings(text)
+    if normalizeWebLineEndings(before) == normalizeWebLineEndings(after) { return .unchanged }
+    if let range {
+        return confirmsEditorReplacement(expected, before: before, after: after, in: range) ? .verified : .changed
+    }
+    return confirmsOnlyInsertion(expected, before: before, after: after) ? .verified : .changed
+}
+
+func confirmsEditorReplacement(_ text: String, before: String, after: String, in range: CFRange) -> Bool {
     var expected = Array(before.utf16)
     guard !text.isEmpty, range.location >= 0, range.length >= 0,
           range.location <= expected.count, range.length <= expected.count - range.location else { return false }
