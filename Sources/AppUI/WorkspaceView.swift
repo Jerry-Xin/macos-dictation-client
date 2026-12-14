@@ -206,18 +206,22 @@ struct HomeActivity: Equatable {
     let duration: TimeInterval
 
     init?(history: [HistoryEntry], retention: HistoryRetention, now: Date = Date(), calendar: Calendar = .current) {
+        self.init(index: history.map(HistorySummary.init), retention: retention, now: now, calendar: calendar)
+    }
+
+    init?(index: [HistorySummary], retention: HistoryRetention, now: Date = Date(), calendar: Calendar = .current) {
         guard retention != .disabled else { return nil }
         let today = calendar.startOfDay(for: now)
         let start = calendar.date(byAdding: .day, value: -6, to: today) ?? today
         var seen = Set<UUID>()
-        let records = history.filter {
+        let records = index.filter {
             $0.date >= start && $0.date <= now && now.timeIntervalSince($0.date) <= retention.seconds &&
                 $0.status == .success && seen.insert($0.id).inserted
         }
         let firstDay = records.map(\.date).min().map(calendar.startOfDay(for:)) ?? today
         days = (calendar.dateComponents([.day], from: firstDay, to: today).day ?? 0) + 1
         count = records.count
-        characters = records.reduce(0) { $0 + $1.text.count }
+        characters = records.reduce(0) { $0 + $1.characters }
         duration = records.reduce(0) { $0 + max(0, $1.audioDuration) }
     }
 
@@ -276,7 +280,7 @@ struct HomeAction {
                 }
                 .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(HTTheme.line).allowsHitTesting(false) }
 
-                if let data = HomeActivity(history: model.history, retention: model.settings.historyRetention) {
+                if let data = HomeActivity(index: model.historyIndex, retention: model.settings.historyRetention) {
                     statistics(data)
                 }
             }

@@ -123,6 +123,98 @@ public final class LocalHistory: @unchecked Sendable {
         } catch { throw HistoryStoreError.migration }
     }
 
+    /// Process a history mutation against just its targets, plus rows affected by
+    /// expiry or crash recovery. The controller serializes calls and owns the index.
+    public func updateIndex(
+        _ cached: [HistorySummary]?, retention: HistoryRetention, recover: Bool,
+        audio: [UUID: Data] = [:],
+        targets: ([HistorySummary]) -> Set<UUID> = { _ in [] },
+        change: (inout [HistoryEntry]) -> Void = { _ in }
+    ) throws -> [HistorySummary] {
+        try lock.withLock {
+            if retention == .disabled { try clear(); return [] }
+            let legacy = legacyFile.map { manager.fileExists(atPath: $0.path) } == true
+            let create = legacy || !targets([]).isEmpty
+            guard let db = try database(create: create) else { return [] }
+            if legacy { _ = try migrateIfNeeded(db) }
+            let index = try (legacy ? nil : cached) ?? db.summaries()
+            let cutoff = now()
+            let expired = Set(index.filter {
+                $0.status == .cancelled || cutoff.timeIntervalSince($0.date) > retention.seconds
+            }.map(\.id))
+            var touched = targets(index).union(expired)
+            let keptIDs = Set(index.map(\.id)).subtracting(expired)
+            for item in index {
+                if recover && item.status == .processing { touched.insert(item.id) }
+                if cached == nil && item.hasAudio && !db.hasRecording(item.id) { touched.insert(item.id) }
+                if let group = item.group, !group.contains(item.id) || !keptIDs.isSuperset(of: group) {
+                    touched.insert(item.id)
+                }
+            }
+
+            var next = index
+            if !touched.isEmpty {
+                let old = try db.entries(ids: Array(touched))
+                var rows = old.values.filter { !expired.contains($0.id) }
+                if recover {
+                    for i in rows.indices where rows[i].status == .processing { rows[i].status = .failed }
+                }
+                change(&rows)
+                rows.removeAll { $0.status == .cancelled || cutoff.timeIntervalSince($0.date) > retention.seconds }
+                let retained = keptIDs.subtracting(touched).union(rows.map(\.id))
+                for i in rows.indices {
+                    if let group = rows[i].submission?.entryIDs,
+                       !group.contains(rows[i].id) || !retained.isSuperset(of: group) {
+                        rows[i].submission = nil
+                    }
+                }
+                guard rows.allSatisfy({ touched.contains($0.id) }) else { throw HistoryStoreError.storage }
+                let saved = try db.replace(rows, previous: old, audio: audio, partial: true)
+                next.removeAll { touched.contains($0.id) }
+                next.append(contentsOf: saved.map(HistorySummary.init))
+            }
+            if cached == nil {
+                try db.reapAudio(keeping: Set(next.filter(\.hasAudio).map(\.id)))
+            }
+            return next.sorted(by: HistorySummary.newestFirst)
+        }
+    }
+
+    /// Read only the requested bodies. UUID order comes from the encrypted index.
+    public func records(ids: [UUID]) throws -> [HistoryEntry] {
+        guard !ids.isEmpty else { return [] }
+        return try lock.withLock {
+            guard let db = try database(create: false) else { throw HistoryStoreError.storage }
+            let rows = try db.entries(ids: ids)
+            return try ids.map { id in
+                guard let row = rows[id] else { throw HistoryStoreError.damaged }
+                return row
+            }
+        }
+    }
+
+    /// Search encrypted drafts and submitted text without a plaintext search index.
+    public func matchingIDs(_ ids: [UUID], query: String) throws -> [UUID] {
+        guard !query.isEmpty, !ids.isEmpty else { return ids }
+        return try lock.withLock {
+            guard let db = try database(create: false) else { throw HistoryStoreError.storage }
+            var hits: [UUID] = []
+            for start in stride(from: 0, to: ids.count, by: HistorySummary.pageSize) {
+                try Task.checkCancellation()
+                let chunk = Array(ids[start..<min(start + HistorySummary.pageSize, ids.count)])
+                let rows = try db.entries(ids: chunk)
+                for id in chunk {
+                    guard let row = rows[id] else { throw HistoryStoreError.damaged }
+                    if row.text.localizedCaseInsensitiveContains(query) ||
+                        row.submission?.text.localizedCaseInsensitiveContains(query) == true {
+                        hits.append(id)
+                    }
+                }
+            }
+            return hits
+        }
+    }
+
     public func load(retention: HistoryRetention) throws -> [HistoryEntry] {
         try lock.withLock {
             if retention == .disabled {
@@ -162,7 +254,7 @@ public final class LocalHistory: @unchecked Sendable {
     public func export(_ entries: [HistoryEntry], to directory: URL) throws {
         try lock.withLock {
             guard let db = try database(create: false), !entries.isEmpty else { throw HistoryStoreError.storage }
-            let available = try db.entries()
+            let available = try db.entries(ids: entries.map(\.id))
             // Do not export an outdated preview after removal or a change of selection.
             guard entries.allSatisfy({ available[$0.id] == $0 }) else { throw HistoryStoreError.storage }
             try HistoryExport.write(entries, to: directory, database: db)

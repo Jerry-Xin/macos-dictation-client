@@ -127,3 +127,35 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         delivery = try c.decodeIfPresent(String.self, forKey: .delivery)
     }
 }
+
+/// The archive keeps this projection encrypted independently of the transcript.
+/// A fresh version identifies rows whose text or attempts need to be fetched again.
+public struct HistorySummary: Codable, Identifiable, Equatable, Sendable {
+    public static let pageSize = 200
+
+    public let id: UUID
+    public let version: UUID
+    public let date: Date
+    public let mode: DictationMode
+    public let status: HistoryStatus
+    public let characters: Int
+    public let audioDuration: TimeInterval
+    public let hasAudio: Bool
+    public let group: [UUID]?
+
+    public init(_ row: HistoryEntry) {
+        id = row.id
+        version = UUID()
+        date = row.date
+        mode = row.mode
+        status = row.status
+        characters = row.text.count
+        audioDuration = row.audioDuration
+        hasAudio = row.hasAudio
+        group = row.submission?.entryIDs
+    }
+
+    public static func newestFirst(_ a: Self, _ b: Self) -> Bool {
+        a.date == b.date ? a.id.uuidString > b.id.uuidString : a.date > b.date
+    }
+}

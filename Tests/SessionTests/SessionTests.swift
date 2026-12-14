@@ -616,6 +616,7 @@ extension SessionTests {
             var settings = DictationSettings()
             settings.historyRetention = .forever
             let model = PreferencesModel(settings: settings)
+            model.page = .history
             let controller = HistoryController(model: model, store: store)
             let target = TargetDouble()
             let recorder = RecorderDouble()
@@ -870,6 +871,7 @@ extension SessionTests {
         let device = DeviceAgreement { _, peer in (Data([1]), try secret.sharedSecretFromKeyAgreement(with: peer)) }
         let store = LocalHistory(fileURL: root.appendingPathComponent("test.json"), device: device)
         let model = PreferencesModel(settings: .init())
+        model.page = .history
         let controller = HistoryController(model: model, store: store)
         let entry = HistoryEntry(mode: .dictate, provider: .google, appName: nil, text: "", audioDuration: 1, status: .silent, hasAudio: true)
         let wav = SpeechAudio.wav(pcm: .init(repeating: 0, count: 16_000))

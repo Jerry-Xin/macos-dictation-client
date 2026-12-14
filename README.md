@@ -126,6 +126,8 @@ History keeps the original result, available recordings, errors, and retries on 
 - **Retry** sends the saved audio to the provider you select and may incur another charge. It preserves the original and never pastes the retry automatically. Translation retries keep the original target language and use the current translation model. Tasks that depended on a selection can only be retried as verbatim transcription.
 - **Export dataset…** in **Privacy & Data** lets you review and export WAV and JSONL files. **Exports are unencrypted** and remain outside the retention policy. HeyType does not upload them. A shared submission is exported once, and its final text is omitted if a group member is missing.
 
+History opens with the newest 200 records. Scroll to the bottom for the next 200. Search scans all matching categories in batches, including records you haven’t scrolled to. Home totals use an encrypted index built once for older archives. Audio loads only when needed.
+
 The archive lives in `~/Library/Application Support/Voice Draft/history.archive/`. SQLite holds encrypted records, and audio is stored separately as encrypted FLAC files. Older text-only entries have no recording.
 
 ## Troubleshooting text insertion

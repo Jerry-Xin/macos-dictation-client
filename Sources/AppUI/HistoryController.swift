@@ -4,37 +4,92 @@ import LocalData
 import SessionCore
 import OSLog
 
-/// All disk operations, including reads issued by the player, run away from the UI.
+private extension HistoryEvent {
+    func targets(_ index: [HistorySummary]) -> Set<UUID> {
+        switch self {
+        case .begin(let e, _): return [e.id]
+        case .complete(let id, _), .delivery(let id, _), .abandon(let id), .flag(let id): return [id]
+        case .remove(let id):
+            return Set(index.filter { $0.group?.contains(id) == true }.map(\.id)).union([id])
+        case .submission(let group): return Set(group.entryIDs)
+        case .learning(let ids, _, _): return Set(ids)
+        case .clear: return []
+        }
+    }
+}
+
+struct HistoryQuery: Hashable, Sendable {
+    var filter = HistoryFilter.all
+    var text = ""
+}
+
+private struct HistorySnapshot: Sendable {
+    let index: [HistorySummary]
+    let rows: [HistoryEntry]
+    let more: Bool
+    let bytes: Int64
+}
+
+/// Disk and decryption stay off the UI thread. Only requested rows keep text in memory.
 private actor HistoryWorker {
     private let store: LocalHistory
-    private var cached: [HistoryEntry]?
+    private var index: [HistorySummary]?
+    private var cache: [UUID: HistoryEntry] = [:]
+    private var cachedQuery: HistoryQuery?
+    private var matches: [UUID] = []
+    private var bytes: Int64 = 0
+    private var hasOpened = false
 
     init(_ store: LocalHistory) { self.store = store }
 
-    func perform(_ event: HistoryEvent?, retention: HistoryRetention) throws -> ([HistoryEntry], Int64) {
-        var committed = false
-        defer { if !committed { cached = nil } }
-        var records: [HistoryEntry]
-        if event == nil || cached == nil || retention == .disabled {
-            records = try store.load(retention: retention)
-            if cached == nil {
-                // A force quit can leave an audio attachment without a network result.
-                for i in records.indices where records[i].status == .processing {
-                    records[i].status = .failed
-                }
-            }
-        } else { records = cached ?? [] }
-        var files: [UUID:Data] = [:]
-        if let event, retention != .disabled, event.apply(to: &records) {
-            if case let .begin(entry, data?) = event { files[entry.id] = data }
-            records = try store.save(records, retention: retention, audio: files)
-        } else if cached == nil && records.contains(where: { $0.status == .failed && $0.attempts.isEmpty }) {
-            records = try store.save(records, retention: retention)
+    func perform(_ event: HistoryEvent?, retention: HistoryRetention, reload: Bool) throws {
+        var audio: [UUID:Data] = [:]
+        if case let .begin(entry, data?) = event { audio[entry.id] = data }
+        do {
+            let policy: HistoryRetention
+            if case .clear = event { policy = .disabled } else { policy = retention }
+            let next = try store.updateIndex(reload ? nil : index, retention: policy, recover: !hasOpened,
+                audio: audio, targets: { event?.targets($0) ?? [] },
+                change: { rows in _ = event?.apply(to: &rows) })
+            hasOpened = true
+            let versions = Dictionary(uniqueKeysWithValues: (index ?? []).map { ($0.id, $0.version) })
+            let unchanged = Set(next.compactMap { versions[$0.id] == $0.version ? $0.id : nil })
+            cache = cache.filter { unchanged.contains($0.key) }
+            index = next
+            cachedQuery = nil
+            bytes = store.sizeOnDisk
+        } catch {
+            index = nil
+            cache.removeAll()
+            cachedQuery = nil
+            throw error
         }
-        committed = true
-        cached = records
-        return (records, store.sizeOnDisk)
     }
+
+    func page(_ query: HistoryQuery, limit: Int, retention: HistoryRetention) throws -> HistorySnapshot {
+        if index == nil { try perform(nil, retention: retention, reload: true) }
+        guard let all = index else { throw CocoaError(.fileReadUnknown) }
+        guard limit > 0 else {
+            cache.removeAll()
+            matches.removeAll()
+            cachedQuery = nil
+            return HistorySnapshot(index: all, rows: [], more: false, bytes: bytes)
+        }
+        if cachedQuery != query {
+            let candidates = all.filter { query.filter.includes($0.mode, $0.status) }.map(\.id)
+            matches = try store.matchingIDs(candidates, query: query.text)
+            cachedQuery = query
+        }
+        let ids = Array(matches.prefix(limit))
+        let wanted = Set(ids)
+        cache = cache.filter { wanted.contains($0.key) }
+        for row in try store.records(ids: ids.filter { cache[$0] == nil }) { cache[row.id] = row }
+        return HistorySnapshot(index: all, rows: ids.compactMap { cache[$0] },
+                               more: matches.count > ids.count, bytes: bytes)
+    }
+
+    func records(_ ids: [UUID]) throws -> [HistoryEntry] { try store.records(ids: ids) }
+    func matchingIDs(_ ids: [UUID], query: String) throws -> [UUID] { try store.matchingIDs(ids, query: query) }
 
     func retryRequest(_ entry: HistoryEntry, mode: DictationMode, settings: DictationSettings) throws -> ProviderRequest {
         try HistoryPipeline.retryRequest(for: entry, wav: store.wav(for: entry.id), mode: mode, settings: settings)
@@ -42,9 +97,10 @@ private actor HistoryWorker {
 
     func wav(_ id: UUID) throws -> Data { try store.wav(for: id) }
     func export(_ ids: [UUID], to folder: URL) throws {
-        let records = (cached ?? []).filter { ids.contains($0.id) }
-        guard !records.isEmpty, records.count == ids.count else { throw CocoaError(.fileNoSuchFile) }
-        try store.export(records, to: folder)
+        let requested = Set(ids)
+        let available = (index ?? []).filter { requested.contains($0.id) }.map(\.id)
+        guard !available.isEmpty, available.count == ids.count else { throw CocoaError(.fileNoSuchFile) }
+        try store.export(store.records(ids: available), to: folder)
     }
 }
 
@@ -53,6 +109,9 @@ private actor HistoryWorker {
     private let worker: HistoryWorker
     private var last: Task<Void, Never>?
     private var retries = [UUID: Task<Void, Never>]()
+    static let pageSize = HistorySummary.pageSize
+    private var query = HistoryQuery()
+    private var limit: Int
     private var revision = 0
     private var pending = 0
     private var termination: (() -> Void)?
@@ -62,6 +121,11 @@ private actor HistoryWorker {
     public init(model: PreferencesModel, store: LocalHistory = LocalHistory()) {
         self.model = model
         worker = HistoryWorker(store)
+        limit = model.page == .history ? Self.pageSize : 0
+        model.onBrowseHistory = { [weak self] query in self?.browse(query) }
+        model.onMoreHistory = { [weak self] in self?.more() }
+        model.historyRecords = { [worker] in try await worker.records($0) }
+        model.matchHistory = { [worker] in try await worker.matchingIDs($0, query: $1) }
         model.onDeleteHistory = { [weak self] id in
             self?.retries[id]?.cancel()
             self?.enqueue(.remove(id))
@@ -80,16 +144,41 @@ private actor HistoryWorker {
         if busy { termination = completion } else { completion() }
     }
 
+    private func browse(_ value: HistoryQuery?) {
+        if value == query && limit == Self.pageSize && !model.history.isEmpty { return }
+        query = value ?? HistoryQuery()
+        limit = value == nil ? 0 : Self.pageSize
+        revision += 1
+        model.history = []
+        model.hasMoreHistory = false
+        schedule(nil, readOnly: true)
+    }
+
+    private func more() {
+        guard model.hasMoreHistory, !model.loadingHistory else { return }
+        limit += Self.pageSize
+        schedule(nil, readOnly: true)
+    }
+
     public func enqueue(_ event: HistoryEvent? = nil) {
+        schedule(event, readOnly: false)
+    }
+
+    private func schedule(_ event: HistoryEvent?, readOnly: Bool) {
         let retention = model.settings.historyRetention
         if retention == .disabled {
             guard event == nil else { return }
             model.history = []
+            model.historyIndex = []
+            model.hasMoreHistory = false
             retries.values.forEach { $0.cancel() }
         }
-        if event == nil { revision += 1 }
+        if event == nil && !readOnly { revision += 1 }
         let current = revision
+        let request = query
+        let count = limit
         pending += 1
+        model.loadingHistory = true
         // Task creation alone has no FIFO guarantee. Serialize submissions behind writes.
         last = Task { [weak self, previous = last, worker] in
             await previous?.value
@@ -97,20 +186,29 @@ private actor HistoryWorker {
             defer {
                 pending -= 1
                 if pending == 0 {
+                    model.loadingHistory = false
                     last = nil
                     termination?()
                     termination = nil
                 }
             }
             do {
-                let (entries, bytes) = try await worker.perform(event, retention: retention)
+                if !readOnly {
+                    try await worker.perform(event, retention: retention, reload: event == nil)
+                }
                 guard current == revision else { return }
-                model.history = entries
-                model.storageBytes = bytes
+                let result = try await worker.page(request, limit: count, retention: retention)
+                guard current == revision else { return }
+                model.history = result.rows
+                model.hasMoreHistory = result.more
+                model.historyIndex = result.index
+                model.storageBytes = result.bytes
                 if event == nil { model.historyError = nil }
-                for (id, task) in retries where !entries.contains(where: { $0.id == id }) { task.cancel() }
+                for (id, task) in retries where !result.index.contains(where: { $0.id == id }) { task.cancel() }
                 scheduleExpiry()
             } catch {
+                guard current == revision else { return }
+                model.hasMoreHistory = false
                 model.historyError = model.settings.interfaceLanguage.text(
                     "历史记录读写失败。请检查磁盘空间和本机加密服务。", "History unavailable. Check storage and device encryption.")
             }
@@ -120,7 +218,7 @@ private actor HistoryWorker {
     private func scheduleExpiry() {
         expiryTask?.cancel()
         let seconds = model.settings.historyRetention.seconds
-        guard seconds.isFinite, seconds > 0, let oldest = model.history.last else { return }
+        guard seconds.isFinite, seconds > 0, let oldest = model.historyIndex.last else { return }
         let delay = max(1, oldest.date.timeIntervalSinceNow + seconds + 0.1)
         expiryTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
@@ -141,7 +239,7 @@ private actor HistoryWorker {
             do {
                 let request = try await worker.retryRequest(entry, mode: mode, settings: settings)
                 try Task.checkCancellation()
-                guard model.settings.historyRetention != .disabled, model.history.contains(where: { $0.id == id }) else { return }
+                guard model.settings.historyRetention != .disabled, model.historyIndex.contains(where: { $0.id == id }) else { return }
                 let log = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
                 log.notice("retry history id=\(id.uuidString, privacy: .public) provider=\(provider.id.rawValue, privacy: .public) duration=\(request.audio.duration) speech=\(request.audio.hasSpeech)")
                 let start = ProcessInfo.processInfo.systemUptime
@@ -154,13 +252,14 @@ private actor HistoryWorker {
                 } catch {
                     attempt = HistoryPipeline.attempt(request, provider: provider.id, error: error, language: l)
                 }
-                guard !Task.isCancelled, model.history.contains(where: { $0.id == id }) else { return }
+                guard !Task.isCancelled, model.historyIndex.contains(where: { $0.id == id }) else { return }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
                 log.notice("retry finished model=\(attempt.models.first ?? "-", privacy: .public) status=\(attempt.status.rawValue, privacy: .public) terms=\(attempt.vocabularySent ?? 0)/\(request.vocabulary.count) ms=\(elapsed)")
                 enqueue(.complete(id, attempt))
                 await last?.value
                 if !Task.isCancelled {
-                    guard model.history.contains(where: { row in row.id == id && row.attempts.contains(where: { $0.id == attempt.id }) }) else {
+                    let saved = try await worker.records([id])
+                    guard saved.first?.attempts.contains(where: { $0.id == attempt.id }) == true else {
                         model.notice = l.text("重试结果未保存，请检查记录和存储空间。", "Could not save retry. Check the record and available storage.")
                         return
                     }

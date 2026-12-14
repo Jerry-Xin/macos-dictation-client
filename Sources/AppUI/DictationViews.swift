@@ -29,6 +29,13 @@ import SwiftUI
     @Published public var loginEnabled = false
     @Published public var loginMessage: String?
     @Published public var history: [HistoryEntry] = []
+    @Published var historyIndex: [HistorySummary] = []
+    @Published var hasMoreHistory = false
+    @Published var loadingHistory = false
+    var onBrowseHistory: (HistoryQuery?) -> Void = { _ in }
+    var onMoreHistory: () -> Void = {}
+    var historyRecords: ([UUID]) async throws -> [HistoryEntry] = { _ in [] }
+    var matchHistory: ([UUID], String) async throws -> [UUID] = { _, _ in [] }
     @Published public var historyError: String?
     @Published public var page: WorkspacePage = .home
 

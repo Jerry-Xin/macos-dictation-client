@@ -9,13 +9,16 @@ struct HistoryRetentionPicker: View {
     @State private var pending: HistoryRetention?
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
     static func removed(_ history: [HistoryEntry], _ value: HistoryRetention, now: Date = Date()) -> Int {
-        history.filter { value == .disabled || now.timeIntervalSince($0.date) > value.seconds }.count
+        removedCount(history.map(HistorySummary.init), value, now: now)
+    }
+    static func removedCount(_ index: [HistorySummary], _ value: HistoryRetention, now: Date = Date()) -> Int {
+        index.filter { value == .disabled || now.timeIntervalSince($0.date) > value.seconds }.count
     }
     var body: some View {
         Menu {
             ForEach([HistoryRetention.days30, .days7, .day1, .forever, .disabled], id: \.self) { value in
                 Button {
-                    if Self.removed(model.history, value) > 0 { pending = value }
+                    if Self.removedCount(model.historyIndex, value) > 0 { pending = value }
                     else { model.settings.historyRetention = value }
                 } label: {
                     if model.settings.historyRetention == value {
@@ -39,14 +42,14 @@ struct HistoryRetentionPicker: View {
             Button(l.text("取消", "Cancel"), role: .cancel) {}
             Button(l.text("确认删除", "Delete"), role: .destructive) { model.settings.historyRetention = value }
         } message: { value in
-            let count = Self.removed(model.history, value)
+            let count = Self.removedCount(model.historyIndex, value)
             Text(l.text("将删除 \(count) 条历史及其录音和关联稿件。此操作无法撤销。",
                         "This permanently removes \(count) records, audio and associated drafts."))
         }
     }
 }
 
-enum HistoryFilter: CaseIterable {
+enum HistoryFilter: CaseIterable, Sendable {
     case all, speech, translate, rewrite, ask, failures
     func title(_ l: InterfaceLanguage) -> String {
         switch self {
@@ -61,17 +64,22 @@ enum HistoryFilter: CaseIterable {
     func matches(_ entry: HistoryEntry, query: String) -> Bool {
         if !query.isEmpty && !entry.text.localizedCaseInsensitiveContains(query) &&
             entry.submission?.text.localizedCaseInsensitiveContains(query) != true { return false }
+        return includes(entry.mode, entry.status)
+    }
+    func includes(_ mode: DictationMode, _ status: HistoryStatus) -> Bool {
         switch self {
         case .all: return true
-        case .speech: return [.verbatim, .dictate].contains(entry.mode)
-        case .translate: return entry.mode == .translate
-        case .rewrite: return entry.mode == .rewrite
-        case .ask: return entry.mode == .ask
-        case .failures: return [.empty, .failed, .silent].contains(entry.status)
+        case .speech: return [.verbatim, .dictate].contains(mode)
+        case .translate: return mode == .translate
+        case .rewrite: return mode == .rewrite
+        case .ask: return mode == .ask
+        case .failures: return [.empty, .failed, .silent].contains(status)
         }
     }
     func sections(_ entries: [HistoryEntry], query: String, calendar: Calendar = .current) -> [(day: Date, rows: [HistoryEntry])] {
-        let filtered = entries.filter { matches($0, query: query) }.sorted { $0.date > $1.date }
+        let filtered = entries.filter { matches($0, query: query) }.sorted {
+            $0.date == $1.date ? $0.id.uuidString > $1.id.uuidString : $0.date > $1.date
+        }
         let groups = Dictionary(grouping: filtered) { calendar.startOfDay(for: $0.date) }
         return groups.keys.sorted(by: >).map { ($0, groups[$0] ?? []) }
     }
@@ -220,7 +228,17 @@ struct HistoryPage: View {
             Button(l.text("取消", "Cancel"), role: .cancel) {}
             Button(l.text("删除转录", "Delete"), role: .destructive) { model.onDeleteHistory(item.id) }
         } message: { _ in Text(l.text("同时删除录音、重试版本与关联终稿。", "Also removes audio, retries and linked final text.")) }
-        .onDisappear { player.stop() }
+        .task(id: HistoryQuery(filter: filter, text: query)) {
+            if !query.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            model.onBrowseHistory(HistoryQuery(filter: filter, text: query))
+        }
+        .onDisappear {
+            player.stop()
+            model.onBrowseHistory(nil)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) {
             if PreferencesModel.closesWorkspace($0, owner: model.window) { player.stop() }
         }
@@ -231,25 +249,42 @@ struct HistoryPage: View {
 
     @ViewBuilder private var records: some View {
         let groups = filter.sections(model.history, query: query)
-        if groups.isEmpty {
+        if groups.isEmpty && model.loadingHistory {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if groups.isEmpty {
             ContentUnavailableView(model.settings.historyRetention == .disabled ? l.text("已关闭历史记录", "History is off") :
                 (query.isEmpty ? l.text("暂无记录", "No records yet") : l.text("没有匹配结果", "No results")),
                 systemImage: "clock.arrow.circlepath")
         } else {
+            // Keep days and rows in one lazy stack so appending to a long day
+            // does not shift the viewport or bring the next page into view.
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(groups, id: \.day) { section in
-                        Text(dayTitle(section.day)).font(.callout).foregroundStyle(HTTheme.muted).padding(.vertical, 13)
-                        LazyVStack(spacing: 0) {
-                            ForEach(section.rows) { entry in
-                                if section.rows.first?.id != entry.id { Divider().opacity(0.5) }
-                                HistoryLine(entry: entry, model: model, player: player,
-                                            details: { details = entry }, retry: { retry = entry }, remove: { removing = entry })
-                            }
-                        }.overlay(RoundedRectangle(cornerRadius: 11).stroke(HTTheme.line))
+                        Text(dayTitle(section.day)).font(.callout).foregroundStyle(HTTheme.muted)
+                            .padding(.vertical, 13)
+                        ForEach(section.rows) { entry in
+                            let top: CGFloat = section.rows.first?.id == entry.id ? 11 : 0
+                            let bottom: CGFloat = section.rows.last?.id == entry.id ? 11 : 0
+                            HistoryLine(entry: entry, model: model, player: player,
+                                        details: { details = entry }, retry: { retry = entry }, remove: { removing = entry })
+                                .overlay(UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                                               bottomTrailingRadius: bottom, topTrailingRadius: top)
+                                    .strokeBorder(HTTheme.line, lineWidth: 0.5).allowsHitTesting(false))
+                                .onAppear {
+                                    if entry.id == model.history.last?.id { model.onMoreHistory() }
+                                }
+                        }
+                    }
+                    if model.hasMoreHistory {
+                        Button(l.text("加载更多", "Load more"), action: model.onMoreHistory)
+                            .buttonStyle(.plain).foregroundStyle(HTTheme.accent)
+                            .disabled(model.loadingHistory)
+                            .frame(maxWidth: .infinity).padding(.vertical, 12)
                     }
                 }.padding(.horizontal, 1).padding(.bottom, 24)
             }
+            .id(HistoryQuery(filter: filter, text: query))
         }
     }
     private func dayTitle(_ day: Date) -> String {

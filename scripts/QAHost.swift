@@ -2,6 +2,7 @@
 // hardware recording, system hotkeys, writeback or network clients.
 import AppKit
 import AppUI
+import Combine
 import CryptoKit
 import DictationContracts
 import Foundation
@@ -116,6 +117,9 @@ private struct Fixtures {
         append(2 * 86_400, "两天前的模拟输入", b)
         append(8 * 86_400, "八天前的模拟输入", b)
         append(31 * 86_400, "三十一天前的模拟输入", a)
+        for i in 1...401 {
+            append(3 * 86_400 + Double(i), String(format: "分页样本 %03d", i), nil)
+        }
         let saved = try store.save(rows, retention: settings.historyRetention, audio: audio)
         guard saved.count == rows.count else { throw CocoaError(.fileWriteUnknown) }
         for (id, expected) in audio {
@@ -150,6 +154,7 @@ private final class QAHost: NSObject, NSApplicationDelegate {
     private let history: HistoryController
     private let settingsURL: URL
     private var window: NSWindow?
+    private var pageObservation: AnyCancellable?
     private var retention: HistoryRetention
 
     init(fixtures: Fixtures, settings: DictationSettings) {
@@ -207,7 +212,9 @@ private final class QAHost: NSObject, NSApplicationDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 805, height: 605),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
-        window.title = "HeyType QA · 隔离样本"
+        pageObservation = model.$history.map { $0.count }.removeDuplicates().sink { [weak window] count in
+            window?.title = "HeyType QA · 隔离样本 · 已载入 \(count) 条"
+        }
         window.titlebarAppearsTransparent = true
         window.contentMinSize = NSSize(width: 735, height: 530)
         window.isReleasedWhenClosed = false
@@ -250,10 +257,10 @@ private enum Runner {
         let settings = try files.loadOrSeed()
         if CommandLine.arguments.contains("--verify-fixtures") {
             let rows = try files.store.load(retention: settings.historyRetention)
-            guard settings.vocabulary.count == 24, rows.count == 16, rows.filter(\.hasAudio).count == 15,
+            guard settings.vocabulary.count == 24, rows.count == 417, rows.filter(\.hasAudio).count == 15,
                   rows.filter({ $0.submission?.entryIDs.count == 3 }).count == 3,
                   Set(rows.map(\.mode)).count == 5 else { throw CocoaError(.fileReadCorruptFile) }
-            print("Verified QA fixtures: 24 terms, 16 entries, 15 audio files, 5 modes. Data: " + files.folder.path)
+            print("Verified QA fixtures: 24 terms, 417 entries, 15 audio files, 5 modes. Data: " + files.folder.path)
             return
         }
         let app = NSApplication.shared

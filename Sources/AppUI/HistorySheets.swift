@@ -40,6 +40,7 @@ private func vocabularySummary(total: Int, used: Int, note: String?, language l:
 
 struct HistoryDetails: View {
     let id: UUID
+    @State private var combinedOriginal: String?
     @ObservedObject var model: PreferencesModel
     @ObservedObject var player: HistoryPlayer
     @Environment(\.dismiss) private var dismiss
@@ -69,6 +70,12 @@ struct HistoryDetails: View {
                             block(l.text("转录中间稿", "Transcription step"), transcript)
                         }
                         submission(e)
+                            .task(id: e.submission?.entryIDs) {
+                                combinedOriginal = nil
+                                guard let value = e.submission, value.original == nil, value.entryIDs.count > 1 else { return }
+                                let group = try? await model.historyRecords(value.entryIDs)
+                                if !Task.isCancelled { combinedOriginal = group?.map(\.text).joined() }
+                            }
                         Divider()
                         metadata(e)
                         if e.attempts.count > 1 {
@@ -99,9 +106,11 @@ struct HistoryDetails: View {
                 (value.action == "enter" ? l.text("回车提交", "Return") : l.text("发送", "Send"))
             let count = value.entryIDs.count
             let suffix = count > 1 ? l.text(" · 本次提交共 \(count) 段", " · \(count) recordings") : ""
-            let original = value.original ?? value.entryIDs.compactMap { id in model.history.first(where: { $0.id == id })?.text }.joined()
-            if count > 1 { block(l.text("合并原稿", "Combined original"), original) }
-            if let difference = HistoryPresentation.difference(original, value.text) {
+            let original = value.original ?? (count == 1 ? entry.text : combinedOriginal)
+            if count > 1, let original { block(l.text("合并原稿", "Combined original"), original) }
+            if original == nil {
+                block(l.text("最终使用", "Final text") + " · " + action + suffix, value.text)
+            } else if let original, let difference = HistoryPresentation.difference(original, value.text) {
                 block(l.text("最终使用", "Final text") + " · " + action + suffix, value.text)
                 Text(difference).foregroundStyle(HTTheme.accent).textSelection(.enabled)
                     .padding(10).background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 9))
@@ -246,6 +255,14 @@ struct HistoryExportView: View {
     @ObservedObject var model: PreferencesModel
     @Environment(\.dismiss) private var dismiss
     @State private var selected = Set<UUID>()
+    @State private var entries = [HistoryEntry]()
+    @State private var matches = [UUID]()
+    @State private var filtering = false
+    @State private var generation = UUID()
+    private struct Preview: Hashable {
+        let query: String
+        let versions: [UUID]
+    }
     @State private var query = ""
     @State private var working = false
     @State private var error: String?
@@ -258,9 +275,8 @@ struct HistoryExportView: View {
                         "Confirmed recordings are preselected. Exported WAV and JSONL files are unencrypted and do not expire. Review for sensitive text."))
                 .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
             TextField(l.text("筛选原文或终稿", "Filter by original or final text"), text: $query).textFieldStyle(.roundedBorder)
-            let entries = model.history.filter { HistoryFilter.all.matches($0, query: query) && $0.status != .processing }
             HStack {
-                Button(l.text("选中筛选结果", "Select matches")) { selected = Set(entries.map(\.id)) }
+                Button(l.text("选中筛选结果", "Select matches")) { selected = Set(matches) }.disabled(filtering)
                 Button(l.text("清空选择", "Deselect all")) { selected.removeAll() }
                 Spacer()
                 Text(l.text("已选 \(selected.count) 条", "\(selected.count) selected")).foregroundStyle(HTTheme.muted)
@@ -281,6 +297,11 @@ struct HistoryExportView: View {
                         }
                         Divider()
                     }
+                    if filtering {
+                        ProgressView().controlSize(.small)
+                    } else if entries.count < matches.count {
+                        ProgressView().controlSize(.small).task(id: entries.count) { await nextPage(generation) }
+                    }
                 }
             }
             if let error { Text(error).foregroundStyle(.red) }
@@ -292,10 +313,48 @@ struct HistoryExportView: View {
             }
         }
         .disabled(working).padding(22).frame(width: 540, height: 482)
-        .onAppear { selected = Set(model.history.filter(HistoryPresentation.selectedForExport).map(\.id)) }
-        .onChange(of: model.history.map(\.id)) { selected.formIntersection(model.history.map(\.id)) }
+        .onAppear {
+            selected = Set(model.historyIndex.filter {
+                $0.status == .success && $0.group != nil && $0.hasAudio
+            }.map(\.id))
+        }
+        .task(id: Preview(query: query, versions: model.historyIndex.map(\.version))) {
+            let token = UUID()
+            generation = token
+            filtering = true
+            matches = []
+            entries = []
+            error = nil
+            let ids = model.historyIndex.filter { $0.status != .processing }.map(\.id)
+            selected.formIntersection(ids)
+            defer { if token == generation { filtering = false } }
+            do {
+                if !query.isEmpty { try await Task.sleep(for: .milliseconds(200)) }
+                let results = try await model.matchHistory(ids, query)
+                guard !Task.isCancelled, token == generation else { return }
+                matches = results
+                await nextPage(token)
+            } catch {
+                if !Task.isCancelled && token == generation { self.error = l.text("查询失败。", "Search failed.") }
+            }
+        }
         .interactiveDismissDisabled(working)
     }
+    private func nextPage(_ token: UUID) async {
+        let first = entries.count
+        let ids = Array(matches.dropFirst(first).prefix(HistoryController.pageSize))
+        guard !ids.isEmpty else { return }
+        do {
+            let page = try await model.historyRecords(ids)
+            guard !Task.isCancelled, token == generation, first == entries.count else { return }
+            entries.append(contentsOf: page)
+        } catch {
+            guard !Task.isCancelled, token == generation else { return }
+            self.error = l.text("无法载入预览。", "Could not load the preview.")
+            matches = []
+        }
+    }
+
     private func export() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false

@@ -195,6 +195,7 @@ final class HistoryWorkflowTests: XCTestCase {
         }
         let store = LocalHistory(fileURL: root.appendingPathComponent("history.json"), device: device)
         let model = PreferencesModel(settings: .init())
+        model.page = .history
         let controller = HistoryController(model: model, store: store)
         var e = row(original, mode: .translate)
         e.append(.init(provider: .google, mode: .translate, language: "zh", target: "French", text: original))
