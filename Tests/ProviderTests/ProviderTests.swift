@@ -13,6 +13,58 @@ final class ProviderTests: XCTestCase {
         super.tearDown()
     }
 
+    private static var manyTerms: [String] {
+        (1...256).map { "测试词条-\($0)" } + ["Array<T>", "Demo \"Quoted\""]
+    }
+
+    func testHT13GoogleSendsCompleteVocabularyInOrder() async throws {
+        let session = makeSession { request in
+            let body = try Self.jsonBody(request)
+            let config = try XCTUnwrap(body["generation_config"] as? [String: [String: Any]])
+            XCTAssertEqual(config["transcription_config"]?["custom_vocabulary"] as? [String], Self.manyTerms)
+            return (200, Self.interactionText("Example"))
+        }
+        for mode in [DictationMode.dictate, .verbatim] {
+            let request = ProviderRequest(audio: audio, mode: mode, vocabulary: Self.manyTerms)
+            _ = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 2)
+    }
+
+    func testHT13OpenAIAudioSendsCompleteVocabularyAsReferenceData() async throws {
+        let session = makeSession { request in
+            let body = try Self.jsonBody(request)
+            let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+            let parts = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
+            let prompt = try XCTUnwrap(parts.first?["text"] as? String)
+            XCTAssertFalse(prompt.contains("Array<T>"))
+            let json = try XCTUnwrap(prompt.split(separator: "\n").first { $0.hasPrefix("{") })
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            XCTAssertEqual(fields["preferred_spellings"] as? [String], Self.manyTerms)
+            return (200, try Self.completionText("Example"))
+        }
+        let request = ProviderRequest(audio: audio, mode: .dictate, vocabulary: Self.manyTerms)
+        _ = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testHT13OpenAITranscriptionSendsEveryKeywordOnHistoryRetry() async throws {
+        let session = makeSession { request in
+            let body = String(decoding: try Self.body(request), as: UTF8.self)
+            let values = body.components(separatedBy: "name=\"keywords[]\"\r\n\r\n")
+                .dropFirst().map { $0.components(separatedBy: "\r\n")[0] }
+            XCTAssertEqual(values, Self.manyTerms)
+            return (200, #"{"text":"Example"}"#)
+        }
+        var settings = DictationSettings()
+        settings.vocabulary = Self.manyTerms
+        let entry = HistoryEntry(mode: .verbatim, provider: .openAI, appName: nil, text: "Before",
+                                 audioDuration: audio.duration, hasAudio: true)
+        let request = try HistoryPipeline.retryRequest(for: entry, wav: audio.wav, mode: .verbatim, settings: settings)
+        _ = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
     func testGoogleSmartInteractionsRequest() async throws {
         let session = makeSession { request in
             let body = try Self.jsonBody(request)

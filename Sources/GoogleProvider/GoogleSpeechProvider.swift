@@ -37,7 +37,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
             throw DictationError.invalidRequest
         }
 
-        let vocabulary = Self.vocabulary(from: request.vocabulary)
+        let vocabulary = request.vocabulary.compactMap(DictionaryVocabulary.term)
         request.trace.record(Self.transcriptionModel)
         let transcript = try await transcribe(
             request.audio.wav,
@@ -212,13 +212,6 @@ public struct GoogleSpeechProvider: SpeechProvider {
         guard text.count <= 32_000 else { throw DictationError.invalidResponse }
         guard !text.isEmpty else { throw DictationError.noTranscript }
         return text
-    }
-
-    private static func vocabulary(from words: [String]) -> [String] {
-        Array(words.lazy
-            .map { String($0.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0.rangeOfCharacter(from: .controlCharacters) == nil }
-            .prefix(64))
     }
 
     private static func languageTag(_ value: String?) -> String? {

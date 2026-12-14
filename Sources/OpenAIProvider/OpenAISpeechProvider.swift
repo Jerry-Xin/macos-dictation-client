@@ -26,7 +26,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
             throw DictationError.invalidRequest
         }
 
-        let vocabulary = Self.vocabulary(from: request.vocabulary)
+        let vocabulary = request.vocabulary.compactMap(DictionaryVocabulary.term)
         if request.mode == .verbatim {
             request.trace.record(Self.transcriptionModel)
             return try await transcribe(
@@ -102,10 +102,14 @@ public struct OpenAISpeechProvider: SpeechProvider {
             contextSection = ""
         } else {
             let metadata = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+            // Preserve literal terms such as Array<T> without embedding raw token delimiters.
+            let reference = String(decoding: metadata, as: UTF8.self)
+                .replacingOccurrences(of: "<", with: #"\u003C"#)
+                .replacingOccurrences(of: ">", with: #"\u003E"#)
             contextSection = """
 
             Optional reference data, separate from the recording:
-            \(String(decoding: metadata, as: UTF8.self))
+            \(reference)
             """
         }
         let prompt = """
@@ -269,16 +273,6 @@ public struct OpenAISpeechProvider: SpeechProvider {
               !fields.isEmpty else { return false }
         let matchingFields = context.filter { fields.keys.contains($0.key) }
         return NSDictionary(dictionary: matchingFields).isEqual(to: fields)
-    }
-
-    private static func vocabulary(from words: [String]) -> [String] {
-        Array(words.lazy
-            .map { String($0.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter {
-                !$0.isEmpty && !$0.contains("<") && !$0.contains(">") &&
-                $0.rangeOfCharacter(from: .controlCharacters) == nil
-            }
-            .prefix(64))
     }
 
     private static func transcriptionLanguage(_ value: String?) -> String? {

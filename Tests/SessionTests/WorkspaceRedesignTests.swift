@@ -45,7 +45,7 @@ final class WorkspaceRedesignTests: XCTestCase {
         XCTAssertEqual(settings, expected)
     }
 
-    func testHT13CCSVOriginsDeduplicationCapacityAndQuotedRoundTrip() throws {
+    func testHT13CCSVOriginsDeduplicationAndQuotedRoundTripBeyond64() throws {
         var settings = DictationSettings()
         let raw = ["Alpha", "ALPHA", "  ", "Pine, Inc.", #"A "quoted" term"#, String(repeating: "X", count: 97)]
         let parsed = try DictionaryCSV.decode(DictionaryCSV.encode(raw))
@@ -53,11 +53,20 @@ final class WorkspaceRedesignTests: XCTestCase {
         XCTAssertEqual(WordFilter.manual.terms(settings, query: ""), ["Alpha", "Pine, Inc.", #"A "quoted" term"#])
         do { _ = try DictionaryCSV.decode(Data("word\n\"unfinished".utf8)); XCTFail("Malformed CSV") }
         catch DictionaryCSV.ImportError.malformedCSV {}
-        XCTAssertEqual(TermEditor.merge((1...70).map { "样词\($0)" }, in: &settings), 61)
-        do { try TermEditor.save("Extra", in: &settings); XCTFail("Dictionary full") }
-        catch TermEditor.Issue.full {}
+        let imported = (1...1000).map { "样词\($0)" }
+        let words = try DictionaryCSV.decode(DictionaryCSV.encode(imported + ["Alpha", "样词1000"]))
+        XCTAssertEqual(TermEditor.merge(words, in: &settings), 1000)
+        try TermEditor.save("Extra", in: &settings)
         try TermEditor.save("ALPHA", replacing: "Alpha", in: &settings)
-        XCTAssertEqual(settings.vocabulary.count, 64)
+        XCTAssertEqual(settings.vocabulary.count, 1004)
+        XCTAssertEqual(settings.vocabulary.last, "Extra")
+        XCTAssertEqual(settings.termSources["样词1000"], "manual")
+        let removed = try XCTUnwrap(TermEditor.remove("样词65", in: &settings))
+        try removed.restore(&settings)
+        let saved = try JSONEncoder().encode(settings)
+        let reloaded = try JSONDecoder().decode(DictationSettings.self, from: saved)
+        XCTAssertEqual(reloaded, settings)
+        XCTAssertEqual(WordFilter.manual.terms(reloaded, query: "样词").count, 1000)
         XCTAssertEqual(settings.termSources["ALPHA"], "manual")
         XCTAssertNil(settings.termSources["Alpha"])
         XCTAssertEqual(try DictionaryCSV.decode(DictionaryCSV.encode(settings.vocabulary)), settings.vocabulary)

@@ -33,13 +33,12 @@ enum WordFilter: String, CaseIterable {
 /// Mutate a settings snapshot, then publish it once so spellings and sources stay consistent.
 enum TermEditor {
     enum Issue: Error {
-        case invalid, duplicate, full, stale
+        case invalid, duplicate, stale
 
         func message(_ language: InterfaceLanguage) -> String {
             switch self {
             case .invalid: language.text("请输入 1 到 96 个字符的词条。", "Enter a term with 1 to 96 characters.")
             case .duplicate: language.text("这个词条已存在。", "This term is already in your dictionary.")
-            case .full: language.text("词典已达 \(DictionaryVocabulary.maxTerms) 条上限。", "The dictionary is limited to \(DictionaryVocabulary.maxTerms) terms.")
             case .stale: language.text("这个词条已改变，请重新选择。", "This term changed. Please select it again.")
             }
         }
@@ -71,7 +70,6 @@ enum TermEditor {
             let source = settings.termSources.removeValue(forKey: old)
             settings.termSources[term] = source
         } else {
-            guard settings.vocabulary.count < DictionaryVocabulary.maxTerms else { throw Issue.full }
             settings.vocabulary.append(term)
             settings.termSources[term] = WordFilter.manual.rawValue
         }
@@ -87,7 +85,6 @@ enum TermEditor {
         var seen = Set(settings.vocabulary.compactMap(DictionaryVocabulary.term).map(DictionaryVocabulary.matchKey))
         let start = settings.vocabulary.count
         for raw in words {
-            guard settings.vocabulary.count < DictionaryVocabulary.maxTerms else { break }
             guard let term = DictionaryVocabulary.term(raw), seen.insert(DictionaryVocabulary.matchKey(term)).inserted else { continue }
             settings.vocabulary.append(term)
             settings.termSources[term] = WordFilter.manual.rawValue
@@ -117,7 +114,7 @@ enum TermEditor {
             HStack(spacing: 12) {
                 Text(l.text("词典", "Dictionary"))
                     .font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
-                Text("\(terms.count) / \(DictionaryVocabulary.maxTerms)")
+                Text(l.text("\(terms.count) 个词条", terms.count == 1 ? "1 term" : "\(terms.count) terms"))
                     .font(.system(size: 12)).monospacedDigit().foregroundStyle(HTTheme.muted)
                 Spacer()
                 Button { editing = nil; model.addingTerm = true } label: {
@@ -388,8 +385,8 @@ private struct TermCell: View {
             let added = TermEditor.merge(imported, in: &settings)
             let skipped = imported.count - added
             if added > 0 { model.settings = settings }
-            onSaved(l.text("已导入 \(added) 条，跳过 \(skipped) 条重复、无效或超出上限的词条。",
-                           "Imported \(added) terms. Skipped \(skipped) duplicate, invalid, or over-limit terms."))
+            onSaved(l.text("已导入 \(added) 条，跳过 \(skipped) 条重复或无效的词条。",
+                           "Imported \(added) terms. Skipped \(skipped) duplicate or invalid terms."))
         } catch {
             if (error as NSError).code == NSUserCancelledError { return }
             switch error {

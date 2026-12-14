@@ -174,9 +174,19 @@ final class CorrectionLearnerTests: XCTestCase {
         XCTAssertEqual(terms, ["Octo", "Claude"])
         added.undo(in: &terms)
         XCTAssertEqual(terms, ["Octo"])
-        var full = (0..<DictionaryVocabulary.maxTerms).map { "word" + String($0) }
-        XCTAssertNil(VocabularyChange.apply("More", to: &full))
-        XCTAssertNotNil(VocabularyChange.apply("WORD1", to: &full))
+    }
+
+    func testHT13AutomaticLearningAndUndoPast64Terms() throws {
+        var words = (0..<64).map { "word" + String($0) }
+        let before = words
+        let learned = try XCTUnwrap(VocabularyChange.apply("More", to: &words))
+        XCTAssertEqual(words, before + ["More"])
+        XCTAssertNil(VocabularyChange.apply("More", to: &words))
+        let capitalized = try XCTUnwrap(VocabularyChange.apply("WORD1", to: &words))
+        XCTAssertEqual(words[1], "WORD1")
+        capitalized.undo(in: &words)
+        learned.undo(in: &words)
+        XCTAssertEqual(words, before)
     }
 
     func testCancellationSkipsCredentialAndResult() async {

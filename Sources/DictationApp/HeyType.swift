@@ -260,7 +260,7 @@ import SwiftUI
     private func addLearnedTerm(_ term: String, id: String, ids: [UUID]) -> Bool {
         var vocabulary = preferences.settings.vocabulary
         guard let change = VocabularyChange.apply(term, to: &vocabulary) else {
-            dictionaryLogger.notice("correction skipped: duplicate or full anchor=\(id, privacy: .public)")
+            dictionaryLogger.notice("correction skipped: duplicate anchor=\(id, privacy: .public)")
             return false
         }
         var settings = preferences.settings

@@ -136,7 +136,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         }
         vocabulary = try data.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
         termSources = try data.decodeIfPresent([String: String].self, forKey: .termSources) ?? [:]
-        termSources = termSources.filter { vocabulary.contains($0.key) && ["auto", "manual"].contains($0.value) }
+        let savedTerms = Set(vocabulary)
+        termSources = termSources.filter { savedTerms.contains($0.key) && ["auto", "manual"].contains($0.value) }
         observationSeconds = try data.decodeIfPresent(Int.self, forKey: .observationSeconds) == 45 ? 45 : 60
         saveFinalText = try data.decodeIfPresent(Bool.self, forKey: .saveFinalText) ?? saveFinalText
         correction = (try? data.decode(CorrectionSettings.self, forKey: .correction)) ?? correction

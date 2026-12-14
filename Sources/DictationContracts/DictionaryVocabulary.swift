@@ -1,8 +1,6 @@
 import Foundation
 
 public enum DictionaryVocabulary {
-    public static let maxTerms = 64
-
     public static func term(_ raw: String) -> String? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.count <= 96,
@@ -29,7 +27,6 @@ public struct VocabularyChange: Sendable {
             terms[index] = term
             return Self(term: term, previous: previous)
         }
-        guard terms.count < DictionaryVocabulary.maxTerms else { return nil }
         terms.append(term)
         return Self(term: term, previous: nil)
     }
