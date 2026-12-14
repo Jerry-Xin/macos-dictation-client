@@ -2,223 +2,407 @@ import DictationContracts
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum WordFilter: String, CaseIterable {
+    case all, auto, manual
+
+    func title(_ language: InterfaceLanguage) -> String {
+        switch self {
+        case .all: language.text("全部", "All")
+        case .auto: language.text("自动添加", "Automatic")
+        case .manual: language.text("手动添加", "Manual")
+        }
+    }
+
+    var symbol: String? {
+        switch self {
+        case .all: nil
+        case .auto: "sparkle"
+        case .manual: "pencil"
+        }
+    }
+
+    func terms(_ settings: DictationSettings, query: String) -> [String] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return settings.vocabulary.filter {
+            (self == .all || settings.termSources[$0] == rawValue) &&
+                (search.isEmpty || $0.localizedCaseInsensitiveContains(search))
+        }
+    }
+}
+
+/// Mutate a settings snapshot, then publish it once so spellings and sources stay consistent.
+enum TermEditor {
+    enum Issue: Error {
+        case invalid, duplicate, full, stale
+
+        func message(_ language: InterfaceLanguage) -> String {
+            switch self {
+            case .invalid: language.text("请输入 1 到 96 个字符的词条。", "Enter a term with 1 to 96 characters.")
+            case .duplicate: language.text("这个词条已存在。", "This term is already in your dictionary.")
+            case .full: language.text("词典已达 \(DictionaryVocabulary.maxTerms) 条上限。", "The dictionary is limited to \(DictionaryVocabulary.maxTerms) terms.")
+            case .stale: language.text("这个词条已改变，请重新选择。", "This term changed. Please select it again.")
+            }
+        }
+    }
+
+    struct Removal {
+        let term: String
+        let origin: String?
+        let index: Int
+
+        func restore(_ settings: inout DictationSettings) throws {
+            try TermEditor.save(term, in: &settings)
+            settings.vocabulary.removeLast()
+            settings.vocabulary.insert(term, at: min(index, settings.vocabulary.count))
+            settings.termSources[term] = origin
+        }
+    }
+
+    static func save(_ raw: String, replacing old: String? = nil, in settings: inout DictationSettings) throws {
+        guard let term = DictionaryVocabulary.term(raw) else { throw Issue.invalid }
+        let key = DictionaryVocabulary.matchKey(term)
+        guard !settings.vocabulary.contains(where: {
+            $0 != old && DictionaryVocabulary.term($0).map(DictionaryVocabulary.matchKey) == key
+        }) else { throw Issue.duplicate }
+
+        if let old {
+            guard let index = settings.vocabulary.firstIndex(of: old) else { throw Issue.stale }
+            settings.vocabulary[index] = term
+            let source = settings.termSources.removeValue(forKey: old)
+            settings.termSources[term] = source
+        } else {
+            guard settings.vocabulary.count < DictionaryVocabulary.maxTerms else { throw Issue.full }
+            settings.vocabulary.append(term)
+            settings.termSources[term] = WordFilter.manual.rawValue
+        }
+    }
+
+    static func remove(_ term: String, in settings: inout DictationSettings) -> Removal? {
+        guard let index = settings.vocabulary.firstIndex(of: term) else { return nil }
+        settings.vocabulary.remove(at: index)
+        return Removal(term: term, origin: settings.termSources.removeValue(forKey: term), index: index)
+    }
+
+    static func merge(_ words: [String], in settings: inout DictationSettings) -> Int {
+        var seen = Set(settings.vocabulary.compactMap(DictionaryVocabulary.term).map(DictionaryVocabulary.matchKey))
+        let start = settings.vocabulary.count
+        for raw in words {
+            guard settings.vocabulary.count < DictionaryVocabulary.maxTerms else { break }
+            guard let term = DictionaryVocabulary.term(raw), seen.insert(DictionaryVocabulary.matchKey(term)).inserted else { continue }
+            settings.vocabulary.append(term)
+            settings.termSources[term] = WordFilter.manual.rawValue
+        }
+        return settings.vocabulary.count - start
+    }
+}
+
 @MainActor struct DictionaryView: View {
     @ObservedObject var model: PreferencesModel
-    private var language: InterfaceLanguage { model.settings.interfaceLanguage }
-    private var terms: [String] {
-        get { model.settings.vocabulary }
-        nonmutating set { model.settings.vocabulary = newValue }
-    }
-    @State private var draft = ""
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+    private var terms: [String] { model.settings.vocabulary }
     @State private var query = ""
+    @State private var filter: WordFilter = .all
+    @State private var editing: String?
     @State private var feedback: Feedback?
-    @State private var importing = false
     @State private var exporting = false
     @State private var exportDocument: DictionaryDocument?
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text(language.text(
-                    "保存人名、产品名和专业术语，帮助听写识别这些词。",
-                    "Save names, product names, and technical terms to improve recognition."
-                ))
-                .foregroundStyle(.secondary)
-                CorrectionSettingsView(model: model)
-                editor
-                toolbar
-                termList
-            }
-            .frame(maxWidth: 760)
-            .padding(28)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-        }
-        .fileImporter(
-            isPresented: $importing,
-            allowedContentTypes: [.commaSeparatedText, .plainText],
-            onCompletion: importTerms
-        )
-        .fileExporter(
-            isPresented: $exporting,
-            document: exportDocument,
-            contentType: .commaSeparatedText,
-            defaultFilename: "HeyType Dictionary",
-            onCompletion: finishExport
-        )
+    static func columnCount(width: CGFloat) -> Int {
+        width >= 740 ? 4 : width >= 520 ? 3 : 2
     }
 
-    private var editor: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(language.text("添加词条", "Add a term"))
-                .font(.headline)
-            HStack(spacing: 10) {
-                BorderedEntry(prompt: language.text("例如 PostgreSQL", "For example, PostgreSQL"), text: $draft)
-                    .onSubmit(addTerm)
-                Button(action: addTerm) {
-                    Label(language.text("添加", "Add"), systemImage: "plus")
+    var body: some View {
+        let matches = filter.terms(model.settings, query: query)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Text(l.text("词典", "Dictionary"))
+                    .font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
+                Text("\(terms.count) / \(DictionaryVocabulary.maxTerms)")
+                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(HTTheme.muted)
+                Spacer()
+                Button { editing = nil; model.addingTerm = true } label: {
+                    Label(l.text("新词", "New word"), systemImage: "plus")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .buttonStyle(HTButtonStyle(primary: true))
+                .keyboardShortcut("n", modifiers: .command)
             }
+            toolbar
+            if matches.isEmpty {
+                ContentUnavailableView(
+                    terms.isEmpty ? l.text("还没有词条", "No words yet") : l.text("没有匹配的词条", "No matches"),
+                    systemImage: terms.isEmpty ? "book.closed" : "magnifyingglass",
+                    description: Text(terms.isEmpty
+                        ? l.text("点击「新词」添加常用人名和术语，或导入 CSV。", "Use New word to add names and terms or import a CSV file.")
+                        : l.text("试试其他搜索词或筛选条件。", "Try another search or filter."))
+                )
+            } else {
+                GeometryReader { geometry in
+                    let columns = Self.columnCount(width: geometry.size.width)
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: columns), spacing: 10) {
+                            ForEach(matches, id: \.self) { term in
+                                TermCell(term: term, language: l, source: model.settings.termSources[term],
+                                         onEdit: { editing = term; model.addingTerm = true },
+                                         onRemove: { remove(term) })
+                            }
+                        }
+                        .padding(.bottom, feedback == nil ? 8 : 58)
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .overlay(alignment: .bottom) {
             if let feedback {
-                Text(feedback.message)
-                    .font(.footnote)
-                    .foregroundStyle(feedback.isError ? Color.red : Color.secondary)
+                HStack(spacing: 12) {
+                    Text(feedback.message).lineLimit(2)
+                    if let removal = feedback.removal {
+                        Button(l.text("撤销", "Undo")) { restore(removal) }
+                            .buttonStyle(HTButtonStyle())
+                    }
+                    Button { self.feedback = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(l.text("关闭", "Close"))
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HTTheme.paper)
+                .padding(.vertical, 9).padding(.horizontal, 15)
+                .background(HTTheme.ink, in: RoundedRectangle(cornerRadius: 12))
+                .padding(16)
+                .task(id: feedback.id) {
+                    do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                    if self.feedback?.id == feedback.id { self.feedback = nil }
+                }
+            }
+        }
+        .sheet(isPresented: $model.addingTerm, onDismiss: { editing = nil }) {
+            TermSheet(model: model, original: editing) { imported in
+                if editing == nil { query = ""; filter = .all }
+                feedback = imported.map { Feedback(message: $0) }
+                model.addingTerm = false
+            }
+        }
+        .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .commaSeparatedText,
+                      defaultFilename: "HeyType Dictionary") { result in
+            exportDocument = nil
+            switch result {
+            case .success:
+                feedback = Feedback(message: l.text("已导出词典。", "Dictionary exported."))
+            case .failure(let error):
+                if (error as NSError).code == NSUserCancelledError { return }
+                feedback = Feedback(message: l.text("无法保存词典文件。", "The dictionary file could not be saved."))
             }
         }
     }
 
     private var toolbar: some View {
-        HStack(spacing: 8) {
-            BorderedEntry(prompt: language.text("搜索词条", "Search terms"), text: $query, symbol: "magnifyingglass")
-            Button {
-                importing = true
-            } label: {
-                Label(language.text("导入 CSV", "Import CSV"), systemImage: "square.and.arrow.down")
-            }
-            Button {
-                exportDocument = DictionaryDocument(data: DictionaryCSV.encode(terms))
-                exporting = true
-            } label: {
-                Label(language.text("导出 CSV", "Export CSV"), systemImage: "square.and.arrow.up")
-            }
-            .disabled(terms.isEmpty)
-        }
-    }
-
-    private var termList: some View {
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = terms.enumerated().filter { search.isEmpty || $0.element.localizedCaseInsensitiveContains(search) }
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(language.text("词条", "Terms")).font(.headline)
-                Spacer()
-                Text("\(matches.count) / \(DictionaryVocabulary.maxTerms)")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(language.text(
-                        "\(matches.count) 个结果，上限 \(DictionaryVocabulary.maxTerms)",
-                        "\(matches.count) results, limit \(DictionaryVocabulary.maxTerms)"
-                    ))
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            Divider()
-            if matches.isEmpty {
-                Text(search.isEmpty
-                     ? language.text("还没有词条。添加或导入词条后会显示在这里。", "Added or imported terms appear here.")
-                     : language.text("没有匹配的词条。", "No matching terms."))
-                    .foregroundStyle(.secondary)
-                    .padding(16)
-            } else {
-                ForEach(matches, id: \.offset) { match in
-                    HStack {
-                        Text(match.element)
-                            .lineLimit(2)
-                        Spacer(minLength: 12)
-                        Button(role: .destructive) {
-                            if terms.indices.contains(match.offset), terms[match.offset] == match.element {
-                                terms.remove(at: match.offset)
-                                feedback = nil
+        HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                ForEach(WordFilter.allCases, id: \.self) { item in
+                    Button { filter = item } label: {
+                        HStack(spacing: 4) {
+                            if let symbol = item.symbol {
+                                Image(systemName: symbol)
+                                    .foregroundStyle(item == .auto ? HTTheme.accent : HTTheme.muted)
                             }
-                        } label: {
-                            Image(systemName: "trash")
+                            Text(item.title(l))
                         }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(.secondary)
-                        .help(language.text("删除词条", "Delete term"))
-                        .accessibilityLabel(language.text("删除 \(match.element)", "Delete \(match.element)"))
+                        .font(.system(size: 13, weight: filter == item ? .medium : .regular))
+                        .foregroundStyle(filter == item ? HTTheme.ink : HTTheme.muted)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(HTTheme.paper.opacity(filter == item ? 1 : 0), in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    if match.offset != matches.last?.offset { Divider().padding(.leading, 16) }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(filter == item ? .isSelected : [])
                 }
             }
+            .fixedSize()
+            .padding(3)
+            .background(HTTheme.rail, in: Capsule())
+            Spacer(minLength: 0)
+            BorderedEntry(prompt: l.text("搜索词条", "Search words"), text: $query, symbol: "magnifyingglass")
+                .frame(maxWidth: 180)
+            Menu {
+                Button(l.text("导出 CSV", "Export CSV")) {
+                    exportDocument = DictionaryDocument(data: DictionaryCSV.encode(terms))
+                    exporting = true
+                }
+                .disabled(terms.isEmpty)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .frame(width: 30, height: 30)
+                    .background(HTTheme.rail, in: Circle())
+            }
+            .menuIndicator(.hidden)
+            .menuStyle(.borderlessButton)
+            .frame(width: 31)
+            .accessibilityLabel(l.text("更多操作", "More actions"))
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.separator) }
     }
 
-    private func addTerm() {
-        guard let term = DictionaryVocabulary.term(draft) else {
-            feedback = .init(
-                message: language.text("请输入 1 到 96 个字符的词条。", "Enter a term with 1 to 96 characters."),
-                isError: true
-            )
-            return
+    private struct Feedback {
+        let id = UUID()
+        let message: String
+        var removal: TermEditor.Removal?
+    }
+
+    private func remove(_ term: String) {
+        var settings = model.settings
+        guard let removal = TermEditor.remove(term, in: &settings) else { return }
+        model.settings = settings
+        feedback = Feedback(message: l.text("已删除“\(term)”", "Removed “\(term)”"), removal: removal)
+    }
+
+    private func restore(_ removal: TermEditor.Removal) {
+        var settings = model.settings
+        do {
+            try removal.restore(&settings)
+            model.settings = settings
+            feedback = nil
+        } catch {
+            feedback = Feedback(message: (error as? TermEditor.Issue)?.message(l) ?? error.localizedDescription)
         }
-        let key = DictionaryVocabulary.matchKey(term)
-        guard !terms.contains(where: { DictionaryVocabulary.term($0).map(DictionaryVocabulary.matchKey) == key }) else {
-            feedback = .init(message: language.text("这个词条已存在。", "This term is already in your dictionary."), isError: true)
-            return
+    }
+}
+
+private struct TermCell: View {
+    let term: String
+    let language: InterfaceLanguage
+    let source: String?
+    let onEdit: () -> Void
+    let onRemove: () -> Void
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let origin = source.flatMap(WordFilter.init(rawValue:))
+        HStack(spacing: 2) {
+            Button(action: onEdit) {
+                HStack(spacing: 8) {
+                    if let symbol = origin?.symbol {
+                        Image(systemName: symbol)
+                            .font(.system(size: 12))
+                            .foregroundStyle(origin == .auto ? HTTheme.accent : HTTheme.muted)
+                    }
+                    Text(term).font(.system(size: 14)).lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 38)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focused($focused)
+            .help(term)
+            .accessibilityLabel(term)
+            .accessibilityValue(origin?.title(language) ?? "")
+            .accessibilityAction(named: language.text("删除", "Delete"), onRemove)
+            if hovered || focused {
+                Button(action: onRemove) {
+                    Image(systemName: "trash")
+                        .frame(width: 23, height: 28)
+                        .foregroundStyle(HTTheme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(language.text("删除 \(term)", "Delete \(term)"))
+            }
         }
-        guard terms.count < DictionaryVocabulary.maxTerms else {
-            feedback = .init(
-                message: language.text("词典已达 \(DictionaryVocabulary.maxTerms) 条上限。", "The dictionary is limited to \(DictionaryVocabulary.maxTerms) terms."),
-                isError: true
-            )
-            return
+        .padding(.horizontal, 11)
+        .background(hovered ? HTTheme.rail : HTTheme.paper, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).strokeBorder(focused ? HTTheme.accent : HTTheme.line)
+                .allowsHitTesting(false)
         }
-        terms.append(term)
-        draft = ""
-        query = ""
-        feedback = nil
+        .onHover { hovered = $0 }
+        .contextMenu {
+            Button(language.text("编辑", "Edit"), action: onEdit)
+            Button(language.text("删除", "Delete"), role: .destructive, action: onRemove)
+        }
+    }
+}
+
+@MainActor private struct TermSheet: View {
+    @ObservedObject var model: PreferencesModel
+    let original: String?
+    let onSaved: (String?) -> Void
+    @State private var draft = ""
+    @State private var issue: String?
+    @State private var importing = false
+    @FocusState private var focused: Bool
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(original == nil ? l.text("添加到词典", "Add to dictionary") : l.text("编辑词条", "Edit word"))
+                .font(.system(size: 21, weight: .semibold))
+            TextField(l.text("输入新词", "Enter a word"), text: $draft)
+                .font(.system(size: 15)).textFieldStyle(.plain)
+                .focused($focused)
+                .padding(11)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? HTTheme.accent : HTTheme.line, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+                .onChange(of: draft) { issue = nil }
+                .onSubmit(save)
+            if let issue { Text(issue).foregroundStyle(.red) }
+            HStack {
+                if original == nil {
+                    Button(l.text("导入 CSV", "Import CSV")) { importing = true }
+                        .buttonStyle(.plain).foregroundStyle(HTTheme.accent)
+                }
+                Spacer()
+                Button(l.text("取消", "Cancel")) { model.addingTerm = false }
+                    .buttonStyle(HTButtonStyle()).keyboardShortcut(.cancelAction)
+                Button(original == nil ? l.text("添加", "Add") : l.text("保存", "Save"), action: save)
+                    .buttonStyle(HTButtonStyle(primary: true))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 405)
+        .background(HTTheme.paper)
+        .onAppear { draft = original ?? ""; focused = true }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.commaSeparatedText, .plainText],
+                      onCompletion: importTerms)
+    }
+
+    private func save() {
+        var settings = model.settings
+        do {
+            try TermEditor.save(draft, replacing: original, in: &settings)
+            model.settings = settings
+            onSaved(nil)
+        } catch {
+            issue = (error as? TermEditor.Issue)?.message(l) ?? error.localizedDescription
+        }
     }
 
     private func importTerms(_ result: Result<URL, any Error>) {
         do {
             let imported = try DictionaryCSV.read(result.get())
-            var seen = Set(terms.compactMap(DictionaryVocabulary.term).map(DictionaryVocabulary.matchKey))
-            var updated = terms
-            for raw in imported {
-                guard updated.count < DictionaryVocabulary.maxTerms else { break }
-                guard let term = DictionaryVocabulary.term(raw), seen.insert(DictionaryVocabulary.matchKey(term)).inserted else { continue }
-                updated.append(term)
-            }
-            let added = updated.count - terms.count
-            if added > 0 {
-                terms = updated
-                query = ""
-            }
+            var settings = model.settings
+            let added = TermEditor.merge(imported, in: &settings)
             let skipped = imported.count - added
-            let message = language.text(
-                "已导入 \(added) 条，跳过 \(skipped) 条重复、无效或超出上限的词条。",
-                "Imported \(added) terms. Skipped \(skipped) duplicate, invalid, or over-limit terms."
-            )
-            feedback = .init(message: message, isError: false)
+            if added > 0 { model.settings = settings }
+            onSaved(l.text("已导入 \(added) 条，跳过 \(skipped) 条重复、无效或超出上限的词条。",
+                           "Imported \(added) terms. Skipped \(skipped) duplicate, invalid, or over-limit terms."))
         } catch {
             if (error as NSError).code == NSUserCancelledError { return }
-            let message: String
             switch error {
             case DictionaryCSV.ImportError.fileTooLarge:
-                message = language.text("请选择小于 1 MB 的 CSV 文件。", "Choose a CSV file under 1 MB.")
+                issue = l.text("请选择小于 1 MB 的 CSV 文件。", "Choose a CSV file under 1 MB.")
             case DictionaryCSV.ImportError.invalidEncoding:
-                message = language.text("请使用 UTF-8 或带字节顺序标记的 UTF-16 文件。", "Use UTF-8 or UTF-16 with a byte-order mark.")
+                issue = l.text("请使用 UTF-8 或带字节顺序标记的 UTF-16 文件。", "Use UTF-8 or UTF-16 with a byte-order mark.")
             case DictionaryCSV.ImportError.malformedCSV:
-                message = language.text("CSV 中的引号格式有误。", "The CSV has a quoting error.")
+                issue = l.text("CSV 中的引号格式有误。", "The CSV has a quoting error.")
             default:
-                message = language.text("无法读取所选文件。", "The selected file could not be read.")
+                issue = l.text("无法读取所选文件。", "The selected file could not be read.")
             }
-            feedback = .init(message: message, isError: true)
         }
-    }
-
-    private func finishExport(_ result: Result<URL, any Error>) {
-        exportDocument = nil
-        switch result {
-        case .success:
-            feedback = .init(message: language.text("已导出词典。", "Dictionary exported."), isError: false)
-        case .failure(let error):
-            if (error as NSError).code == NSUserCancelledError { return }
-            feedback = .init(message: language.text("无法保存词典文件。", "The dictionary file could not be saved."), isError: true)
-        }
-    }
-
-    private struct Feedback {
-        let message: String
-        let isError: Bool
     }
 }
 

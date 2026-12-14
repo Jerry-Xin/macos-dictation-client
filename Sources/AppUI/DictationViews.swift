@@ -32,6 +32,23 @@ import SwiftUI
     @Published public var historyError: String?
     @Published public var page: WorkspacePage = .home
 
+    @Published public var settingsPage: WorkspacePage?
+    @Published public var addingTerm = false
+    @Published public var storageBytes: Int64 = 0
+    @Published public var updateMessage: String?
+    @Published public var checkingUpdates = false
+    @Published public var exporting = false
+    @Published public var retrying = Set<UUID>()
+    @Published public var notice: String?
+    public var onStartMode: (DictationMode) -> Void = { _ in }
+    public var onCheckUpdates: () -> Void = {}
+    public var onClearHistory: () -> Void = {}
+    public var onShowExport: () -> Void = {}
+    public var onFlag: (UUID) -> Void = { _ in }
+    public var onRetryHistory: (UUID, ProviderID, DictationMode) -> Void = { _, _, _ in }
+    public var audioData: (UUID) async throws -> Data = { _ in throw CocoaError(.fileNoSuchFile) }
+    public var exportData: ([UUID], URL) async throws -> Void = { _, _ in }
+
     public var onCaptureShortcut: (Bool) -> Void = { _ in }
     public var onSetLoginEnabled: (Bool) -> Void = { _ in }
     public var onDeleteHistory: (UUID) -> Void = { _ in }

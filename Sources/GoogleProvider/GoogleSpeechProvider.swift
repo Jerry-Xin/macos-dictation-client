@@ -38,6 +38,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
         }
 
         let vocabulary = Self.vocabulary(from: request.vocabulary)
+        request.trace.record(Self.transcriptionModel)
         let transcript = try await transcribe(
             request.audio.wav,
             smart: request.mode == .dictate,
@@ -55,6 +56,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
         case .dictate where style?.isEmpty != false && writingVariant == nil:
             return transcript
         case .dictate, .translate, .rewrite, .ask:
+            request.trace.record(Self.writingModel, transcript: transcript)
             return try await write(
                 request,
                 transcript: transcript,

@@ -1,0 +1,93 @@
+import DictationContracts
+import Foundation
+
+public enum HistoryEvent: Sendable {
+    case begin(HistoryEntry, Data?)
+    case complete(UUID, HistoryAttempt)
+    case delivery(UUID, String)
+    case abandon(UUID)
+    case remove(UUID)
+    case flag(UUID)
+    case submission(HistorySubmission)
+    case learning([UUID], String, String?)
+    case clear
+
+    /// Mutations always resolve IDs against the current retained set.
+    @discardableResult
+    public func apply(to entries: inout [HistoryEntry]) -> Bool {
+        switch self {
+        case .begin(let entry, _):
+            guard !entries.contains(where: { $0.id == entry.id }) else { return false }
+            entries.insert(entry, at: 0)
+        case .complete(let id, let attempt):
+            guard let i = entries.firstIndex(where: { $0.id == id }),
+                  !entries[i].attempts.contains(where: { $0.id == attempt.id }) else { return false }
+            entries[i].append(attempt)
+        case .delivery(let id, let delivery):
+            guard let i = entries.firstIndex(where: { $0.id == id }) else { return false }
+            entries[i].delivery = delivery
+        case .abandon(let id):
+            guard entries.contains(where: { $0.id == id && $0.status == .processing }) else { return false }
+            entries.removeAll { $0.id == id }
+        case .remove(let id):
+            entries.removeAll { $0.id == id }
+            for i in entries.indices where entries[i].submission?.entryIDs.contains(id) == true {
+                entries[i].submission = nil
+            }
+        case .flag(let id):
+            guard let i = entries.firstIndex(where: { $0.id == id }) else { return false }
+            entries[i].flagged.toggle()
+        case .submission(let value):
+            let ids = Set(value.entryIDs)
+            guard !ids.isEmpty, ids.count == value.entryIDs.count, !value.text.isEmpty,
+                  ids.isSubset(of: entries.filter({ $0.status == .success && $0.submission == nil }).map(\.id))
+            else { return false }
+            for i in entries.indices where ids.contains(entries[i].id) { entries[i].submission = value }
+        case .learning(let ids, let result, let model):
+            for i in entries.indices where entries[i].submission?.entryIDs == ids {
+                entries[i].submission?.learning = result
+                if result != "undone" { entries[i].submission?.correctionModel = model }
+            }
+        case .clear:
+            entries.removeAll()
+        }
+        return true
+    }
+}
+
+public enum HistoryPipeline {
+    public static func attempt(_ request: ProviderRequest, provider: ProviderID,
+                               text: String = "", error: Error? = nil, language: InterfaceLanguage) -> HistoryAttempt {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let failure = error as? DictationError
+        let status: HistoryStatus
+        if failure == .emptyAudio { status = .silent }
+        else if failure == .noTranscript || (error == nil && clean.isEmpty) { status = .empty }
+        else { status = error == nil ? .success : .failed }
+        // Never persist exception text from remote bodies or file paths.
+        let message = status == .failed ? (failure ?? .networkUnavailable).description(in: language) : nil
+        return HistoryAttempt(provider: provider, mode: request.mode, language: request.languageHint,
+                              target: request.targetLanguage, models: request.trace.models, text: clean,
+                              transcript: request.trace.transcript, error: message, status: status)
+    }
+
+    public static func retryRequest(for entry: HistoryEntry, wav: Data, mode: DictationMode,
+                                    settings: DictationSettings) throws -> ProviderRequest {
+        guard entry.hasAudio, !wav.isEmpty, entry.status != .processing,
+              mode == entry.mode || mode == .verbatim,
+              !(entry.requiresSelection || entry.mode == .rewrite) || mode == .verbatim
+        else { throw DictationError.invalidRequest }
+        return ProviderRequest(audio: .init(wav: wav, duration: entry.audioDuration, hasSpeech: true),
+            mode: mode, vocabulary: settings.vocabulary, targetLanguage: entry.attempts.first?.target ?? "",
+            selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
+            writingVariant: settings.writingVariant)
+    }
+}
+
+public extension DictationSettings {
+    var savesSubmission: Bool { historyRetention != .disabled && saveFinalText }
+    var observesSubmission: Bool { savesSubmission || learnDictionaryCorrections }
+    func learns(original: String, edited: String) -> Bool {
+        learnDictionaryCorrections && !edited.isEmpty && original != edited
+    }
+}

@@ -28,6 +28,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
 
         let vocabulary = Self.vocabulary(from: request.vocabulary)
         if request.mode == .verbatim {
+            request.trace.record(Self.transcriptionModel)
             return try await transcribe(
                 request.audio.wav,
                 vocabulary: vocabulary,
@@ -35,6 +36,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
                 key: key
             )
         }
+        request.trace.record(Self.audioModel)
         return try await complete(request, vocabulary: vocabulary, key: key)
     }
 

@@ -88,6 +88,9 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var mode: DictationMode = .dictate
     public var targetLanguage: String = "English"
     public var translationTargets: [String] = ["English"]
+    public var observationSeconds = 60
+    public var saveFinalText = false
+    public var termSources: [String: String] = [:]
     public var vocabulary: [String] = []
     public var correction = CorrectionSettings()
     public var learnDictionaryCorrections = true
@@ -108,6 +111,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
+        case observationSeconds, saveFinalText, termSources
         case provider, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
@@ -131,6 +135,10 @@ public struct DictationSettings: Codable, Equatable, Sendable {
             translationTargets = Array(translationTargets.prefix(3))
         }
         vocabulary = try data.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
+        termSources = try data.decodeIfPresent([String: String].self, forKey: .termSources) ?? [:]
+        termSources = termSources.filter { vocabulary.contains($0.key) && ["auto", "manual"].contains($0.value) }
+        observationSeconds = try data.decodeIfPresent(Int.self, forKey: .observationSeconds) == 45 ? 45 : 60
+        saveFinalText = try data.decodeIfPresent(Bool.self, forKey: .saveFinalText) ?? false
         correction = (try? data.decode(CorrectionSettings.self, forKey: .correction)) ?? correction
         syncCorrectionProvider()
         learnDictionaryCorrections = try data.decodeIfPresent(Bool.self, forKey: .learnDictionaryCorrections) ?? learnDictionaryCorrections

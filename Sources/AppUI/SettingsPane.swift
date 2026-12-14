@@ -8,39 +8,100 @@ import SwiftUI
     @State private var clipboardMessage: String?
     @State private var confirmKeyRemoval = false
     @State private var targetToAdd = ""
+    @State private var confirmClear = false
+    @State private var copied = false
+    private let app = AppVersion()
 
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
 
     var body: some View {
-        Form {
-            switch model.page {
-            case .connection: connection
-            case .shortcuts: shortcuts
-            case .languages: languages
-            case .audio: audio
-            case .general: general
-            default: EmptyView()
+        let selected = model.settingsPage ?? .general
+        HStack(spacing: 0) {
+            VStack(spacing: 4) {
+                ForEach(WorkspacePage.settingsPages) { page in
+                    HTNavigationRow(page: page, language: l, selected: selected == page) { model.settingsPage = page }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 18)
+            .frame(width: 172)
+            .background(HTTheme.rail)
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(selected.title(l))
+                        .font(.system(size: 23, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button { model.settingsPage = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HTTheme.muted)
+                            .frame(width: 26, height: 26)
+                            .background(HTTheme.rail, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(l.text("关闭设置", "Close settings"))
+                    .keyboardShortcut(.cancelAction)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 26) {
+                        switch selected {
+                        case .connection: connection
+                        case .shortcuts: shortcuts
+                        case .languages: languages
+                        case .audio: audio
+                        case .general: general
+                        case .personalization: CorrectionSettingsView(model: model)
+                        case .privacy: privacy
+                        case .version: about
+                        default: EmptyView()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 24)
+                    .font(.system(size: 13))
+                    .toggleStyle(.switch)
+                    .buttonStyle(HTButtonStyle())
+                }
+                .id(selected)
             }
         }
-        .formStyle(.grouped)
         .onChange(of: model.settings.provider) {
             clearKeyDraft()
             model.credentialMessage = nil
         }
-        .onChange(of: model.page) {
+        .onChange(of: model.settingsPage) {
             confirmKeyRemoval = false
+            confirmClear = false
             clearKeyDraft()
         }
         .onDisappear(perform: clearKeyDraft)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
             guard PreferencesModel.closesWorkspace(event, owner: model.window) else { return }
             confirmKeyRemoval = false
+            confirmClear = false
             clearKeyDraft()
         }
-        .disabled(confirmKeyRemoval)
-        .accessibilityHidden(confirmKeyRemoval)
+        .disabled(confirmKeyRemoval || confirmClear)
+        .accessibilityHidden(confirmKeyRemoval || confirmClear)
         .overlay {
-            if confirmKeyRemoval {
+            if confirmClear {
+                ConfirmationHUD(
+                    title: l.text("永久删除全部 \(model.history.count) 条历史及关联录音？词典将保留。",
+                                  "Permanently delete all \(model.history.count) entries and their recordings? The dictionary will be kept."),
+                    actionTitle: l.text("清空历史", "Clear History"), language: l,
+                    onCancel: { confirmClear = false },
+                    onConfirm: {
+                        confirmClear = false
+                        model.onClearHistory()
+                    }
+                )
+            } else if confirmKeyRemoval {
                 ConfirmationHUD(
                     title: l.text("移除 HeyType 保存的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key saved by HeyType?"),
                     actionTitle: l.text("移除密钥", "Remove Key"), language: l,
@@ -56,9 +117,16 @@ import SwiftUI
 
     @ViewBuilder private var connection: some View {
         let configured = model.configuredProviders.contains(model.settings.provider)
-        Section(l.text("供应商", "Provider")) {
+        HTSettingsGroup(l.text("供应商", "Provider")) {
             Picker(l.text("连接方式", "Connect To"), selection: $model.settings.provider) {
                 ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
+            }
+            LabeledContent(l.text("听写模型", "Dictation model"),
+                           value: model.settings.provider == .google ? "gemini-transcribe-1" : "gpt-audio-1.5")
+            if model.settings.provider == .openAI {
+                LabeledContent(l.text("逐字转写", "Verbatim"), value: "gpt-transcribe")
+            } else {
+                LabeledContent(l.text("文字处理", "Text processing"), value: "gemini-3.5-flash-lite")
             }
             LabeledContent(l.text("本机存储", "Local Storage")) {
                 Label(
@@ -68,7 +136,7 @@ import SwiftUI
                 .foregroundStyle(configured ? Color.green : Color.secondary)
             }
         }
-        Section("API Key") {
+        HTSettingsGroup("API Key") {
             VStack(alignment: .leading, spacing: 9) {
                 Text(l.text("粘贴 \(model.settings.provider.title) API Key", "Paste your \(model.settings.provider.title) API key"))
                     .font(.headline)
@@ -82,27 +150,21 @@ import SwiftUI
                 .onChange(of: key) { clipboardMessage = nil }
                 HStack {
                     Button(l.text("保存密钥", "Save Key"), action: saveKey)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(HTButtonStyle(primary: true))
                         .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button(l.text("从剪贴板粘贴", "Paste from Clipboard"), action: pasteKey)
-                        .buttonStyle(.bordered)
+
                     if configured {
                         Button(l.text("移除密钥…", "Remove Key…")) { confirmKeyRemoval = true }
                     }
                 }
                 if let message = clipboardMessage ?? model.credentialMessage {
                     Text(message).font(.callout).foregroundStyle(.secondary)
-                } else if !configured {
-                    Text(l.text(
-                        "从 0.4.1 或更早版本升级？请重新填写密钥。HeyType 不会读取旧钥匙串条目。",
-                        "Upgrading from 0.4.1 or earlier? Enter your key again. HeyType won’t read old Keychain entries."
-                    ))
-                    .font(.callout).foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical, 4)
         }
-        Section {
+        HTSettingsGroup(l.text("数据安全", "Privacy")) {
             Text(l.text(
                 "各供应商的密钥在这台 Mac 上分别加密保存。保存和使用密钥无需输入本机密码。",
                 "Keys are encrypted separately on this Mac. Saving and using them requires no Mac password."
@@ -114,32 +176,31 @@ import SwiftUI
     }
 
     @ViewBuilder private var shortcuts: some View {
-        Section {
+        HTSettingsGroup(l.text("按一次开始，再按一次结束。按 Esc 取消。", "Press once to start and again to finish. Press Esc to cancel.")) {
             ForEach(DictationMode.allCases) { mode in
-                VStack(alignment: .leading, spacing: 9) {
-                    Text(mode.title(in: l)).font(.headline)
-                    let assigned = model.settings.shortcuts[mode, default: []]
-                    ForEach(assigned.indices, id: \.self) { index in
-                        HStack {
-                            capture(mode, index: index, value: assigned[index])
-                            Button {
-                                model.settings.shortcuts[mode]?.remove(at: index)
-                            } label: { Image(systemName: "minus.circle") }
-                                .buttonStyle(.borderless)
-                                .help(l.text("移除快捷键", "Remove Shortcut"))
-                                .accessibilityLabel(l.text("移除快捷键", "Remove Shortcut"))
+                HStack(alignment: .top) {
+                    Text(mode.title(in: l)).font(.headline).padding(.top, 3)
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 8) {
+                        let assigned = model.settings.shortcuts[mode, default: []]
+                        ForEach(assigned.indices, id: \.self) { index in
+                            HStack {
+                                capture(mode, index: index, value: assigned[index])
+                                Button {
+                                    model.settings.shortcuts[mode]?.remove(at: index)
+                                } label: { Image(systemName: "minus.circle") }
+                                    .buttonStyle(.borderless)
+                                    .help(l.text("移除快捷键", "Remove Shortcut"))
+                                    .accessibilityLabel(l.text("移除快捷键", "Remove Shortcut"))
+                            }
                         }
-                    }
-                    if assigned.count < 3 {
-                        capture(mode, index: nil, value: nil)
+                        if assigned.count < 3 {
+                            capture(mode, index: nil, value: nil)
+                        }
                     }
                 }
                 .padding(.vertical, 3)
             }
-        } header: {
-            Text(l.text("按一次开始，再按一次结束。按 Esc 取消。", "Press once to start and again to finish. Press Esc to cancel."))
-        }
-        Section {
             Button(l.text("恢复默认快捷键", "Restore Default Shortcuts")) {
                 model.settings.shortcuts = DictationSettings.defaultShortcuts
             }
@@ -147,7 +208,7 @@ import SwiftUI
     }
 
     @ViewBuilder private var languages: some View {
-        Section(l.text("界面与听写", "Interface and Dictation")) {
+        HTSettingsGroup(l.text("界面与听写", "Interface and Dictation")) {
             Picker(l.text("界面语言", "Interface Language"), selection: $model.settings.interfaceLanguage) {
                 Text(l.text("跟随系统", "System")).tag(InterfaceLanguage.system)
                 Text("简体中文").tag(InterfaceLanguage.chinese)
@@ -164,7 +225,7 @@ import SwiftUI
             Text(l.text("书写变体用于同语种的文本整理，例如英式拼写或繁体中文。翻译模式使用所选的目标。", "The writing variant guides same-language formatting, such as British spelling or Traditional Chinese. Translate uses your selected target."))
                 .font(.callout).foregroundStyle(.secondary)
         }
-        Section(l.text("翻译目标", "Translation Targets")) {
+        HTSettingsGroup(l.text("翻译目标", "Translation Targets")) {
             Picker(l.text("当前目标", "Active Target"), selection: $model.settings.targetLanguage) {
                 ForEach(model.settings.translationTargets, id: \.self) { Text(targetName($0)).tag($0) }
             }
@@ -203,7 +264,7 @@ import SwiftUI
     }
 
     @ViewBuilder private var audio: some View {
-        Section(l.text("输入设备", "Input Device")) {
+        HTSettingsGroup(l.text("输入设备", "Input Device")) {
             Picker(l.text("麦克风", "Microphone"), selection: $model.settings.microphoneID) {
                 Text(l.text("系统默认", "System Default")).tag(nil as String?)
                 ForEach(model.availableMicrophones) { Text($0.name).tag(Optional($0.id)) }
@@ -217,13 +278,13 @@ import SwiftUI
             }
             permission(l.text("录音权限", "Microphone Permission"), step: model.microphonePermission, action: model.onRequestMicrophone)
         }
-        Section(l.text("声音", "Sounds")) {
+        HTSettingsGroup(l.text("声音", "Sounds")) {
             Toggle(l.text("开始与结束录音时播放提示音", "Play sounds when recording starts and stops"), isOn: $model.settings.interactionSounds)
         }
     }
 
     @ViewBuilder private var general: some View {
-        Section(l.text("应用", "App")) {
+        HTSettingsGroup(l.text("应用", "App")) {
             Picker(l.text("外观", "Appearance"), selection: $model.settings.appearance) {
                 Text(l.text("跟随系统", "System")).tag(AppAppearance.system)
                 Text(l.text("浅色", "Light")).tag(AppAppearance.light)
@@ -237,7 +298,7 @@ import SwiftUI
                 Text(message).font(.callout).foregroundStyle(.secondary)
             }
         }
-        Section(l.text("输入行为", "Input Behavior")) {
+        HTSettingsGroup(l.text("输入行为", "Input Behavior")) {
             Picker(l.text("默认模式", "Default Mode"), selection: $model.settings.mode) {
                 ForEach(DictationMode.allCases) { Text($0.title(in: l)).tag($0) }
             }
@@ -248,26 +309,81 @@ import SwiftUI
                 Text(l.text("允许 HeyType 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow HeyType in Accessibility to use global shortcuts and insert text in other apps."))
                     .font(.callout).foregroundStyle(.secondary)
             } else {
-                Button(
-                    model.writebackTestRunning ? l.text("取消写回测试", "Cancel Writeback Test") : l.text("测试写回", "Test Writeback"),
-                    action: model.onTestWriteback
-                )
-                if let message = model.writebackTestMessage {
-                    Text(message).font(.callout).foregroundStyle(.secondary)
+                DisclosureGroup(l.text("高级", "Advanced")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button(
+                            model.writebackTestRunning ? l.text("取消写回测试", "Cancel Writeback Test") : l.text("测试写回", "Test Writeback"),
+                            action: model.onTestWriteback
+                        )
+                        if let message = model.writebackTestMessage {
+                            Text(message).font(.callout).foregroundStyle(HTTheme.muted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 10)
                 }
             }
         }
-        Section(l.text("个人文风", "Writing Style")) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(l.text("给整理后的听写一些写作指示", "Give polished dictation writing instructions"))
-                TextEditor(text: $model.settings.style)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .padding(5)
-                    .frame(minHeight: 72)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
-                    .accessibilityLabel(l.text("个人文风", "Writing Style"))
+    }
+
+    @ViewBuilder private var privacy: some View {
+        HTSettingsGroup(l.text("本地历史记录", "Local history")) {
+            LabeledContent(l.text("录音与文字", "Recordings and text")) {
+                HistoryRetentionPicker(model: model)
+            }
+            Text(l.text("保存期限适用于录音、文字和重试记录。到期自动清理。", "Recordings, text and retries expire together."))
+                .foregroundStyle(HTTheme.muted)
+            Toggle(l.text("记录最终使用文字", "Save submitted text"), isOn: $model.settings.saveFinalText)
+                .disabled(model.settings.historyRetention == .disabled)
+            Text(l.text(
+                "仅保存能确认归属本次听写的提交片段。关闭后不再保存新的终稿，不影响词典学习。选择不保存历史时，终稿也不会保存。",
+                "Only confirmed submitted dictation is saved. Turning this off stops saving future submissions without changing word learning. Disabling history also stops saving submissions."
+            ))
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        HTSettingsGroup(l.text("空间与数据", "Storage and data")) {
+            LabeledContent(l.text("本机占用", "Storage used"), value: ByteCountFormatter.string(fromByteCount: model.storageBytes, countStyle: .file))
+            HStack {
+                Button(l.text("导出语料…", "Export dataset…"), action: model.onShowExport)
+                    .buttonStyle(HTButtonStyle(primary: true))
+                Button(l.text("清空历史…", "Clear History…")) { confirmClear = true }
+            }
+            .disabled(model.history.isEmpty)
+            if let error = model.historyError { Text(error).foregroundStyle(.red) }
+        }
+    }
+
+    private var about: some View {
+        HTSettingsGroup(AppVersion.productName) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable().frame(width: 68, height: 68).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l.text("当前版本 \(app.version)", "Version \(app.version)")).font(.headline)
+                    Text(l.text("构建号 \(app.build)", "Build \(app.build)")).foregroundStyle(HTTheme.muted)
+                }
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(app.displayString, forType: .string)
+                } label: {
+                    Label(copied ? l.text("已复制", "Copied") : l.text("复制版本信息", "Copy version info"),
+                          systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .task(id: copied) {
+                    guard copied else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    copied = false
+                }
+            }
+            HStack {
+                Button(model.checkingUpdates ? l.text("正在检查…", "Checking…") : l.text("检查更新…", "Check for updates…"), action: model.onCheckUpdates)
+                    .disabled(model.checkingUpdates)
+                Link("GitHub ↗", destination: HTTheme.repository)
+            }
+            if let message = model.updateMessage {
+                Text(message).foregroundStyle(HTTheme.muted).textSelection(.enabled)
             }
         }
     }
@@ -279,17 +395,8 @@ import SwiftUI
             onCaptureChange: model.onCaptureShortcut,
             onCommit: { binding in
                 var assignments = model.settings.shortcuts
-                for (otherMode, shortcuts) in assignments {
-                    for (otherIndex, shortcut) in shortcuts.enumerated()
-                        where !(otherMode == mode && otherIndex == index) && binding.matches(shortcut) {
-                        return l.text("已用于 \(otherMode.title(in: l))。", "Already assigned to \(otherMode.title(in: l)).")
-                    }
-                }
-                if let index {
-                    guard assignments[mode, default: []].indices.contains(index) else { return nil }
-                    assignments[mode]?[index] = binding
-                } else if assignments[mode, default: []].count < 3 {
-                    assignments[mode, default: []].append(binding)
+                if let otherMode = ShortcutEditor.assign(binding, to: mode, index: index, in: &assignments) {
+                    return l.text("已用于 \(otherMode.title(in: l))。", "Already assigned to \(otherMode.title(in: l)).")
                 }
                 model.settings.shortcuts = assignments
                 return nil
@@ -355,4 +462,45 @@ private enum LanguageChoices {
         ("Spanish", "西班牙语"), ("Portuguese", "葡萄牙语"), ("Italian", "意大利语"),
         ("Hindi", "印地语"), ("Arabic", "阿拉伯语"), ("Russian", "俄语"), ("Vietnamese", "越南语"),
     ]
+}
+
+struct HTSettingsGroup<Content: View>: View {
+    let title: String
+    let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title).font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HTTheme.muted)
+                .accessibilityAddTraits(.isHeader)
+            Rectangle().fill(HTTheme.line).frame(height: 1)
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+enum ShortcutEditor {
+    /// A replacement can reuse its own chord, but never another slot’s.
+    static func assign(_ binding: ShortcutBinding, to mode: DictationMode, index: Int?,
+                       in assignments: inout [DictationMode: [ShortcutBinding]]) -> DictationMode? {
+        for (otherMode, shortcuts) in assignments {
+            for (otherIndex, shortcut) in shortcuts.enumerated()
+                where !(otherMode == mode && otherIndex == index) && binding.matches(shortcut) {
+                return otherMode
+            }
+        }
+        if let index {
+            guard assignments[mode, default: []].indices.contains(index) else { return nil }
+            assignments[mode]?[index] = binding
+        } else if assignments[mode, default: []].count < 3 {
+            assignments[mode, default: []].append(binding)
+        }
+        return nil
+    }
 }

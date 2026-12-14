@@ -1,0 +1,114 @@
+import Foundation
+import DictationContracts
+@testable import AppUI
+import XCTest
+
+final class WorkspaceRedesignTests: XCTestCase {
+    @MainActor func testHT13AGridFitsThreeColumnsAtBaselineAndResizes() {
+        let margins: CGFloat = 189 + 48
+        XCTAssertEqual(DictionaryView.columnCount(width: 735 - margins), 2)
+        XCTAssertEqual(DictionaryView.columnCount(width: 805 - margins), 3)
+        XCTAssertEqual(DictionaryView.columnCount(width: 1150 - margins), 4)
+    }
+
+    func testHT13BWordOriginFilterSearchEditUndoAndPersistence() throws {
+        var settings = DictationSettings()
+        settings.vocabulary = ["青松站", "Octo"]
+        settings.termSources = ["Octo": "auto"]
+        try TermEditor.save("  Pinewood ", in: &settings)
+        try TermEditor.save("OCTO", replacing: "Octo", in: &settings)
+        XCTAssertNil(settings.termSources["Octo"])
+        XCTAssertEqual(WordFilter.auto.terms(settings, query: "oc"), ["OCTO"])
+        XCTAssertEqual(WordFilter.manual.terms(settings, query: "WOOD "), ["Pinewood"])
+        XCTAssertEqual(WordFilter.all.terms(settings, query: "  "), ["青松站", "OCTO", "Pinewood"])
+
+        let removal = try XCTUnwrap(TermEditor.remove("OCTO", in: &settings))
+        XCTAssertNil(settings.termSources["OCTO"])
+        try TermEditor.save("Fir", in: &settings)
+        try removal.restore(&settings)
+        let saved = try JSONEncoder().encode(settings)
+        let restored = try JSONDecoder().decode(DictationSettings.self, from: saved)
+        XCTAssertEqual(restored.vocabulary, ["青松站", "OCTO", "Pinewood", "Fir"])
+        XCTAssertEqual(restored.termSources, ["OCTO": "auto", "Pinewood": "manual", "Fir": "manual"])
+    }
+
+    func testHT13BRejectsStaleEditsAndUndoThatWouldIntroduceADuplicate() throws {
+        var settings = DictationSettings()
+        try TermEditor.save("Mars", in: &settings)
+        let change = try XCTUnwrap(TermEditor.remove("Mars", in: &settings))
+        try TermEditor.save("MARS", in: &settings)
+        let expected = settings
+        do { try change.restore(&settings); XCTFail("Unexpected overwrite") }
+        catch TermEditor.Issue.duplicate {}
+        do { try TermEditor.save("Saturn", replacing: "Mars", in: &settings); XCTFail("Stale edit") }
+        catch TermEditor.Issue.stale {}
+        XCTAssertEqual(settings, expected)
+    }
+
+    func testHT13CCSVOriginsDeduplicationCapacityAndQuotedRoundTrip() throws {
+        var settings = DictationSettings()
+        let raw = ["Alpha", "ALPHA", "  ", "Pine, Inc.", #"A "quoted" term"#, String(repeating: "X", count: 97)]
+        let parsed = try DictionaryCSV.decode(DictionaryCSV.encode(raw))
+        XCTAssertEqual(TermEditor.merge(parsed, in: &settings), 3)
+        XCTAssertEqual(WordFilter.manual.terms(settings, query: ""), ["Alpha", "Pine, Inc.", #"A "quoted" term"#])
+        do { _ = try DictionaryCSV.decode(Data("word\n\"unfinished".utf8)); XCTFail("Malformed CSV") }
+        catch DictionaryCSV.ImportError.malformedCSV {}
+        XCTAssertEqual(TermEditor.merge((1...70).map { "样词\($0)" }, in: &settings), 61)
+        do { try TermEditor.save("Extra", in: &settings); XCTFail("Dictionary full") }
+        catch TermEditor.Issue.full {}
+        try TermEditor.save("ALPHA", replacing: "Alpha", in: &settings)
+        XCTAssertEqual(settings.vocabulary.count, 64)
+        XCTAssertEqual(settings.termSources["ALPHA"], "manual")
+        XCTAssertNil(settings.termSources["Alpha"])
+        XCTAssertEqual(try DictionaryCSV.decode(DictionaryCSV.encode(settings.vocabulary)), settings.vocabulary)
+    }
+
+    func testHT14BNavigationAndLocalizedSettingsCoverAllSectionsOnce() {
+        XCTAssertEqual(WorkspacePage.mainPages, [.home, .history, .dictionary])
+        XCTAssertEqual(WorkspacePage.settingsPages, [.general, .shortcuts, .languages, .audio,
+                                                     .personalization, .connection, .privacy, .version])
+        XCTAssertEqual(Set(WorkspacePage.mainPages + WorkspacePage.settingsPages), Set(WorkspacePage.allCases))
+        for language in [InterfaceLanguage.chinese, .english] {
+            for page in WorkspacePage.allCases {
+                XCTAssertFalse(page.title(language).isEmpty)
+                XCTAssertFalse(page.icon.isEmpty)
+            }
+        }
+    }
+
+    func testHT14BShortcutEditorRejectsDuplicateGesturesAndPreservesBackups() throws {
+        var shortcuts = DictationSettings.defaultShortcuts
+        let fn = try XCTUnwrap(shortcuts[.dictate]?.first)
+        XCTAssertEqual(ShortcutEditor.assign(fn, to: .translate, index: nil, in: &shortcuts), .dictate)
+        XCTAssertEqual(shortcuts, DictationSettings.defaultShortcuts)
+        XCTAssertNil(ShortcutEditor.assign(fn, to: .dictate, index: 0, in: &shortcuts))
+        let backup = ShortcutBinding(keyCode: 23, modifiers: ShortcutModifier.function, label: "Fn + 5")
+        XCTAssertNil(ShortcutEditor.assign(backup, to: .dictate, index: nil, in: &shortcuts))
+        XCTAssertEqual(ShortcutEditor.assign(backup, to: .dictate, index: 0, in: &shortcuts), .dictate)
+        XCTAssertEqual(shortcuts[.dictate], [fn, backup])
+    }
+
+    func testHT14DHomeActivityCountsOriginalSuccessOnceAndRespectsRetention() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func recording(_ daysAgo: Int, _ seconds: TimeInterval, _ text: String, status: HistoryStatus = .success) -> HistoryEntry {
+            HistoryEntry(date: now.addingTimeInterval(-86400 * Double(daysAgo)), mode: .dictate,
+                         provider: .openAI, appName: nil, text: text, audioDuration: seconds, status: status)
+        }
+        var first = recording(1, 2, "松树")
+        first.attempts = [.init(provider: .openAI, mode: .dictate, text: "松树"),
+                          .init(provider: .openAI, mode: .dictate, text: "另一段重试文字")]
+        let items = [first, recording(3, 3, "杉树"), recording(8, 6, "过期"), recording(1, 3, "", status: .failed)]
+        let activity = try XCTUnwrap(HomeActivity(history: items, retention: .days30, now: now))
+        XCTAssertEqual(activity.count, 2)
+        XCTAssertEqual(activity.duration, 5)
+        XCTAssertEqual(activity.characters, 4)
+        XCTAssertEqual(activity.days, 4)
+        XCTAssertEqual(activity.time(.chinese), "5 秒")
+        XCTAssertEqual(activity.time(.english), "5s")
+        let kept = try XCTUnwrap(HomeActivity(history: [first], retention: .days30, now: now))
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(kept.days, 2)
+        XCTAssertEqual(HomeActivity(history: items, retention: .day1, now: now), kept)
+        XCTAssertNil(HomeActivity(history: items, retention: .disabled, now: now))
+    }
+}

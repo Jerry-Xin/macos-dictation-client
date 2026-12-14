@@ -2,6 +2,7 @@ import DictationContracts
 import Foundation
 import GoogleProvider
 import OpenAIProvider
+import SessionCore
 import XCTest
 
 final class ProviderTests: XCTestCase {
@@ -560,5 +561,154 @@ extension ProviderTests {
             _ = try await provider.identify(edit, model:"custom-text", apiKey:"test-key")
             XCTFail("Truncated completion accepted")
         } catch let error as DictationError { XCTAssertEqual(error, .invalidResponse) }
+    }
+}
+
+extension ProviderTests {
+    func testHT12AGoogleRecordsOnlyInvokedModelsAndSeparateSourceWhenAvailable() async throws {
+        for mode in [DictationMode.dictate, .verbatim, .translate] {
+            let session = makeSession { wire in
+                let body = try Self.jsonBody(wire)
+                if StubURLProtocol.requestCount == 1 {
+                    XCTAssertEqual(body["model"] as? String, "gemini-transcribe-1")
+                    let config = try XCTUnwrap(body["generation_config"] as? [String: [String: Any]])
+                    let source = config["transcription_config"]?["language_codes"] as? [String]
+                    XCTAssertEqual(source, mode == .translate ? ["cmn-Hans-CN"] : nil)
+                    return (200, Self.interactionText("早上好。"))
+                }
+                XCTAssertEqual(mode, .translate)
+                XCTAssertEqual(body["model"] as? String, "gemini-3.5-flash-lite")
+                return (200, Self.interactionText("Good morning."))
+            }
+            let request = ProviderRequest(audio: audio, mode: mode, targetLanguage: "English",
+                                          languageHint: mode == .translate ? "cmn-Hans-CN" : nil)
+            let output = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+            let models = mode == .translate ? ["gemini-transcribe-1", "gemini-3.5-flash-lite"] : ["gemini-transcribe-1"]
+            XCTAssertEqual(StubURLProtocol.requestCount, models.count)
+            XCTAssertEqual(request.trace.models, models)
+            XCTAssertEqual(request.trace.transcript, mode == .translate ? "早上好。" : nil)
+            var entry = HistoryEntry(mode: mode, provider: .google, appName: nil, text: "", audioDuration: 1, status: .processing)
+            entry.append(HistoryPipeline.attempt(request, provider: .google, text: output, language: .english))
+            XCTAssertEqual(entry.original?.models, models)
+            XCTAssertEqual(entry.original?.language, request.languageHint)
+            XCTAssertEqual(entry.original?.target, mode == .translate ? "English" : nil)
+            XCTAssertEqual(entry.original?.transcript, request.trace.transcript)
+            XCTAssertEqual(entry.text, mode == .translate ? "Good morning." : "早上好。")
+        }
+    }
+
+    func testHT12AFailedTranscriptionDoesNotClaimWritingModelOrInventTranscript() async {
+        let session = makeSession { _ in (200, Self.interactionText("")) }
+        let request = ProviderRequest(audio: audio, mode: .translate, targetLanguage: "English")
+        await assertError(.noTranscript) {
+            try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        XCTAssertEqual(request.trace.models, ["gemini-transcribe-1"])
+        XCTAssertNil(request.trace.transcript)
+        let entry = HistoryPipeline.attempt(request, provider: .google, error: DictationError.noTranscript, language: .chinese)
+        XCTAssertEqual(entry.status, .empty)
+        XCTAssertEqual(entry.models, ["gemini-transcribe-1"])
+        XCTAssertNil(entry.transcript)
+    }
+
+    func testHT12BOpenAIRetainsOriginalModeLanguageAndModelAfterProviderSwitch() async throws {
+        for mode in [DictationMode.dictate, .verbatim] {
+            var settings = DictationSettings()
+            settings.provider = .openAI
+            settings.languageHint = "en-US"
+            settings.mode = mode
+            let model = mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5"
+            let session = makeSession { wire in
+                if mode == .verbatim {
+                    XCTAssertEqual(wire.url?.path, "/v1/audio/transcriptions")
+                    XCTAssertTrue(String(decoding: try Self.body(wire), as: UTF8.self).contains(model))
+                    return (200, #"{"text":"Good morning."}"#)
+                }
+                XCTAssertEqual(try Self.jsonBody(wire)["model"] as? String, model)
+                return (200, try Self.completionText("Good morning."))
+            }
+            let request = ProviderRequest(audio: audio, mode: settings.mode, languageHint: settings.languageHint)
+            let text = try await OpenAISpeechProvider(session: session).process(request, apiKey: "test-key")
+            XCTAssertEqual(request.trace.models, [model])
+            XCTAssertNil(request.trace.transcript)
+            var entry = HistoryEntry(mode: mode, provider: settings.provider, appName: nil, text: "", audioDuration: 1, status: .processing)
+            entry.append(HistoryPipeline.attempt(request, provider: settings.provider, text: text, language: .chinese))
+            let saved = try JSONEncoder().encode(entry)
+            settings.provider = .google
+            settings.languageHint = "es-ES"
+            settings.mode = .translate
+            let reopened = try JSONDecoder().decode(HistoryEntry.self, from: saved)
+            XCTAssertEqual(reopened.original?.provider, .openAI)
+            XCTAssertEqual(reopened.original?.mode, mode)
+            XCTAssertEqual(reopened.original?.language, "en-US")
+            XCTAssertEqual(reopened.original?.models, [model])
+            XCTAssertNil(reopened.original?.transcript)
+            XCTAssertEqual(reopened.text, "Good morning.")
+            XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        }
+    }
+
+    func testHT12CCorrectionFollowsIndependentModelAndCredentialOnTheWire() async throws {
+        var settings = DictationSettings()
+        settings.followsProvider = true
+        for id in [ProviderID.google, .openAI] {
+            settings.provider = id
+            settings.correction.model = "custom-\(id.rawValue)"
+        }
+        for id in [ProviderID.google, .openAI] {
+            settings.provider = id
+            let expectedDefault = id == .google ? "gemini-3.5-flash-lite" : "gpt-6-luna"
+            for model in ["custom-\(id.rawValue)", expectedDefault] {
+                if model == expectedDefault { settings.correction.model = settings.correction.engine.defaultModel }
+                XCTAssertEqual(settings.correction.model, model)
+                let session = makeSession { request in
+                    let json = try Self.jsonBody(request)
+                    XCTAssertEqual(json["model"] as? String, model)
+                    if id == .google {
+                        XCTAssertEqual(request.url?.host, "generativelanguage.googleapis.com")
+                        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "fixture-google")
+                        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                        return (200, Self.interactionText(#"{\"old\":\"Cloud\",\"new\":\"Claude\"}"#))
+                    }
+                    XCTAssertEqual(request.url?.host, "api.openai.com")
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-openai")
+                    XCTAssertNil(request.value(forHTTPHeaderField: "x-goog-api-key"))
+                    return (200, try Self.completionText(#"{"old":"Cloud","new":"Claude"}"#))
+                }
+                let learner = CorrectionLearner(providers: [GoogleSpeechProvider(session: session),
+                                                             OpenAISpeechProvider(session: session)])
+                let output = await learner.identify(original: "Cloud", edited: "Claude", settings: settings.correction) { provider in
+                    XCTAssertEqual(provider, id)
+                    return "fixture-\(provider.rawValue)"
+                }
+                XCTAssertEqual(output.route, .model)
+                XCTAssertEqual(output.term, "Claude")
+                XCTAssertEqual(StubURLProtocol.requestCount, 1)
+            }
+        }
+    }
+
+    func testHT12CLocalUnchangedAndDisabledLearningNeverRequestCloud() async {
+        let session = makeSession { _ in
+            XCTFail("Local or ineligible edit reached a provider")
+            throw URLError(.badURL)
+        }
+        var settings = DictationSettings()
+        settings.followsProvider = true
+        XCTAssertFalse(settings.learns(original: "Cloud", edited: "Cloud"))
+        settings.learnDictionaryCorrections = false
+        XCTAssertFalse(settings.learns(original: "Cloud", edited: "Claude"))
+        settings.learnDictionaryCorrections = true
+        settings.followsProvider = false
+        XCTAssertTrue(settings.learns(original: "Cloud", edited: "Claude"))
+        let learner = CorrectionLearner(providers: [GoogleSpeechProvider(session: session),
+                                                     OpenAISpeechProvider(session: session)])
+        let result = await learner.identify(original: "Cloud", edited: "Claude", settings: settings.correction) { _ in
+            XCTFail("Local mode needed a key")
+            return nil
+        }
+        XCTAssertEqual(result.route, .local)
+        XCTAssertEqual(StubURLProtocol.requestCount, 0)
     }
 }

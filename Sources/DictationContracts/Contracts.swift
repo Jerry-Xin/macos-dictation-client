@@ -67,7 +67,23 @@ public struct FocusAnchor: Sendable {
     }
 }
 
+/// A distinct trace per request. A failed second step still records the successful first step.
+public final class RequestTrace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var steps: [String] = []
+    private var raw: String?
+    public func record(_ model: String, transcript: String? = nil) {
+        lock.withLock {
+            steps.append(model)
+            raw = transcript
+        }
+    }
+    public var models: [String] { lock.withLock { steps } }
+    public var transcript: String? { lock.withLock { raw } }
+}
+
 public struct ProviderRequest: Sendable {
+    public let trace = RequestTrace()
     public let audio: AudioRecording
     public let mode: DictationMode
     public let vocabulary: [String]
@@ -165,6 +181,7 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var phase: SessionPhase
     public var message: String
     public var result: String?
+    public var needsResultRecovery = false
     public var sourceText: String?
     public var canRetry: Bool
     public var canReplace: Bool

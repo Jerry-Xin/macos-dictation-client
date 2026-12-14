@@ -1,4 +1,7 @@
+import AppUI
+import CryptoKit
 import DictationContracts
+@testable import LocalData
 import Foundation
 import SessionCore
 import XCTest
@@ -155,6 +158,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(target.deliveries.map { $0.0 }, ["测试成稿"])
         XCTAssertEqual(session.snapshot.result, "测试成稿")
         XCTAssertEqual(session.snapshot.message, "已发出粘贴指令")
+        XCTAssertTrue(session.snapshot.needsResultRecovery)
         XCTAssertEqual(history.map(\.text), ["测试成稿"])
     }
 
@@ -357,10 +361,17 @@ final class SessionTests: XCTestCase {
 @MainActor private final class RecorderDouble: AudioRecorder {
     var starts = 0
     var hasSpeech = true
+    var wav = Data([1])
+    var startError: DictationError?
+    var stopError: DictationError?
 
-    func start() throws { starts += 1 }
+    func start() throws {
+        starts += 1
+        if let startError { throw startError }
+    }
     func stop() throws -> AudioRecording {
-        AudioRecording(wav: Data([1]), duration: 1, hasSpeech: hasSpeech)
+        if let stopError { throw stopError }
+        return AudioRecording(wav: wav, duration: 1, hasSpeech: hasSpeech)
     }
     func cancel() {}
 }
@@ -416,5 +427,316 @@ private actor PendingReply {
     func finish(_ value: String) {
         continuation?.resume(returning: value)
         continuation = nil
+    }
+}
+
+/// Observe the same event sequence that drives HistoryController, independent of onResult.
+@MainActor private final class ArchiveProbe {
+    var entries: [HistoryEntry] = []
+    var events: [String] = []
+    var audio: [UUID: Data] = [:]
+
+    func receive(_ event: HistoryEvent) {
+        XCTAssertTrue(event.apply(to: &entries))
+        switch event {
+        case let .begin(entry, wav):
+            events.append("begin")
+            XCTAssertEqual(entry.status, .processing)
+            XCTAssertEqual(entry.hasAudio, wav != nil)
+            audio[entry.id] = wav
+        case let .complete(_, attempt): events.append(attempt.status.rawValue)
+        case let .delivery(_, status): events.append(status)
+        case let .abandon(id):
+            events.append("abandon")
+            audio[id] = nil
+        default: XCTFail("Unexpected coordinator event")
+        }
+    }
+}
+
+extension SessionTests {
+    @MainActor func testHT02CDisabledArchiveAllowsDictationAndTransientRetryOnly() async {
+        var settings = DictationSettings()
+        settings.historyRetention = .disabled
+        settings.saveFinalText = true
+        XCTAssertFalse(settings.savesSubmission)
+        XCTAssertTrue(settings.observesSubmission)
+        settings.learnDictionaryCorrections = false
+        XCTAssertFalse(settings.observesSubmission)
+
+        for shouldRetry in [false, true] {
+            let probe = RetryProbe()
+            let target = TargetDouble()
+            let session = makeSession(RecorderDouble(), target, ProviderDouble { request in
+                if shouldRetry { return try await probe.process(request) }
+                return "首稿"
+            })
+            session.onArchive = { _ in XCTFail("Disabled history received an archive event") }
+            session.toggle(settings: settings)
+            session.toggle(settings: settings)
+            if shouldRetry {
+                await waitUntil { session.snapshot.canRetry }
+                XCTAssertTrue(target.deliveries.isEmpty)
+                session.retry()
+            }
+            await waitUntil { session.snapshot.phase == .idle }
+            XCTAssertEqual(target.deliveries.map(\.0), [shouldRetry ? "重试成稿" : "首稿"])
+            XCTAssertFalse(session.snapshot.canRetry)
+            session.retry()
+            XCTAssertEqual(session.snapshot.phase, .idle)
+            let sent = await probe.audioInputs
+            XCTAssertEqual(sent.count, shouldRetry ? 2 : 0)
+        }
+    }
+
+    @MainActor func testHT05HistoryTakeoverDismissesOnlyItsOwnRetryAndNeverReinserts() async throws {
+        let target = TargetDouble()
+        let probe = RetryProbe()
+        let session = makeSession(RecorderDouble(), target, ProviderDouble { try await probe.process($0) })
+        let archive = ArchiveProbe()
+        session.onArchive = archive.receive
+        session.toggle(settings: .init())
+        session.toggle(settings: .init())
+        await waitUntil { session.snapshot.canRetry }
+        let entry = try XCTUnwrap(archive.entries.first)
+        XCTAssertTrue(session.prepareHistoryRetry(for: UUID()))
+        XCTAssertTrue(session.snapshot.canRetry)
+        XCTAssertTrue(session.prepareHistoryRetry(for: entry.id))
+        XCTAssertEqual(session.snapshot.phase, .idle)
+        session.retry()
+        let calls = await probe.audioInputs
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(target.deliveries.isEmpty)
+        XCTAssertEqual(archive.entries.count, 1)
+    }
+
+    @MainActor func testHT05BSessionRetryAppendsWithoutASecondRecording() async throws {
+        let probe = RetryProbe()
+        let archive = ArchiveProbe()
+        let target = TargetDouble()
+        let session = makeSession(RecorderDouble(), target, ProviderDouble { try await probe.process($0) })
+        session.onArchive = archive.receive
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        await waitUntil { session.snapshot.canRetry }
+        let failed = try XCTUnwrap(archive.entries.first)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertNotNil(failed.original?.error)
+        session.retry()
+        session.retry()
+        await waitUntil { session.snapshot.phase == .idle }
+        XCTAssertEqual(archive.events, ["begin", "failed", "success", "inserted"])
+        XCTAssertEqual(archive.entries.map(\.id), [failed.id])
+        XCTAssertEqual(archive.entries.first?.date, failed.date)
+        XCTAssertEqual(archive.entries.first?.attempts.first, failed.original)
+        XCTAssertEqual(archive.entries.first?.original?.text, "重试成稿")
+        XCTAssertEqual(archive.audio, [failed.id: Data([1])])
+        XCTAssertEqual(target.deliveries.count, 1)
+    }
+
+    @MainActor func testHT05BHistoryRetryPreservesFirstSuccessAndCannotReviveDeletedOrExpiredAudio() async throws {
+        for expires in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let key = P256.KeyAgreement.PrivateKey()
+            let device = DeviceAgreement { _, peer in (Data([1]), try key.sharedSecretFromKeyAgreement(with: peer)) }
+            // Keep all rows initially, then shorten to a day against a two-day-ahead clock.
+            let future = Date().addingTimeInterval(2 * 86_400)
+            let store = LocalHistory(fileURL: root.appendingPathComponent("test.json"), device: device, now: { future })
+            var settings = DictationSettings()
+            settings.historyRetention = .forever
+            let model = PreferencesModel(settings: settings)
+            let controller = HistoryController(model: model, store: store)
+            let target = TargetDouble()
+            let recorder = RecorderDouble()
+            let wav = HistoryAudio.header(pcmBytes: 32_000) + Data(repeating: 3, count: 32_000)
+            recorder.wav = wav
+            let session = makeSession(recorder, target, ProviderDouble { _ in throw DictationError.networkUnavailable })
+            session.onArchive = { controller.enqueue($0) }
+            session.toggle(settings: settings)
+            session.toggle(settings: settings)
+            await waitUntil { session.snapshot.canRetry && !controller.busy }
+            let initial = try XCTUnwrap(model.history.first)
+            XCTAssertEqual(initial.status, .failed)
+            XCTAssertTrue(initial.hasAudio)
+            let id = initial.id
+            for text in ["首次成功", "第二次成功"] {
+                controller.retry(id, using: ProviderDouble { request in
+                    XCTAssertEqual(request.audio.wav, wav)
+                    return text
+                }, mode: .dictate) { "test-key" }
+                controller.retry(id, using: ProviderDouble { _ in
+                    XCTFail("Duplicate retry was dispatched")
+                    return ""
+                }, mode: .dictate) { "test-key" }
+                await waitUntil { model.retrying.isEmpty && !controller.busy }
+                XCTAssertEqual(model.history.map(\.text), ["首次成功"])
+                XCTAssertEqual(model.history.first?.attempts.last?.text, text)
+            }
+            let archived = try XCTUnwrap(store.load(retention: .forever).first)
+            XCTAssertEqual(archived.attempts.map(\.status), [.failed, .success, .success])
+            XCTAssertEqual(archived.original?.text, "首次成功")
+            XCTAssertEqual(archived.attempts.first?.error, initial.attempts.first?.error)
+            XCTAssertEqual(try store.wav(for: id), wav)
+            XCTAssertTrue(target.deliveries.isEmpty)
+
+            let delayed = PendingReply()
+            controller.retry(id, using: ProviderDouble { _ in await delayed.get() }, mode: .dictate) { "test-key" }
+            await waitUntil { await delayed.isWaiting }
+            if expires {
+                model.settings.historyRetention = .day1
+                controller.enqueue()
+            } else {
+                model.onDeleteHistory(id)
+            }
+            await waitUntil { model.history.isEmpty && !controller.busy }
+            await delayed.finish("迟到回调")
+            await waitUntil { model.retrying.isEmpty && !controller.busy }
+            XCTAssertTrue(model.history.isEmpty)
+            XCTAssertTrue(try store.load(retention: .forever).isEmpty)
+            let file = root.appendingPathComponent("test.archive/\(id.uuidString).flac.enc")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertTrue(target.deliveries.isEmpty)
+        }
+    }
+
+    @MainActor func testHT06ASilenceKeepsPlayableAudioAndWaitsForExplicitHistoryRetry() throws {
+        let recorder = RecorderDouble()
+        recorder.wav = HistoryAudio.header(pcmBytes: 32_000) + Data(repeating: 0, count: 32_000)
+        recorder.hasSpeech = false
+        let archive = ArchiveProbe()
+        let target = TargetDouble()
+        let session = makeSession(recorder, target, ProviderDouble { _ in
+            XCTFail("Silent audio must not be uploaded automatically")
+            return ""
+        })
+        session.onArchive = archive.receive
+        session.toggle(settings: DictationSettings())
+        session.toggle(settings: DictationSettings())
+        XCTAssertEqual(archive.events, ["begin", "silent"])
+        XCTAssertEqual(session.snapshot.phase, .idle)
+        XCTAssertFalse(session.snapshot.canRetry)
+        XCTAssertTrue(target.deliveries.isEmpty)
+        let entry = try XCTUnwrap(archive.entries.first)
+        XCTAssertTrue(entry.hasAudio)
+        XCTAssertTrue(entry.attempts.first?.models.isEmpty == true)
+        let bytes = try XCTUnwrap(archive.audio[entry.id])
+        XCTAssertEqual(bytes, recorder.wav)
+        let retry = try HistoryPipeline.retryRequest(for: entry, wav: bytes, mode: .dictate, settings: DictationSettings())
+        XCTAssertTrue(retry.audio.hasSpeech)
+        XCTAssertEqual(retry.audio.wav, bytes)
+    }
+
+    @MainActor func testHT06AZeroBytesAndDeviceFailuresHaveNoRetryOrRecording() throws {
+        for condition in ["zero", "noSamples", "device", "stop"] {
+            let recorder = RecorderDouble()
+            switch condition {
+            case "zero": recorder.wav = Data()
+            case "noSamples": recorder.stopError = .emptyAudio
+            case "device": recorder.startError = .audioUnavailable
+            default: recorder.stopError = .recordingFailed
+            }
+            let archive = ArchiveProbe()
+            let target = TargetDouble()
+            let session = makeSession(recorder, target, ProviderDouble { _ in
+                XCTFail("A device error reached a provider")
+                return ""
+            })
+            session.onArchive = archive.receive
+            session.toggle(settings: DictationSettings())
+            if session.snapshot.phase == .recording { session.toggle(settings: DictationSettings()) }
+            XCTAssertEqual(archive.events, ["begin", "failed"])
+            XCTAssertTrue(archive.audio.isEmpty)
+            XCTAssertFalse(session.snapshot.canRetry)
+            XCTAssertTrue(target.deliveries.isEmpty)
+            let entry = try XCTUnwrap(archive.entries.first)
+            XCTAssertFalse(entry.hasAudio)
+            let cause: DictationError = condition == "device" ? .audioUnavailable : .recordingFailed
+            XCTAssertEqual(entry.original?.error, cause.description(in: .chinese))
+            XCTAssertEqual(session.snapshot.phase, .failed)
+            XCTAssertEqual(session.snapshot.message, cause.description(in: .chinese))
+            do {
+                _ = try HistoryPipeline.retryRequest(for: entry, wav: Data(), mode: .dictate, settings: DictationSettings())
+                XCTFail("A missing recording cannot be retried")
+            } catch let error as DictationError { XCTAssertEqual(error, .invalidRequest) }
+        }
+    }
+
+    @MainActor func testHT06BEmptySpeechResultIsQuietAndDistinctFromServiceFailure() async throws {
+        let failures: [DictationError] = [.networkUnavailable, .quotaExceeded, .providerUnavailable(status: 503)]
+        let variants: [(ProviderDouble, DictationError?)] = [
+            (ProviderDouble { _ in "" }, nil), (ProviderDouble { _ in " \n " }, nil),
+            (ProviderDouble { _ in throw DictationError.noTranscript }, nil)
+        ] + failures.map { failure in (ProviderDouble { _ in throw failure }, failure) }
+        for (provider, failure) in variants {
+            let archive = ArchiveProbe()
+            let target = TargetDouble()
+            let session = makeSession(RecorderDouble(), target, provider)
+            session.onArchive = archive.receive
+            session.toggle(settings: DictationSettings())
+            session.toggle(settings: DictationSettings())
+            await waitUntil { session.snapshot.phase != .processing }
+            XCTAssertEqual(archive.events, ["begin", failure == nil ? "empty" : "failed"])
+            let entry = try XCTUnwrap(archive.entries.first)
+            XCTAssertEqual(entry.original?.error, failure?.description(in: .chinese))
+            XCTAssertEqual(archive.audio[entry.id], Data([1]))
+            XCTAssertTrue(entry.text.isEmpty)
+            XCTAssertNil(session.snapshot.result)
+            XCTAssertEqual(session.snapshot.phase, failure == nil ? .idle : .failed)
+            XCTAssertEqual(session.snapshot.canRetry, failure != nil)
+            XCTAssertTrue(target.deliveries.isEmpty)
+        }
+    }
+
+    @MainActor func testHT06CCancelDuringRecordingOrProcessingDiscardsArchiveAndLateReply() async {
+        for duringProcessing in [false, true] {
+            let reply = PendingReply()
+            let target = TargetDouble()
+            let archive = ArchiveProbe()
+            let session = makeSession(RecorderDouble(), target, ProviderDouble { _ in await reply.get() })
+            session.onArchive = archive.receive
+            session.toggle(settings: DictationSettings())
+            if duringProcessing {
+                session.toggle(settings: DictationSettings())
+                await waitUntil { await reply.isWaiting }
+                XCTAssertEqual(archive.entries.first?.status, .processing)
+            }
+            session.cancel()
+            if duringProcessing {
+                await reply.finish("迟到结果")
+                await waitUntil { await reply.didReturn }
+                await Task.yield()
+            }
+            XCTAssertEqual(archive.events, duringProcessing ? ["begin", "abandon"] : [])
+            XCTAssertTrue(archive.entries.isEmpty)
+            XCTAssertTrue(archive.audio.isEmpty)
+            XCTAssertTrue(target.deliveries.isEmpty)
+            XCTAssertEqual(session.snapshot.phase, .idle)
+            XCTAssertFalse(session.snapshot.canRetry)
+        }
+    }
+
+    @MainActor func testHT06CWritebackReceiptNeverReplacesRecognizedTextOrPastesTwice() async throws {
+        for result in [DeliveryResult.inserted, .pasteRequested, .previewRequired, .unknown] {
+            let archive = ArchiveProbe()
+            let target = TargetDouble()
+            target.result = result
+            let session = makeSession(RecorderDouble(), target, ProviderDouble { _ in " 首稿 " })
+            session.onArchive = archive.receive
+            session.toggle(settings: DictationSettings())
+            session.toggle(settings: DictationSettings())
+            await waitUntil { archive.entries.first?.delivery != nil }
+            let entry = try XCTUnwrap(archive.entries.first)
+            XCTAssertEqual(archive.events, ["begin", "success", String(describing: result)])
+            XCTAssertEqual(entry.status, .success)
+            XCTAssertEqual(entry.id, target.anchor?.id)
+            XCTAssertEqual(entry.text, "首稿")
+            XCTAssertEqual(entry.delivery, String(describing: result))
+            XCTAssertEqual(session.snapshot.result, entry.text)
+            let success = result == .inserted || result == .pasteRequested
+            XCTAssertEqual(session.snapshot.phase, success ? .idle : .preview)
+            session.retry()
+            XCTAssertEqual(target.deliveries.map(\.0), ["首稿"])
+        }
     }
 }

@@ -5,6 +5,8 @@ import OSLog
 @MainActor public final class SessionCoordinator {
     private struct Session {
         let id = UUID()
+        let startedAt = Date()
+        var entryID: UUID { anchor?.id ?? id }
         let settings: DictationSettings
         let anchor: FocusAnchor?
         var authorizedKey: String?
@@ -27,6 +29,7 @@ import OSLog
         didSet { onChange?(snapshot) }
     }
     public var onChange: ((SessionSnapshot) -> Void)?
+    public var onArchive: ((HistoryEvent) -> Void)?
     public var onResult: ((HistoryEntry) -> Void)?
     private var language: InterfaceLanguage = .chinese
 
@@ -57,8 +60,18 @@ import OSLog
     public func cancel() {
         if snapshot.phase == .delivering { return }
         if let id = session?.id { logger.notice("cancel session=\(id.uuidString, privacy: .public)") }
+        if snapshot.phase == .processing, let session {
+            archive(.abandon(session.entryID), session)
+        }
         clearSession()
         snapshot = SessionSnapshot()
+    }
+
+    /// A history retry may take over a failed HUD session, never an active upload.
+    public func prepareHistoryRetry(for id: UUID) -> Bool {
+        guard session?.entryID == id else { return true }
+        if snapshot.phase == .failed { cancel(); return true }
+        return snapshot.phase != .processing && snapshot.phase != .delivering
     }
 
     public func retry() {
@@ -139,9 +152,29 @@ import OSLog
             startTimer(for: maximumDuration) { $0.stop() }
         } catch {
             guard session?.id == pending.id else { return }
+            if self.session?.authorizedKey != nil { beginHistory(pending, audio: nil, failure: error as? DictationError) }
             logger.error("start failed session=\(id, privacy: .public) credential_prepared=\(self.session?.authorizedKey != nil, privacy: .public) code=\((error as NSError).code, privacy: .public)")
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
+        }
+    }
+
+    private func archive(_ event: HistoryEvent, _ session: Session) {
+        if session.settings.historyRetention != .disabled { onArchive?(event) }
+    }
+
+    private func beginHistory(_ session: Session, audio: AudioRecording?, failure: DictationError? = nil) {
+        let settings = session.settings
+        let entry = HistoryEntry(id: session.entryID, date: session.startedAt, mode: settings.mode,
+            provider: settings.provider, appName: session.anchor?.appName, text: "",
+            audioDuration: audio?.duration ?? 0, status: .processing, hasAudio: audio != nil,
+            requiresSelection: settings.mode == .rewrite || (settings.mode == .ask && session.anchor?.selectedText != nil))
+        archive(.begin(entry, audio?.wav), session)
+        if audio == nil || audio?.hasSpeech == false {
+            archive(.complete(entry.id, HistoryAttempt(provider: settings.provider, mode: settings.mode,
+                language: settings.languageHint, target: settings.targetLanguage,
+                error: audio == nil ? (failure ?? .recordingFailed).description(in: language) : nil,
+                status: audio == nil ? .failed : .silent)), session)
         }
     }
 
@@ -151,16 +184,18 @@ import OSLog
         do {
             let audio = try recorder.stop()
             logger.notice("recording stopped session=\(session.id.uuidString, privacy: .public) duration_seconds=\(audio.duration, privacy: .public) has_speech=\(audio.hasSpeech, privacy: .public)")
-            guard audio.hasSpeech else { throw DictationError.emptyAudio }
+            guard !audio.wav.isEmpty else { throw DictationError.emptyAudio }
+            beginHistory(session, audio: audio)
+            guard audio.hasSpeech else { cancel(); return }
             session.audio = audio
             self.session = session
             process(session, audio: audio)
-        } catch DictationError.emptyAudio {
-            cancel()
         } catch {
+            let failure = (error as? DictationError) == .audioUnavailable ? DictationError.audioUnavailable : .recordingFailed
+            beginHistory(session, audio: nil, failure: failure)
             logger.error("stop failed session=\(session.id.uuidString, privacy: .public) code=\((error as NSError).code, privacy: .public)")
             clearSession()
-            snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
+            snapshot = SessionSnapshot(phase: .failed, message: failure.description(in: language))
         }
     }
 
@@ -170,6 +205,8 @@ import OSLog
         let sessionID = session.id
         let id = sessionID.uuidString
         guard let provider = providers[settings.provider] else {
+            archive(.complete(session.entryID, HistoryAttempt(provider: settings.provider, mode: settings.mode,
+                error: DictationError.unsupportedMode.description(in: language), status: .failed)), session)
             recoverableFailure(DictationError.unsupportedMode)
             return
         }
@@ -200,6 +237,8 @@ import OSLog
                 let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
                 logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
                 self.session?.audio = nil
+                archive(.complete(current.entryID, HistoryPipeline.attempt(request, provider: settings.provider,
+                    text: trimmed, language: language)), current)
                 onResult?(HistoryEntry(
                     id: sessionID, mode: settings.mode, provider: settings.provider,
                     appName: current.anchor?.appName, text: trimmed, audioDuration: audio.duration
@@ -207,6 +246,8 @@ import OSLog
                 await deliver(trimmed, from: current)
             } catch {
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
+                archive(.complete(current.entryID, HistoryPipeline.attempt(request, provider: settings.provider,
+                    error: error, language: language)), current)
                 recoverableFailure(error)
             }
         }
@@ -230,6 +271,7 @@ import OSLog
             return
         }
         guard let anchor = session.anchor, anchor.isEditable else {
+            archive(.delivery(session.entryID, "previewRequired"), session)
             logger.notice("preview session=\(session.id.uuidString, privacy: .public) reason=no_editable_field")
             releaseAnchor()
             let needsAccessibility = !accessibilityAllowed()
@@ -251,14 +293,15 @@ import OSLog
         if let id = session?.id {
             logger.notice("writeback session=\(id.uuidString, privacy: .public) result=\(String(describing: delivery), privacy: .public) replacing=\(replacing, privacy: .public)")
         }
+        if let session { archive(.delivery(session.entryID, String(describing: delivery)), session) }
         releaseAnchor()
         switch delivery {
         case .inserted:
             snapshot = SessionSnapshot(message: replacing ? language.text("已替换原选区", "Selection replaced") : language.text("已粘贴", "Pasted"), result: text)
         case .pasteRequested:
-            snapshot = SessionSnapshot(
-                message: language.text("已发出粘贴指令", "Paste requested"), result: text
-            )
+            var receipt = SessionSnapshot(message: language.text("已发出粘贴指令", "Paste requested"), result: text)
+            receipt.needsResultRecovery = true
+            snapshot = receipt
         case .previewRequired:
             let needsAccessibility = !accessibilityAllowed()
             let message = needsAccessibility
@@ -276,7 +319,8 @@ import OSLog
         let id = session?.id.uuidString ?? "-"
         if let error = error as? DictationError, error == .emptyAudio || error == .noTranscript {
             logger.notice("request ended without transcript session=\(id, privacy: .public)")
-            cancel()
+            clearSession()
+            snapshot = SessionSnapshot()
             return
         }
         let errorCode = (error as NSError).code

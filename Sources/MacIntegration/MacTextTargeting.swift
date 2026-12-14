@@ -15,10 +15,12 @@ public final class MacTextTargeting: TextTargeting {
     private var delivering = false
     private var correction: (observer: MacCorrectionObservation, focus: Focus, placeholder: String?)?
 
-    /// Only confirmed ordinary insertions can produce these term candidates.
-    public var onSubmittedCorrection: ((String, String, UUID) -> Void)? {
-        didSet { if onSubmittedCorrection == nil { stopObservingCorrection() } }
+    /// Original, submitted span, chronological anchor IDs, enter/send/search.
+    /// Unmodified submissions are eligible for history without dictionary work.
+    public var onSubmission: ((String, String, [UUID], String) -> Void)? {
+        didSet { if onSubmission == nil { stopObservingCorrection() } }
     }
+    public var observationSeconds: Int = 60
 
     public init() {}
 
@@ -111,7 +113,7 @@ public final class MacTextTargeting: TextTargeting {
             ?? boundedEditorContents(in: focus.field, readWebChildren: web)
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
                             textAtCapture: textAtCapture)
-        if onSubmittedCorrection != nil {
+        if onSubmission != nil {
             snapshot?.placeholder = attribute("AXPlaceholderValue", in: focus.field) as? String
         }
         logger.info("capture ready: anchor=\(anchor.id.uuidString, privacy: .public) web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
@@ -353,7 +355,7 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func armCorrectionObservation(for text: String, in target: Snapshot, awaitingPasteReadback: Bool = false) {
-        guard onSubmittedCorrection != nil else { return }
+        guard onSubmission != nil else { return }
         let inserted = target.web ? normalizeWebLineEndings(text) : text
         let insertionSpan: DictatedCorrectionSpan?
         var needsReadback = awaitingPasteReadback
@@ -382,13 +384,17 @@ public final class MacTextTargeting: TextTargeting {
             return
         }
         let before = target.textAtCapture.map { target.web ? normalizeWebLineEndings($0) : $0 }
-        let combined = before.flatMap { target.prior?.extending(with: insertion, before: $0) }
+        let group = ObservedDictation(insertion: insertion, id: target.id, prior: target.prior, before: before)
         if target.prior != nil {
-            logger.notice("correction continuation anchor=\(target.id.uuidString, privacy: .public) merged=\(combined != nil, privacy: .public)")
+            logger.notice("correction continuation anchor=\(target.id.uuidString, privacy: .public) segments=\(group.anchorIDs.count, privacy: .public)")
         }
-        let span = combined ?? insertion.observationBounds()
         let observer = MacCorrectionObservation(
-            anchorID: target.id, pid: target.focus.pid, span: span, awaitingPasteReadback: needsReadback,
+            group: group, observationSeconds: observationSeconds,
+            delayedInsertion: needsReadback ? insertion.observationBounds() : nil,
+            canRead: {
+                AXIsProcessTrusted() && !IsSecureEventInputEnabled()
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid
+            },
             readDraft: { [weak self] in
                 self?.correctionDraft(at: target, allowingFocusOn: $0) ?? CorrectionEditorRead(failure: .ownerUnavailable)
             },
@@ -398,7 +404,7 @@ public final class MacTextTargeting: TextTargeting {
             submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: target) },
             keyboardSearch: target.web && attribute(kAXSubroleAttribute, in: target.focus.field) as? String == "AXSearchField",
             readPageState: { [weak self] in self?.correctionPageState(in: target, includeURL: $0) ?? (false, nil) },
-            onCorrection: { [weak self] in self?.onSubmittedCorrection?($0, $1, target.id) },
+            onSubmission: { [weak self] in self?.onSubmission?($0, $1, $2, $3) },
             onEnd: { [weak self] observer in
                 if self?.correction?.observer === observer { self?.correction = nil }
             }
@@ -457,6 +463,10 @@ public final class MacTextTargeting: TextTargeting {
         }
         guard !isSecureField(target.focus.field) else { return CorrectionEditorRead(failure: .secure) }
         if afterSubmission {
+            if let current = focusedField(in: application), !target.focus.matches(current),
+               isSecureField(current.field) || looksLikeEditor(current.field) {
+                return CorrectionEditorRead(failure: .differentField)
+            }
             // The submit handler may move focus off the composer. The caller
             // already verified that the original window is still active.
             guard belongsToWindow(target.focus.field, pid: target.focus.pid, window: target.focus.window),
@@ -570,7 +580,7 @@ public final class MacTextTargeting: TextTargeting {
         let menuOnly: Bool
         let textAtCapture: String?
         var placeholder: String?
-        var prior: DictatedCorrectionSpan?
+        var prior: ObservedDictation?
     }
 
     private struct DeferredEditor {

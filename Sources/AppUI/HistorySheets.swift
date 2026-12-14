@@ -1,0 +1,282 @@
+import AppKit
+import DictationContracts
+import SwiftUI
+
+enum HistoryPresentation {
+    static func difference(_ original: String, _ final: String) -> String? {
+        guard original != final else { return nil }
+        let left = Array(original), right = Array(final)
+        var head = 0, tail = 0
+        while head < min(left.count, right.count), left[head] == right[head] { head += 1 }
+        while tail + head < min(left.count, right.count), left[left.count - 1 - tail] == right[right.count - 1 - tail] { tail += 1 }
+        func word(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber || c == "_") }
+        // Include word boundaries, e.g. Cloud → Claude, instead of just the changed letters.
+        if head < left.count, head < right.count, word(left[head]), word(right[head]) {
+            while head > 0, word(left[head - 1]) { head -= 1 }
+        }
+        if tail > 0, left.count > tail, right.count > tail, word(left[left.count-tail-1]), word(right[right.count-tail-1]) {
+            while tail > 0, word(left[left.count - tail]) { tail -= 1 }
+        }
+        let a = String(left[head..<(left.count-tail)])
+        let b = String(right[head..<(right.count-tail)])
+        return "\(a.isEmpty ? "∅" : a) → \(b.isEmpty ? "∅" : b)"
+    }
+
+    static func selectedForExport(_ entry: HistoryEntry) -> Bool {
+        entry.status == .success && entry.submission != nil && entry.hasAudio
+    }
+}
+
+struct HistoryDetails: View {
+    let id: UUID
+    @ObservedObject var model: PreferencesModel
+    @ObservedObject var player: HistoryPlayer
+    @Environment(\.dismiss) private var dismiss
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(l.text("查看全部内容", "Transcript details")).font(.title2.bold())
+                Spacer()
+                Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 26, height: 26) }
+                    .keyboardShortcut(.cancelAction).buttonStyle(.plain).accessibilityLabel(l.text("关闭", "Close"))
+            }
+            if let e = model.history.first(where: { $0.id == id }) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if e.hasAudio {
+                            if player.current == e.id { PlaybackStrip(id: id, player: player, model: model) }
+                            else {
+                                Button { player.toggle(id, model: model) } label: {
+                                    Label(l.text("播放录音", "Play recording"), systemImage: "play.fill")
+                                }.buttonStyle(HTButtonStyle())
+                            }
+                        } else { Text(l.text("无可用录音", "No recording available")).foregroundStyle(HTTheme.muted) }
+                        block(l.text("原始识别", "Original result"), e.line(l), copy: !e.text.isEmpty)
+                        if let transcript = e.original?.transcript, transcript != e.text {
+                            block(l.text("转录中间稿", "Transcription step"), transcript)
+                        }
+                        submission(e)
+                        Divider()
+                        metadata(e)
+                        if e.attempts.count > 1 {
+                            Divider()
+                            Text(l.text("识别与重试记录", "Recognition attempts")).font(.headline)
+                            ForEach(Array(e.attempts.enumerated()), id: \.element.id) { index, attempt in
+                                let label = index == 0 ? l.text("首次", "First") : l.text("重试 \(index)", "Retry \(index)")
+                                let description = ([label, attempt.provider.title, attempt.mode.title(in: l)] + attempt.models).joined(separator: " · ")
+                                block(description, attemptText(attempt), copy: !attempt.text.isEmpty)
+                            }
+                        }
+                    }.padding(.trailing, 12).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else { Text(l.text("记录已删除或过期。", "Record expired or deleted.")) }
+        }.padding(24).frame(width: 550, height: 480).background(HTTheme.paper)
+    }
+
+    private func attemptText(_ item: HistoryAttempt) -> String {
+        if !item.text.isEmpty { return item.text }
+        if let error = item.error { return error }
+        return item.status == .silent ? l.text("音频无声", "Silent audio") : l.text("未识别到文字", "No transcript")
+    }
+
+    @ViewBuilder private func submission(_ entry: HistoryEntry) -> some View {
+        if let value = entry.submission {
+            let action = value.action == "search" ? l.text("搜索", "Search") :
+                (value.action == "enter" ? l.text("回车提交", "Return") : l.text("发送", "Send"))
+            let count = value.entryIDs.count
+            let suffix = count > 1 ? l.text(" · 本次提交共 \(count) 段", " · \(count) recordings") : ""
+            let original = value.original ?? value.entryIDs.compactMap { id in model.history.first(where: { $0.id == id })?.text }.joined()
+            if count > 1 { block(l.text("合并原稿", "Combined original"), original) }
+            if let difference = HistoryPresentation.difference(original, value.text) {
+                block(l.text("最终使用", "Final text") + " · " + action + suffix, value.text)
+                Text(difference).foregroundStyle(HTTheme.accent).textSelection(.enabled)
+                    .padding(10).background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 9))
+            } else {
+                block(l.text("最终使用", "Final text") + " · " + action + suffix,
+                      l.text("与原始识别相同", "Unchanged"), copy: false)
+            }
+            if let route = value.learning {
+                field(l.text("词典学习", "Learning"), learningTitle(route))
+            }
+            if let model = value.correctionModel { field(l.text("纠错模型", "Correction model"), model) }
+        } else {
+            Text(l.text("未确认最终内容", "Final text not confirmed")).foregroundStyle(HTTheme.muted)
+        }
+    }
+
+    private func learningTitle(_ route: String) -> String {
+        switch route {
+        case "added": return l.text("已添加词条", "Added to dictionary")
+        case "undone": return l.text("已撤销", "Undone")
+        case "off": return l.text("未开启", "Off")
+        case "unchanged": return l.text("无修改", "No edits")
+        case "model": return l.text("未新增词条", "No new term")
+        default: return l.text("本地处理，未新增词条", "Processed locally, no new term")
+        }
+    }
+
+    @ViewBuilder private func metadata(_ e: HistoryEntry) -> some View {
+        let result = e.original
+        field(l.text("录音时间", "Recorded"), e.date.formatted(.dateTime.year().month().day().hour().minute().second().locale(Locale(identifier: l.usesChinese ? "zh_CN" : "en_US"))) + String(format: " · %.1f s", e.audioDuration))
+        if let app = e.appName { field(l.text("应用", "Application"), app) }
+        field(l.text("听写模式", "Mode"), (result?.mode ?? e.mode).title(in: l))
+        field(l.text("模型服务", "Provider"), (result?.provider ?? e.provider).title)
+        if let result {
+            field(l.text("输入语言", "Input language"), result.language ?? l.text("自动识别", "Automatic"))
+            if let target = result.target { field(l.text("翻译目标", "Translate to"), target) }
+            if !result.models.isEmpty { field(l.text("听写模型", "Models"), result.models.joined(separator: " → ")) }
+        }
+        if let delivery = e.delivery {
+            let status: String = switch delivery {
+            case "inserted": l.text("已写入", "Inserted")
+            case "pasteRequested": l.text("已请求粘贴", "Paste requested")
+            case "previewRequired": l.text("未写入，可复制", "Not inserted, copy available")
+            default: l.text("结果未确认", "Not confirmed")
+            }
+            field(l.text("写回", "Writeback"), status)
+        }
+    }
+    private func field(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(title).foregroundStyle(HTTheme.muted).frame(width: 118, alignment: .leading)
+            Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    private func block(_ title: String, _ value: String, copy: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title).font(.callout.weight(.medium)).foregroundStyle(HTTheme.muted)
+                Spacer()
+                if copy {
+                    Button { copyHistoryText(value) } label: { Image(systemName: "square.on.square") }
+                        .buttonStyle(.plain).accessibilityLabel(l.text("复制", "Copy ") + title)
+                }
+            }
+            Text(value).font(.system(size: 15)).lineSpacing(4).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct RetryView: View {
+    let entry: HistoryEntry
+    @ObservedObject var model: PreferencesModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var provider: ProviderID
+    @State private var verbatim = false
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+
+    init(entry: HistoryEntry, model: PreferencesModel) {
+        self.entry = entry
+        self.model = model
+        _provider = State(initialValue: entry.provider)
+    }
+
+    var body: some View {
+        let needsContext = entry.requiresSelection || entry.mode == .rewrite
+        let available = model.configuredProviders.contains(provider)
+        VStack(alignment: .leading, spacing: 16) {
+            Text(l.text("重新识别录音", "Retry recording")).font(.title2.bold())
+            Picker(l.text("模型服务", "Service"), selection: $provider) {
+                ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
+            }.pickerStyle(.segmented)
+            if needsContext {
+                Text(l.text("原选区未保存。重试仅使用录音，不会读取当前选区。", "Original selection unavailable. Retry only the recording."))
+                Toggle(l.text("仅逐字转写录音", "Transcribe audio only"), isOn: $verbatim)
+            } else if entry.mode != .verbatim {
+                Toggle(l.text("改用逐字转写", "Use verbatim mode"), isOn: $verbatim)
+            }
+            let chosen = verbatim ? DictationMode.verbatim : entry.mode
+            let modelName = provider == .openAI ? (chosen == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5") : "gemini-transcribe-1"
+            Text(chosen.title(in: l) + " · " + modelName).foregroundStyle(HTTheme.muted)
+            if !available {
+                Text(l.text("请先配置 \(provider.title) 的 API Key。", "Configure a \(provider.title) key first.")).foregroundStyle(.orange)
+            }
+            Text(l.text("将把录音发送到 \(provider.title)，可能产生 API 费用。保留原稿，不会粘贴到输入框。",
+                        "Sends audio to \(provider.title). API fees may apply. Keeps the original and never pastes."))
+                .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(l.text("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(HTButtonStyle())
+                Button(l.text("重试", "Retry")) {
+                    model.onRetryHistory(entry.id, provider, verbatim ? .verbatim : entry.mode)
+                    dismiss()
+                }.buttonStyle(HTButtonStyle(primary: true)).disabled(!available || (needsContext && !verbatim))
+            }
+        }.padding(24).frame(width: 394).background(HTTheme.paper)
+    }
+}
+
+struct HistoryExportView: View {
+    @ObservedObject var model: PreferencesModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected = Set<UUID>()
+    @State private var query = ""
+    @State private var working = false
+    @State private var error: String?
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(l.text("导出本地语料", "Export dataset")).font(.title2.bold())
+            Text(l.text("默认勾选有录音且确认提交的记录。导出的 WAV 和 JSONL 未加密，独立于应用保留期限，请先排除敏感内容。",
+                        "Confirmed recordings are preselected. Exported WAV and JSONL files are unencrypted and do not expire. Review for sensitive text."))
+                .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
+            TextField(l.text("筛选原文或终稿", "Filter by original or final text"), text: $query).textFieldStyle(.roundedBorder)
+            let entries = model.history.filter { HistoryFilter.all.matches($0, query: query) && $0.status != .processing }
+            HStack {
+                Button(l.text("选中筛选结果", "Select matches")) { selected = Set(entries.map(\.id)) }
+                Button(l.text("清空选择", "Deselect all")) { selected.removeAll() }
+                Spacer()
+                Text(l.text("已选 \(selected.count) 条", "\(selected.count) selected")).foregroundStyle(HTTheme.muted)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(entries) { item in
+                        Toggle(isOn: Binding(get: { selected.contains(item.id) }, set: {
+                            if $0 { selected.insert(item.id) } else { selected.remove(item.id) }
+                        })) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.mode.title(in: l) + " · " + item.provider.title + " · " + item.date.formatted()).font(.caption).foregroundStyle(HTTheme.muted)
+                                Text(item.line(l)).fixedSize(horizontal: false, vertical: true)
+                                if let final = item.submission?.text, final != item.text {
+                                    Text(final).foregroundStyle(HTTheme.accent).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        Divider()
+                    }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button(l.text("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(HTButtonStyle())
+                Button(l.text("导出…", "Export…")) { export() }
+                    .buttonStyle(HTButtonStyle(primary: true)).disabled(selected.isEmpty)
+            }
+        }
+        .disabled(working).padding(22).frame(width: 540, height: 482)
+        .onAppear { selected = Set(model.history.filter(HistoryPresentation.selectedForExport).map(\.id)) }
+        .onChange(of: model.history.map(\.id)) { selected.formIntersection(model.history.map(\.id)) }
+        .interactiveDismissDisabled(working)
+    }
+    private func export() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        let folder = parent.appendingPathComponent("HeyType-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        working = true
+        Task {
+            do {
+                try await model.exportData(Array(selected), folder)
+                dismiss()
+                NSWorkspace.shared.activateFileViewerSelecting([folder])
+            } catch { self.error = l.text("导出失败，请检查可用空间和所选记录。", "Export failed. Check storage and your selection.") }
+            working = false
+        }
+    }
+}

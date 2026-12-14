@@ -21,9 +21,12 @@ import SwiftUI
     }
 }
 
-@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let storage = LocalSettings()
-    private let localHistory = LocalHistory()
+    private lazy var history = HistoryController(model: preferences)
+    private var learnedSource: String?
+    private var learnedIDs = [UUID]()
+    private var lastSettingsPage: WorkspacePage = .general
     private let recorder = MacAudioRecorder()
     private let hotkey = MacHotkeyMonitor()
     private let textTarget = MacTextTargeting()
@@ -72,9 +75,9 @@ import SwiftUI
 
         bindPreferences()
         coordinator.onChange = { [weak self] in self?.updateSession($0) }
-        coordinator.onResult = { [weak self] in self?.appendHistory($0) }
+        coordinator.onArchive = { [weak self] in self?.history.enqueue($0) }
         applySettings(preferences.settings)
-        loadHistory()
+        history.enqueue()
         refreshPermissions()
         refreshCredentials()
         rebuildMenu()
@@ -101,7 +104,13 @@ import SwiftUI
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Let an in-flight paste finish its clipboard restoration.
-        coordinator.snapshot.phase == .delivering || writebackTestDelivering ? .terminateCancel : .terminateNow
+        if coordinator.snapshot.phase == .delivering || writebackTestDelivering { return .terminateCancel }
+        coordinator.cancel()
+        if history.busy {
+            history.flush { sender.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        }
+        return .terminateNow
     }
 
     private func bindPreferences() {
@@ -111,7 +120,7 @@ import SwiftUI
             let languageChanged = previousSettings?.interfaceLanguage != settings.interfaceLanguage
             storage.save(settings)
             applySettings(settings)
-            if retentionChanged { loadHistory() }
+            if retentionChanged { history.enqueue() }
             if languageChanged { rebuildMainMenu() }
             rebuildMenu()
         }
@@ -151,9 +160,14 @@ import SwiftUI
         preferences.onTestWriteback = { [weak self] in self?.testWriteback() }
         preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
         preferences.onSetLoginEnabled = { [weak self] in self?.setLoginEnabled($0) }
-        preferences.onDeleteHistory = { [weak self] id in
+        _ = history
+        preferences.onStartMode = { [weak self] in self?.performToggle(mode: $0) }
+        preferences.onCheckUpdates = { [weak self] in self?.checkForUpdates() }
+        preferences.onRetryHistory = { [weak self] id, provider, mode in
             guard let self else { return }
-            saveHistory(preferences.history.filter { $0.id != id })
+            guard coordinator.prepareHistoryRetry(for: id) else { return }
+            let service: any SpeechProvider = provider == .google ? GoogleSpeechProvider() : OpenAISpeechProvider()
+            history.retry(id, using: service, mode: mode) { [storage] in try storage.loadKey(provider) }
         }
     }
 
@@ -169,17 +183,27 @@ import SwiftUI
         if previousSettings?.showInDock != settings.showInDock {
             NSApp.setActivationPolicy(settings.showInDock ? .regular : .accessory)
         }
+        textTarget.observationSeconds = settings.observationSeconds
         if previousSettings?.learnDictionaryCorrections != settings.learnDictionaryCorrections ||
-            previousSettings?.correction != settings.correction {
+            previousSettings?.correction != settings.correction ||
+            previousSettings?.savesSubmission != settings.savesSubmission {
             cancelLearning()
-            if settings.learnDictionaryCorrections {
-                textTarget.onSubmittedCorrection = { [weak self] original, edited, anchor in
-                    self?.learnCorrection(original: original, edited: edited, anchor: anchor)
+            if settings.observesSubmission {
+                textTarget.onSubmission = { [weak self] original, edited, ids, action in
+                    guard let self, let anchor = ids.last else { return }
+                    let current = preferences.settings
+                    if current.savesSubmission {
+                        var value = HistorySubmission(entryIDs: ids, text: edited, action: action)
+                        value.original = original
+                        value.learning = !current.learnDictionaryCorrections ? "off" : original == edited ? "unchanged" : nil
+                        history.enqueue(.submission(value))
+                    }
+                    if current.learns(original: original, edited: edited) {
+                        learnCorrection(original: original, edited: edited, anchor: anchor, ids: ids)
+                    }
                 }
-            } else {
-                textTarget.onSubmittedCorrection = nil
-                dismissLearnedTerm()
-            }
+            } else { textTarget.onSubmission = nil }
+            if !settings.learnDictionaryCorrections { dismissLearnedTerm() }
             dictionaryLogger.notice("correction learning enabled=\(settings.learnDictionaryCorrections, privacy: .public)")
         }
         if let learnedTerm, !settings.vocabulary.contains(learnedTerm) { dismissLearnedTerm() }
@@ -193,7 +217,7 @@ import SwiftUI
         preferences.correctionStatus = nil
     }
 
-    private func learnCorrection(original: String, edited: String, anchor: UUID) {
+    private func learnCorrection(original: String, edited: String, anchor: UUID, ids: [UUID]) {
         guard preferences.settings.learnDictionaryCorrections, learningTasks[anchor] == nil else { return }
         let settings = preferences.settings.correction
         let started = ProcessInfo.processInfo.systemUptime
@@ -222,34 +246,51 @@ import SwiftUI
                     "上次已改用本地识别。请检查模型 ID、密钥或网络。", "Used local detection last time. Check the model ID, key or connection."
                 )
             }
+            var added = false
             if let candidate = result.term, let term = DictionaryVocabulary.term(candidate) {
-                addLearnedTerm(term, id: anchor.uuidString)
+                added = addLearnedTerm(term, id: anchor.uuidString, ids: ids)
+            }
+            if preferences.settings.savesSubmission {
+                let cloud = result.route == .model || result.route == .requestFailed
+                history.enqueue(.learning(ids, added ? "added" : result.route.rawValue, cloud ? settings.model : nil))
             }
         }
     }
 
-    private func addLearnedTerm(_ term: String, id: String) {
+    private func addLearnedTerm(_ term: String, id: String, ids: [UUID]) -> Bool {
         var vocabulary = preferences.settings.vocabulary
         guard let change = VocabularyChange.apply(term, to: &vocabulary) else {
             dictionaryLogger.notice("correction skipped: duplicate or full anchor=\(id, privacy: .public)")
-            return
+            return false
         }
-        preferences.settings.vocabulary = vocabulary
+        var settings = preferences.settings
+        let oldSource = change.previous.flatMap { settings.termSources.removeValue(forKey: $0) }
+        settings.termSources[term] = "auto"
+        settings.vocabulary = vocabulary
+        preferences.settings = settings
         dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(vocabulary.count, privacy: .public) replaced=\(change.previous != nil, privacy: .public)")
-        guard coordinator.snapshot.phase == .idle else { return }
+        guard coordinator.snapshot.phase == .idle else { return true }
         dismissLearnedTerm()
+        learnedSource = oldSource
+        learnedIDs = ids
         learnedChange = change
         showPanel(coordinator.snapshot)
         dismissLearnedTermTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
             self?.dismissLearnedTerm()
         }
+        return true
     }
 
     private func undoLearnedTerm(_ term: String) {
         guard let change = learnedChange, change.term == term else { return }
         dismissLearnedTerm()
-        change.undo(in: &preferences.settings.vocabulary)
+        var settings = preferences.settings
+        change.undo(in: &settings.vocabulary)
+        settings.termSources.removeValue(forKey: term)
+        if let previous = change.previous { settings.termSources[previous] = learnedSource }
+        preferences.settings = settings
+        if settings.savesSubmission { history.enqueue(.learning(learnedIDs, "undone", nil)) }
         dictionaryLogger.notice("learned correction undone")
     }
 
@@ -283,34 +324,6 @@ import SwiftUI
                 "Allow HeyType in Login Items in System Settings."
             )
             if preferences.loginMessage != message { preferences.loginMessage = message }
-        }
-    }
-
-    private func loadHistory() {
-        do {
-            preferences.history = try localHistory.load(retention: preferences.settings.historyRetention)
-            preferences.historyError = nil
-        } catch {
-            preferences.history = []
-            preferences.historyError = error.localizedDescription
-            logger.error("history load failed code=\((error as NSError).code, privacy: .public)")
-        }
-    }
-
-    private func appendHistory(_ entry: HistoryEntry) {
-        guard preferences.settings.historyRetention != .disabled else { return }
-        if preferences.historyError != nil { loadHistory() }
-        guard preferences.historyError == nil else { return }
-        saveHistory([entry] + preferences.history)
-    }
-
-    private func saveHistory(_ entries: [HistoryEntry]) {
-        do {
-            preferences.history = try localHistory.save(entries, retention: preferences.settings.historyRetention)
-            preferences.historyError = nil
-        } catch {
-            preferences.historyError = error.localizedDescription
-            logger.error("history save failed code=\((error as NSError).code, privacy: .public)")
         }
     }
 
@@ -374,11 +387,12 @@ import SwiftUI
     }
 
     private func refreshWindowServices() {
-        if preferences.page == .audio {
+        if let page = preferences.settingsPage { lastSettingsPage = page }
+        if preferences.settingsPage == .audio {
             let devices = MacAudioRecorder.availableInputDevices()
             if preferences.availableMicrophones != devices { preferences.availableMicrophones = devices }
         }
-        if preferences.page == .general { refreshLoginStatus() }
+        if preferences.settingsPage == .general { refreshLoginStatus() }
     }
 
     private func updateMeterSampling(recording: Bool) {
@@ -406,7 +420,7 @@ import SwiftUI
         if abs(next - displayed) > 0.003 || (level == 0 && displayed > 0) {
             hudModel.level = next > 0.006 ? next : 0
         }
-        if settingsWindow?.isVisible == true, preferences.page == .audio, preferences.inputLevel != level {
+        if settingsWindow?.isVisible == true, preferences.settingsPage == .audio, preferences.inputLevel != level {
             preferences.inputLevel = level
         }
     }
@@ -497,14 +511,19 @@ import SwiftUI
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func showSettings() { openPage(.connection) }
+    @objc private func showSettings() { openPage(lastSettingsPage) }
     @objc private func showHome() { openPage(.home) }
     @objc private func showHistory() { openPage(.history) }
-    @objc private func showDictionary() { openPage(.dictionary) }
+    @objc private func showDictionary() { openPage(.dictionary); preferences.addingTerm = true }
 
     private func openPage(_ page: WorkspacePage) {
-        preferences.page = page
-        loadHistory()
+        preferences.addingTerm = false
+        if WorkspacePage.mainPages.contains(page) {
+            preferences.settingsPage = nil
+            preferences.page = page
+        } else {
+            preferences.settingsPage = page
+        }
         refreshPermissions()
         refreshWindowServices()
         refreshCredentials()
@@ -514,6 +533,9 @@ import SwiftUI
                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
             )
             window.title = AppVersion.productName
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.isMovableByWindowBackground = false
             window.contentMinSize = NSSize(width: 735, height: 530)
             window.isReleasedWhenClosed = false
             preferences.window = window
@@ -560,52 +582,34 @@ import SwiftUI
         let snapshot = coordinator.snapshot
         let menu = NSMenu()
         let language = preferences.settings.interfaceLanguage
-        let title = snapshot.phase == .recording ? language.text("停止录音", "Stop Recording") : language.text("开始录音", "Start Recording")
-        let toggle = menuItem(title, #selector(toggleRecording))
-        toggle.isEnabled = snapshot.phase != .processing && snapshot.phase != .delivering
-        menu.addItem(toggle)
-
-        let modeItem = NSMenuItem(title: language.text("模式 · \(preferences.settings.mode.title(in: language))", "Mode · \(preferences.settings.mode.title(in: language))"), action: nil, keyEquivalent: "")
-        let modeMenu = NSMenu()
-        for mode in DictationMode.allCases {
-            let item = menuItem(mode.title(in: language), #selector(selectMode(_:)))
-            item.representedObject = mode.rawValue
-            item.state = mode == preferences.settings.mode ? .on : .off
-            modeMenu.addItem(item)
-        }
-        modeItem.submenu = modeMenu
-        menu.addItem(modeItem)
-
-        let providerItem = NSMenuItem(title: language.text("供应商 · \(preferences.settings.provider.title)", "Provider · \(preferences.settings.provider.title)"), action: nil, keyEquivalent: "")
-        let providerMenu = NSMenu()
-        for provider in ProviderID.allCases {
-            let item = menuItem(provider.title, #selector(selectProvider(_:)))
-            item.representedObject = provider.rawValue
-            item.state = provider == preferences.settings.provider ? .on : .off
-            providerMenu.addItem(item)
-        }
-        providerItem.submenu = providerMenu
-        menu.addItem(providerItem)
-
-        let targetItem = NSMenuItem(title: language.text("翻译目标", "Translation Target"), action: nil, keyEquivalent: "")
-        let targetMenu = NSMenu()
-        for target in preferences.settings.translationTargets {
-            let item = menuItem(target, #selector(selectTarget(_:)))
-            item.representedObject = target
-            item.state = preferences.settings.targetLanguage == target ? .on : .off
-            targetMenu.addItem(item)
-        }
-        targetItem.submenu = targetMenu
-        menu.addItem(targetItem)
-        if snapshot.result != nil {
+        if snapshot.phase == .recording {
+            menu.addItem(menuItem(language.text("停止录音", "Stop Recording"), #selector(toggleRecording)))
+            menu.addItem(menuItem(language.text("取消录音", "Cancel Recording"), #selector(cancelRecording)))
+            menu.addItem(.separator())
+        } else if (snapshot.needsResultRecovery || snapshot.phase == .preview) && snapshot.result != nil {
             menu.addItem(menuItem(language.text("查看最近成稿", "Show Last Result"), #selector(showLatestResult)))
+            menu.addItem(.separator())
         }
+        menu.addItem(menuItem(language.text("打开 HeyType 主页", "Open HeyType Home"), #selector(showHome)))
+        menu.addItem(menuItem(language.text("显示历史记录", "Show History"), #selector(showHistory)))
+        menu.addItem(menuItem(language.text("将词汇添加到词典", "Add a Word…"), #selector(showDictionary)))
         menu.addItem(.separator())
-        menu.addItem(menuItem(language.text("打开 HeyType", "Open HeyType"), #selector(showHome)))
-        menu.addItem(menuItem(language.text("历史记录", "History"), #selector(showHistory)))
-        menu.addItem(menuItem(language.text("词典", "Dictionary"), #selector(showDictionary)))
-        menu.addItem(menuItem(language.text("设置…", "Settings…"), #selector(showSettings)))
-        menu.addItem(menuItem(language.text("退出 HeyType", "Quit HeyType"), #selector(quit)))
+        let settings = menuItem(language.text("设置…", "Settings…"), #selector(showSettings))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
+        let microphone = NSMenuItem(title: language.text("选择麦克风", "Microphone"), action: nil, keyEquivalent: "")
+        let devices = NSMenu()
+        devices.delegate = self
+        microphone.submenu = devices
+        menu.addItem(microphone)
+        menu.addItem(.separator())
+        let version = NSMenuItem(title: language.text("版本 ", "Version ") + AppVersion().version, action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
+        menu.addItem(menuItem(language.text("检查更新…", "Check for Updates…"), #selector(showUpdate)))
+        let quitItem = menuItem(language.text("退出 HeyType", "Quit HeyType"), #selector(quit))
+        quitItem.keyEquivalent = "q"
+        menu.addItem(quitItem)
         menu.autoenablesItems = false
         statusItem?.menu = menu
     }
@@ -616,19 +620,47 @@ import SwiftUI
         return item
     }
 
-    @objc private func selectMode(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String, let mode = DictationMode(rawValue: value) else { return }
-        preferences.settings.mode = mode
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let language = preferences.settings.interfaceLanguage
+        let names = [MicrophoneDevice(id: "", name: language.text("系统默认", "System Default"))] + MacAudioRecorder.availableInputDevices()
+        for device in names {
+            let item = menuItem(device.name, #selector(selectMicrophone(_:)))
+            item.representedObject = device.id
+            item.state = device.id == (preferences.settings.microphoneID ?? "") ? .on : .off
+            menu.addItem(item)
+        }
     }
 
-    @objc private func selectProvider(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String, let provider = ProviderID(rawValue: value) else { return }
-        preferences.settings.provider = provider
+    @objc private func selectMicrophone(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        preferences.settings.microphoneID = id.isEmpty ? nil : id
     }
 
-    @objc private func selectTarget(_ item: NSMenuItem) {
-        guard let target = item.representedObject as? String, preferences.settings.translationTargets.contains(target) else { return }
-        preferences.settings.targetLanguage = target
+    @objc private func cancelRecording() { coordinator.cancel() }
+
+    @objc private func showUpdate() {
+        openPage(.version)
+        checkForUpdates()
+    }
+
+    private func checkForUpdates() {
+        guard !preferences.checkingUpdates,
+              let url = URL(string: "https://api.github.com/repos/Jerry-Xin/macos-dictation-client/releases") else { return }
+        preferences.checkingUpdates = true
+        preferences.updateMessage = nil
+        Task { [weak self] in
+            let result: ReleaseCheck
+            do {
+                let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+                let (data, response) = try await URLSession.shared.data(for: request)
+                result = .result(status: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                                 data: data, installed: AppVersion().version)
+            } catch { result = .unavailable }
+            guard let self else { return }
+            preferences.checkingUpdates = false
+            preferences.updateMessage = result.message(preferences.settings.interfaceLanguage)
+        }
     }
 
     @objc private func showLatestResult() {
