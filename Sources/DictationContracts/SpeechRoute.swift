@@ -15,20 +15,39 @@ public enum GoogleDictationModel: String, Codable, CaseIterable, Sendable {
     }
     public var title: String {
         switch self {
-        case .flash38: "Gemini 3.8 Flash"
-        case .flash36: "Gemini 3.6 Flash"
+        case .flash38: GoogleFlashModel.flash38.title
+        case .flash36: GoogleFlashModel.flash36.title
         case .transcribe: "Gemini Transcribe 1 · SMART"
         }
     }
 }
 
-/// Ask, translation and rewriting independently select a low-reasoning Flash model.
+/// Translation, SMART polishing and dictionary learning can use the full list.
 public enum GoogleFlashModel: String, Codable, CaseIterable, Sendable {
     case flash38 = "gemini-3.8-flash"
     case flash36 = "gemini-3.6-flash"
+    case flash35Lite = "gemini-3.5-flash-lite"
+
+    // Restrict spoken instructions until Lite is reliable on edits and questions.
+    public static let instructionModels: [Self] = [.flash38, .flash36]
+
+    public static func options(for mode: DictationMode) -> [Self] {
+        switch mode {
+        case .translate: allCases
+        case .ask, .rewrite: instructionModels
+        case .dictate: instructionModels
+        case .verbatim: []
+        }
+    }
 
     public var modelID: String { rawValue }
-    public var title: String { self == .flash38 ? "Gemini 3.8 Flash · low" : "Gemini 3.6 Flash · low" }
+    public var title: String {
+        switch self {
+        case .flash38: "Gemini 3.8 Flash"
+        case .flash36: "Gemini 3.6 Flash"
+        case .flash35Lite: "Gemini 3.5 Flash-Lite"
+        }
+    }
 }
 
 /// Used by the retry sheet, live requests and history. Storage order is insertion order.
@@ -69,6 +88,10 @@ public struct SpeechRoute: Sendable {
     public var thinkingLevel: String? {
         guard provider == .google, !usesGoogleTranscribe else { return nil }
         return mode == .dictate ? googleModel.thinkingLevel : "low"
+    }
+
+    public var displayName: String {
+        GoogleFlashModel(rawValue: modelID)?.title ?? modelID
     }
 
     public func terms(_ source: [String]) -> [String] { selection(source).words }

@@ -92,7 +92,8 @@ public enum HistoryPipeline {
             mode: mode, vocabulary: settings.vocabulary, targetLanguage: entry.attempts.first?.target ?? "",
             selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
             writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
-            googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel)
+            googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel,
+            googlePolishModel: settings.googlePolishModel)
     }
 }
 

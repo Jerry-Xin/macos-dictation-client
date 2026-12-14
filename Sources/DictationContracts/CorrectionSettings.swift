@@ -11,6 +11,14 @@ public enum CorrectionEngine: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    public var supportedModels: [String] {
+        switch self {
+        case .local: []
+        case .google: GoogleFlashModel.allCases.map(\.modelID)
+        case .openAI: [defaultModel]
+        }
+    }
+
     public var defaultModel: String {
         switch self {
         case .local: ""
@@ -38,8 +46,12 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
         googleModel = try data.decodeIfPresent(String.self, forKey: .googleModel) ?? googleModel
         openAIModel = try data.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
         let revision = try data.decodeIfPresent(Int.self, forKey: .modelDefaultsRevision) ?? 1
-        if revision < 2, googleModel == "gemini-3.5-flash-lite" {
+        if (revision < 2 && googleModel == "gemini-3.5-flash-lite") ||
+            !CorrectionEngine.google.supportedModels.contains(googleModel) {
             googleModel = CorrectionEngine.google.defaultModel
+        }
+        if !CorrectionEngine.openAI.supportedModels.contains(openAIModel) {
+            openAIModel = CorrectionEngine.openAI.defaultModel
         }
     }
 
@@ -53,8 +65,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
         }
         set {
             let input = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let secret = input.hasPrefix("sk-") || input.hasPrefix("AIza") || input.lowercased().hasPrefix("bearer ")
-            let safe = secret ? "" : input
+            let safe = engine.supportedModels.contains(input) ? input : ""
             switch engine {
             case .local: break
             case .google: googleModel = safe
@@ -64,8 +75,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
     }
 
     public var isValid: Bool {
-        engine == .local || (model.utf8.count <= 128 &&
-            model.range(of: #"\A[A-Za-z0-9][A-Za-z0-9._:-]*\z"#, options: .regularExpression) != nil)
+        engine == .local || engine.supportedModels.contains(model)
     }
 }
 

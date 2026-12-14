@@ -86,7 +86,7 @@ public struct ProviderRequest: Sendable {
     public let trace = RequestTrace()
     public let googleModel: GoogleDictationModel
     public let googleAskModel: GoogleFlashModel
-
+    public let googlePolishModel: GoogleFlashModel
     public let googleTranslationModel: GoogleFlashModel
     public let googleRewriteModel: GoogleFlashModel
 
@@ -111,10 +111,12 @@ public struct ProviderRequest: Sendable {
         targetLanguage: String = "English", selectedText: String? = nil, style: String? = nil,
         languageHint: String? = nil, writingVariant: String? = nil,
         googleModel: GoogleDictationModel = .flash38, googleAskModel: GoogleFlashModel = .flash38,
-        googleTranslationModel: GoogleFlashModel = .flash38, googleRewriteModel: GoogleFlashModel = .flash38
+        googleTranslationModel: GoogleFlashModel = .flash38, googleRewriteModel: GoogleFlashModel = .flash38,
+        googlePolishModel: GoogleFlashModel = .flash38
     ) {
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
+        self.googlePolishModel = googlePolishModel
         self.googleTranslationModel = googleTranslationModel
         self.googleRewriteModel = googleRewriteModel
         self.audio = audio

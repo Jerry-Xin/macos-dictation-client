@@ -8,7 +8,6 @@ public struct GoogleSpeechProvider: SpeechProvider {
     private static let endpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
     private static let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "google")
     private static let transcriptionModel = GoogleDictationModel.transcribe.modelID
-    private static let writingModel = GoogleFlashModel.flash38.modelID
     private let session: URLSession
 
     public init(session: URLSession? = nil) {
@@ -43,6 +42,9 @@ public struct GoogleSpeechProvider: SpeechProvider {
         let route = request.route(for: id)
         let vocabulary = request.terms(for: id)
         if request.mode == .ask || request.mode == .translate || request.mode == .rewrite {
+            guard GoogleFlashModel.options(for: request.mode).contains(where: { $0.modelID == route.modelID }) else {
+                throw DictationError.invalidRequest
+            }
             return try await directTask(request, route: route, vocabulary: vocabulary, key: key)
         }
         if let level = route.thinkingLevel {
@@ -82,8 +84,8 @@ public struct GoogleSpeechProvider: SpeechProvider {
         let style = request.style?.trimmingCharacters(in: .whitespacesAndNewlines)
         let writingVariant = DictationPrompt.languageTag(request.writingVariant)
         guard request.mode == .dictate, style?.isEmpty == false || writingVariant != nil else { return transcript }
-        request.trace.record(Self.writingModel, transcript: transcript)
-        return try await polish(transcript, style: style, writingVariant: writingVariant, key: key)
+        request.trace.record(request.googlePolishModel.modelID, transcript: transcript)
+        return try await polish(transcript, model: request.googlePolishModel, style: style, writingVariant: writingVariant, key: key)
     }
 
     private func directTask(
@@ -183,7 +185,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
     }
 
     private func polish(
-        _ transcript: String, style: String?, writingVariant: String?, key: String
+        _ transcript: String, model: GoogleFlashModel, style: String?, writingVariant: String?, key: String
     ) async throws -> String {
         var input = ["spoken_text": transcript]
         if let style, !style.isEmpty { input["writing_style"] = String(style.prefix(300)) }
@@ -191,7 +193,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
         let serialized = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
         return try await interact(
             with: [
-                "model": Self.writingModel,
+                "model": model.modelID,
                 "store": false,
                 "generation_config": ["thinking_level": "low"],
                 "system_instruction": """

@@ -29,7 +29,15 @@ import SwiftUI
                     Text(l.text("仅本地", "Local only")).tag(false)
                 }
                 if let provider = engine.provider {
-                    LabeledContent(l.text("当前学习模型", "Current model"), value: model.settings.correction.model)
+                    if provider == .google {
+                        Picker(l.text("词典学习模型", "Dictionary model"), selection: $model.settings.correction.model) {
+                            ForEach(GoogleFlashModel.allCases, id: \.self) { option in
+                                Text(option.title).tag(option.modelID)
+                            }
+                        }
+                    } else {
+                        LabeledContent(l.text("词典学习模型", "Dictionary model"), value: "GPT-6 Luna")
+                    }
                     if !model.configuredProviders.contains(provider) {
                         Button(l.text("前往模型服务配置密钥", "Add a key in Providers")) {
                             model.settingsPage = .connection
@@ -63,21 +71,6 @@ import SwiftUI
                     "Applies from the next insertion. Enabled only for learning or saving submitted text. Submission is checked immediately."
                 )).font(.callout).foregroundStyle(HTTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
-                if engine.provider != nil && model.settings.learnDictionaryCorrections {
-                    HStack(spacing: 10) {
-                        Text(l.text("词典模型 ID", "Dictionary model ID"))
-                        BorderedEntry(prompt: engine.defaultModel, text: $model.settings.correction.model)
-                            .accessibilityLabel(l.text("词典模型 ID", "Dictionary model ID"))
-                            .id(engine)
-                        Button(l.text("恢复默认", "Reset")) {
-                            model.settings.correction.model = engine.defaultModel
-                        }.disabled(model.settings.correction.model == engine.defaultModel)
-                    }
-                    if !model.settings.correction.isValid {
-                        Text(l.text("请输入有效的模型 ID，或恢复默认值。", "Enter a valid model ID or reset to the default."))
-                            .font(.callout).foregroundStyle(.red)
-                    }
-                }
             }
             .padding(.vertical, 12)
         }

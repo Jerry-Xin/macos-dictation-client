@@ -243,7 +243,7 @@ import SwiftUI
                 preferences.correctionStatus = language.text("上次修改仅在本机处理。", "The last edit was processed locally.")
             case .missingKey, .invalidModel, .requestFailed:
                 preferences.correctionStatus = language.text(
-                    "上次已改用本地识别。请检查模型 ID、密钥或网络。", "Used local detection last time. Check the model ID, key or connection."
+                    "上次已改用本地识别。请检查密钥或网络。", "Used local detection last time. Check the key or connection."
                 )
             }
             var added = false

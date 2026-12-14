@@ -115,9 +115,10 @@ import SwiftUI
         }
     }
 
-    private func flashPicker(_ label: String, _ selection: Binding<GoogleFlashModel>) -> some View {
+    private func flashPicker(_ label: String, _ selection: Binding<GoogleFlashModel>,
+                             options: [GoogleFlashModel] = GoogleFlashModel.allCases) -> some View {
         Picker(label, selection: selection) {
-            ForEach(GoogleFlashModel.allCases, id: \.self) { engine in
+            ForEach(options, id: \.self) { engine in
                 Text(engine.title).tag(engine)
             }
         }
@@ -135,9 +136,13 @@ import SwiftUI
                         Text(engine.title).tag(engine)
                     }
                 }
-                flashPicker(l.text("随便问模型", "Ask by Voice"), $model.settings.googleAskModel)
+                if model.settings.googleModel == .transcribe {
+                    flashPicker(l.text("文风润色模型", "Style polishing"), $model.settings.googlePolishModel)
+                        .help(l.text("仅设置个人文风或书写变体后使用。", "Used only with a writing style or writing variant."))
+                }
+                flashPicker(l.text("随便问模型", "Ask by Voice"), $model.settings.googleAskModel, options: GoogleFlashModel.options(for: .ask))
                 flashPicker(l.text("翻译模型", "Translation"), $model.settings.googleTranslationModel)
-                flashPicker(l.text("选区改写模型", "Rewrite selection"), $model.settings.googleRewriteModel)
+                flashPicker(l.text("选区改写模型", "Rewrite selection"), $model.settings.googleRewriteModel, options: GoogleFlashModel.options(for: .rewrite))
                 VStack(alignment: .leading, spacing: 5) {
                     Text(l.text("逐字稿固定使用 Gemini Transcribe，最多参考最近添加的 1,000 条。", "Verbatim uses Gemini Transcribe and the latest 1,000 additions."))
                     if model.settings.googleModel == .transcribe,

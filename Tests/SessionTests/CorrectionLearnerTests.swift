@@ -8,7 +8,7 @@ private struct FakeDetector: CorrectionProvider {
     var fails = false
 
     func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
-        XCTAssertEqual(model, "test-model")
+        XCTAssertEqual(model, "gemini-3.6-flash")
         XCTAssertEqual(apiKey, "test-key")
         if fails { throw DictationError.rateLimited }
         return nil
@@ -16,6 +16,27 @@ private struct FakeDetector: CorrectionProvider {
 }
 
 final class CorrectionLearnerTests: XCTestCase {
+    func testCorrectionChoicesRejectCrossProviderAndArbitraryIDsBeforeReadingKey() async {
+        XCTAssertEqual(CorrectionEngine.google.supportedModels, ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])
+        XCTAssertEqual(CorrectionEngine.openAI.supportedModels, ["gpt-6-luna"])
+        XCTAssertTrue(CorrectionEngine.local.supportedModels.isEmpty)
+        var settings = CorrectionSettings()
+        for engine in [CorrectionEngine.google, .openAI] {
+            settings.engine = engine
+            for id in engine.supportedModels {
+                settings.model = id
+                XCTAssertTrue(settings.isValid)
+                XCTAssertEqual(settings.model, id)
+            }
+            settings.model = "unlisted-costly-model"
+            XCTAssertFalse(settings.isValid)
+            let outcome = await CorrectionLearner(providers: [FakeDetector()]).identify(
+                original: "Cloud", edited: "Claude", settings: settings
+            ) { _ in XCTFail("Unlisted model tried to access credentials"); return nil }
+            XCTAssertEqual(outcome.route, .invalidModel)
+        }
+    }
+
     func testMigrationAndIndependentModelSettings() throws {
         let legacy = Data(#"{"provider":"openai","vocabulary":["NEXO"]}"#.utf8)
         var prefs = try JSONDecoder().decode(DictationSettings.self, from: legacy)
@@ -23,15 +44,15 @@ final class CorrectionLearnerTests: XCTestCase {
         prefs.followsProvider = true
         prefs.provider = .google
         XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
-        prefs.correction.model = "demo-model"
+        prefs.correction.model = "gemini-3.5-flash-lite"
         prefs.provider = .openAI
         XCTAssertEqual(prefs.correction.model, "gpt-6-luna")
-        prefs.correction.model = "text-model"
+        prefs.correction.model = "gpt-6-luna"
         prefs = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(prefs))
-        XCTAssertEqual(prefs.correction.model, "text-model")
+        XCTAssertEqual(prefs.correction.model, "gpt-6-luna")
         XCTAssertEqual(prefs.provider, .openAI)
         prefs.provider = .google
-        XCTAssertEqual(prefs.correction.model, "demo-model")
+        XCTAssertEqual(prefs.correction.model, "gemini-3.5-flash-lite")
         prefs.correction.model = prefs.correction.engine.defaultModel
         XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
         XCTAssertEqual(prefs.provider, .google)
@@ -61,7 +82,7 @@ final class CorrectionLearnerTests: XCTestCase {
     func testModelInputRejectsKeysAndInvalidIDs() {
         var settings = CorrectionSettings()
         settings.engine = .google
-        for model in ["", "../unsafe", "new model", "https://example.com", String(repeating:"x", count:129)] {
+        for model in ["", "unlisted-large-model", "gpt-6-luna", "../unsafe", "new model", "https://example.com", String(repeating:"x", count:129)] {
             settings.model = model
             XCTAssertFalse(settings.isValid)
         }
@@ -118,7 +139,7 @@ final class CorrectionLearnerTests: XCTestCase {
     func testMissingKeyAndProviderFailureFallBackButNegativeAnswerDoesNot() async {
         var settings = CorrectionSettings()
         settings.engine = .google
-        settings.model = "test-model"
+        settings.model = "gemini-3.6-flash"
         let engine = CorrectionLearner(providers: [FakeDetector()])
         let missing = await engine.identify(original:"Cloud", edited:"Claude", settings:settings) { _ in nil }
         XCTAssertEqual(missing.route, .missingKey)

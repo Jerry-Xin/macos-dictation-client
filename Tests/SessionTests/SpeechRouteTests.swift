@@ -64,7 +64,7 @@ final class SpeechRouteTests: XCTestCase {
         let a = HistoryPipeline.attempt(req, provider: .google, text: "answer", language: .english)
         XCTAssertEqual(a.models, ["gemini-3.6-flash"])
         XCTAssertEqual(a.thinkingLevel, "low")
-        for model in GoogleFlashModel.allCases {
+        for model in GoogleFlashModel.options(for: .ask) {
             let route = SpeechRoute(provider: .google, mode: .ask, googleModel: .transcribe, googleAskModel: model)
             XCTAssertEqual(route.modelID, model.modelID)
             XCTAssertEqual(route.thinkingLevel, "low")
@@ -97,17 +97,54 @@ final class SpeechRouteTests: XCTestCase {
         XCTAssertEqual(entry.original?.models, ["gemini-transcribe-1","gemini-3.5-flash-lite"])
     }
 
-    func testLegacyCorrectionDefaultMigratesOnceWithoutOverwritingCustomModels() throws {
+    func testLegacyCorrectionDefaultMigratesAndUnlistedModelsResetPerProvider() throws {
         for old in ["gemini-3.5-flash-lite", "custom-google"] {
             let data = Data(#"{"engine":"openAI","googleModel":"\#(old)","openAIModel":"user-openai"}"#.utf8)
             var correction = try JSONDecoder().decode(CorrectionSettings.self, from: data)
-            XCTAssertEqual(correction.model, "user-openai")
+            XCTAssertEqual(correction.model, "gpt-6-luna")
             correction.engine = .google
-            XCTAssertEqual(correction.model, old == "custom-google" ? old : "gemini-3.8-flash")
+            XCTAssertEqual(correction.model, "gemini-3.8-flash")
             correction.model = "gemini-3.5-flash-lite"
             let restored = try JSONDecoder().decode(CorrectionSettings.self, from: JSONEncoder().encode(correction))
             XCTAssertEqual(restored.model, correction.model)
         }
+    }
+
+    func testFlashChoicesUseCleanLabelsAndRestrictInstructionModes() throws {
+        let options = GoogleFlashModel.allCases
+        XCTAssertEqual(options.map(\.title), ["Gemini 3.8 Flash", "Gemini 3.6 Flash", "Gemini 3.5 Flash-Lite"])
+        XCTAssertEqual(GoogleFlashModel.options(for: .translate), options)
+        XCTAssertEqual(GoogleFlashModel.options(for: .verbatim), [])
+        for mode in [DictationMode.ask, .rewrite, .dictate] {
+            XCTAssertEqual(GoogleFlashModel.options(for: mode), [.flash38, .flash36])
+        }
+        XCTAssertEqual(GoogleDictationModel.allCases.map(\.modelID), ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-transcribe-1"])
+        let route = SpeechRoute(provider: .google, mode: .translate, googleModel: .flash36, googleTranslationModel: .flash35Lite)
+        XCTAssertEqual(route.displayName, "Gemini 3.5 Flash-Lite")
+        XCTAssertEqual(route.thinkingLevel, "low")
+        let invalid = Data(#"{"googleAskModel":"gemini-3.5-flash-lite","googleRewriteModel":"gemini-3.5-flash-lite"}"#.utf8)
+        let settings = try JSONDecoder().decode(DictationSettings.self, from: invalid)
+        XCTAssertEqual(settings.googleAskModel, .flash38)
+        XCTAssertEqual(settings.googleRewriteModel, .flash38)
+        XCTAssertEqual(settings.googlePolishModel, .flash38)
+    }
+
+    func testPolishSelectionAndIndependentLiteTranslationSurviveRetry() throws {
+        var settings = DictationSettings()
+        settings.googlePolishModel = .flash36
+        settings.googleTranslationModel = .flash35Lite
+        settings.googleModel = .transcribe
+        settings.style = "formal"
+        settings.followsProvider = true
+        settings.correction.model = "gemini-3.5-flash-lite"
+        let saved = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(saved, settings)
+        let entry = HistoryEntry(mode: .dictate, provider: .google, appName: nil, text: "Demo", audioDuration: 1, hasAudio: true)
+        let req = try HistoryPipeline.retryRequest(for: entry, wav: retrySpeechFixture(), mode: .dictate, settings: saved)
+        XCTAssertEqual(req.googlePolishModel, .flash36)
+        XCTAssertEqual(req.googleTranslationModel, .flash35Lite)
+        XCTAssertEqual(req.route(for: .google).modelID, "gemini-transcribe-1")
+        XCTAssertEqual(req.route(for: .openAI).modelID, "gpt-audio-1.5")
     }
 
     func testT05OverBudgetKeepsLatestTermsAndExplainsReduction() {

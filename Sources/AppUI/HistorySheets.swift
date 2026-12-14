@@ -145,7 +145,6 @@ struct HistoryDetails: View {
             field(l.text("输入语言", "Input language"), result.language ?? l.text("自动识别", "Automatic"))
             if let target = result.target { field(l.text("翻译目标", "Translate to"), target) }
             if e.attempts.count == 1 { termCount(result) }
-            if let level = result.thinkingLevel { field(l.text("思考级别", "Thinking level"), level) }
             if !result.models.isEmpty { field(l.text("听写模型", "Models"), result.models.joined(separator: " → ")) }
         }
         if let delivery = e.delivery {
@@ -201,7 +200,7 @@ struct RetryView: View {
                                 googleTranslationModel: settings.googleTranslationModel,
                                 googleRewriteModel: settings.googleRewriteModel, languageHint: entry.attempts.first?.language)
         let planned = route.selection(settings.vocabulary)
-        let name = [chosen.title(in: l), route.modelID, route.thinkingLevel].compactMap { $0 }.joined(separator: " · ")
+        let name = [chosen.title(in: l), route.displayName].joined(separator: " · ")
         let count = vocabularySummary(total: settings.vocabulary.count, used: planned.words.count,
                                       note: planned.reason, language: l)
         return VStack(alignment: .leading, spacing: 4) {

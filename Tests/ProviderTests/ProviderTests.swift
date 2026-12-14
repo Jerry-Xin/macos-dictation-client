@@ -255,8 +255,8 @@ final class ProviderTests: XCTestCase {
 
     func testGoogleTranslationAndRewriteEachUseOneAudioRequestAndSeparateContext() async throws {
         let words = (1...5000).map { "Term\($0)" }
-        for model in GoogleFlashModel.allCases {
-            for mode in [DictationMode.translate, .rewrite] {
+        for mode in [DictationMode.translate, .rewrite] {
+            for model in GoogleFlashModel.options(for: mode) {
                 let translating = mode == .translate
                 let session = makeSession { request in
                     let body = try Self.jsonBody(request)
@@ -292,6 +292,48 @@ final class ProviderTests: XCTestCase {
                 XCTAssertEqual(request.trace.models, [model.modelID])
                 XCTAssertNil(request.trace.transcript)
                 XCTAssertEqual(request.route(for: .openAI).modelID, "gpt-audio-1.5")
+            }
+        }
+    }
+
+    func testLiteIsNotDispatchedForUnapprovedInstructionModes() async {
+        let session = makeSession { _ in
+            XCTFail("Unapproved model was dispatched")
+            throw URLError(.badURL)
+        }
+        for mode in [DictationMode.ask, .rewrite] {
+            let req = ProviderRequest(audio: audio, mode: mode, selectedText: "Draft",
+                                      googleAskModel: .flash35Lite, googleRewriteModel: .flash35Lite)
+            await assertError(.invalidRequest) {
+                try await GoogleSpeechProvider(session: session).process(req, apiKey: "fixture")
+            }
+            XCTAssertTrue(req.trace.models.isEmpty)
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 0)
+    }
+
+    func testSmartPolishUsesChosenFlashOnlyForExtraStyle() async throws {
+        for model in GoogleFlashModel.allCases {
+            for style in [nil, "formal"] as [String?] {
+                let session = makeSession { request in
+                    let body = try Self.jsonBody(request)
+                    if StubURLProtocol.requestCount == 1 {
+                        XCTAssertEqual(body["model"] as? String, "gemini-transcribe-1")
+                        return (200, Self.interactionText("source"))
+                    }
+                    XCTAssertEqual(body["model"] as? String, model.modelID)
+                    XCTAssertEqual(body["generation_config"] as? [String: String], ["thinking_level": "low"])
+                    let input = try XCTUnwrap(body["input"] as? String)
+                    XCTAssertTrue(input.contains("source"))
+                    XCTAssertFalse(input.contains("SecretSample"))
+                    return (200, Self.interactionText("polished"))
+                }
+                let req = ProviderRequest(audio: audio, mode: .dictate, vocabulary: ["SecretSample"],
+                                          style: style, googleModel: .transcribe, googlePolishModel: model)
+                let output = try await GoogleSpeechProvider(session: session).process(req, apiKey: "fixture")
+                XCTAssertEqual(output, style == nil ? "source" : "polished")
+                XCTAssertEqual(req.trace.models, style == nil ? ["gemini-transcribe-1"] : ["gemini-transcribe-1", model.modelID])
+                XCTAssertEqual(StubURLProtocol.requestCount, style == nil ? 1 : 2)
             }
         }
     }
@@ -705,20 +747,15 @@ extension ProviderTests {
         settings.followsProvider = true
         for id in [ProviderID.google, .openAI] {
             settings.provider = id
-            settings.correction.model = "custom-\(id.rawValue)"
-        }
-        for id in [ProviderID.google, .openAI] {
-            settings.provider = id
-            let expectedDefault = id == .google ? "gemini-3.8-flash" : "gpt-6-luna"
-            for model in ["custom-\(id.rawValue)", expectedDefault] {
-                if model == expectedDefault { settings.correction.model = settings.correction.engine.defaultModel }
+            for model in settings.correction.engine.supportedModels {
+                settings.correction.model = model
                 XCTAssertEqual(settings.correction.model, model)
                 let session = makeSession { request in
                     let json = try Self.jsonBody(request)
                     XCTAssertEqual(json["model"] as? String, model)
                     if id == .google {
                         let config = try XCTUnwrap(json["generation_config"] as? [String: Any])
-                        XCTAssertEqual(config["thinking_level"] as? String, model == expectedDefault ? "low" : nil)
+                        XCTAssertEqual(config["thinking_level"] as? String, "low")
                         XCTAssertEqual(request.url?.host, "generativelanguage.googleapis.com")
                         XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), "fixture-google")
                         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))

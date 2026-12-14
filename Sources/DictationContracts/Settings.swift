@@ -85,6 +85,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     private mutating func syncCorrectionProvider() {
         if followsProvider { correction.engine = providerEngine }
     }
+    public var googlePolishModel: GoogleFlashModel = .flash38
     public var googleTranslationModel: GoogleFlashModel = .flash38
     public var googleRewriteModel: GoogleFlashModel = .flash38
     public var googleAskModel: GoogleFlashModel = .flash38
@@ -117,7 +118,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case observationSeconds, saveFinalText, termSources, termTimestamps
-        case googleTranslationModel, googleRewriteModel
+        case googleTranslationModel, googleRewriteModel, googlePolishModel
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
@@ -126,9 +127,12 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.init()
         let data = try decoder.container(keyedBy: CodingKeys.self)
         provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
+        googlePolishModel = (try? data.decode(GoogleFlashModel.self, forKey: .googlePolishModel)) ?? .flash38
         googleTranslationModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleTranslationModel)) ?? .flash38
         googleRewriteModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleRewriteModel)) ?? .flash38
         googleAskModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleAskModel)) ?? .flash38
+        if !GoogleFlashModel.options(for: .ask).contains(googleAskModel) { googleAskModel = .flash38 }
+        if !GoogleFlashModel.options(for: .rewrite).contains(googleRewriteModel) { googleRewriteModel = .flash38 }
         googleModel = (try? data.decode(GoogleDictationModel.self, forKey: .googleModel)) ?? .flash38
         mode = try data.decodeIfPresent(DictationMode.self, forKey: .mode) ?? mode
         let savedTarget = try data.decodeIfPresent(String.self, forKey: .targetLanguage)?

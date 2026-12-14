@@ -286,6 +286,7 @@ final class SessionTests: XCTestCase {
                 XCTAssertEqual(request.mode, .ask)
                 XCTAssertEqual(request.selectedText, allowed ? "selection" : nil)
                 XCTAssertEqual(request.googleModel, .transcribe)
+                XCTAssertEqual(request.googlePolishModel, .flash35Lite)
                 XCTAssertEqual(request.googleAskModel, .flash36)
                 request.trace.record(request.googleAskModel.modelID)
                 return "answer"
@@ -296,9 +297,11 @@ final class SessionTests: XCTestCase {
             settings.mode = .ask
             settings.googleModel = .transcribe
             settings.googleAskModel = .flash36
+            settings.googlePolishModel = .flash35Lite
             settings.useSelectionForAsk = allowed
             session.toggle(settings: settings)
             settings.googleAskModel = .flash38
+            settings.googlePolishModel = .flash36
             session.toggle(settings: settings)
             await waitUntil { session.snapshot.phase == .preview }
             XCTAssertEqual(archive.entries.first?.requiresSelection, allowed)
