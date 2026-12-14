@@ -33,13 +33,14 @@ enum WordFilter: String, CaseIterable {
 /// Mutate a settings snapshot, then publish it once so spellings and sources stay consistent.
 enum TermEditor {
     enum Issue: Error {
-        case invalid, duplicate, stale
+        case invalid, duplicate, stale, full
 
         func message(_ language: InterfaceLanguage) -> String {
             switch self {
             case .invalid: language.text("请输入 1 到 96 个字符的词条。", "Enter a term with 1 to 96 characters.")
             case .duplicate: language.text("这个词条已存在。", "This term is already in your dictionary.")
             case .stale: language.text("这个词条已改变，请重新选择。", "This term changed. Please select it again.")
+            case .full: language.text("词典已满。删除部分词条后可继续添加。", "Dictionary full. Remove some terms before adding more.")
             }
         }
     }
@@ -70,6 +71,7 @@ enum TermEditor {
             let source = settings.termSources.removeValue(forKey: old)
             settings.termSources[term] = source
         } else {
+            guard DictionaryVocabulary.remainingSlots(count: settings.vocabulary.count) > 0 else { throw Issue.full }
             settings.vocabulary.append(term)
             settings.termSources[term] = WordFilter.manual.rawValue
         }
@@ -79,17 +81,6 @@ enum TermEditor {
         guard let index = settings.vocabulary.firstIndex(of: term) else { return nil }
         settings.vocabulary.remove(at: index)
         return Removal(term: term, origin: settings.termSources.removeValue(forKey: term), index: index)
-    }
-
-    static func merge(_ words: [String], in settings: inout DictationSettings) -> Int {
-        var seen = Set(settings.vocabulary.compactMap(DictionaryVocabulary.term).map(DictionaryVocabulary.matchKey))
-        let start = settings.vocabulary.count
-        for raw in words {
-            guard let term = DictionaryVocabulary.term(raw), seen.insert(DictionaryVocabulary.matchKey(term)).inserted else { continue }
-            settings.vocabulary.append(term)
-            settings.termSources[term] = WordFilter.manual.rawValue
-        }
-        return settings.vocabulary.count - start
     }
 }
 
@@ -114,15 +105,32 @@ enum TermEditor {
             HStack(spacing: 12) {
                 Text(l.text("词典", "Dictionary"))
                     .font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
-                Text(l.text("\(terms.count) 个词条", terms.count == 1 ? "1 term" : "\(terms.count) terms"))
-                    .font(.system(size: 12)).monospacedDigit().foregroundStyle(HTTheme.muted)
+                HStack(spacing: 5) {
+                    Text(verbatim: capacity.counter)
+                        .monospacedDigit()
+                    Image(systemName: "info.circle").accessibilityHidden(true)
+                }
+                .font(.system(size: 13)).foregroundStyle(HTTheme.muted)
+                .help(capacity.explanation(l))
+                .accessibilityElement(children: .combine)
+                .accessibilityHint(capacity.explanation(l))
                 Spacer()
                 Button { editing = nil; model.addingTerm = true } label: {
                     Label(l.text("新词", "New word"), systemImage: "plus")
                 }
                 .buttonStyle(HTButtonStyle(primary: true))
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(capacity.isFull)
             }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(l.text("Google 逐字转写最多参考最近添加的 \(DictionaryCapacity.transcribe) 个词条。",
+                            "Google verbatim transcription uses up to the \(DictionaryCapacity.transcribe) most recently added terms."))
+                if let notice = capacity.notice(l) {
+                    Text(notice).foregroundStyle(HTTheme.accent)
+                }
+            }
+            .font(.system(size: 12)).foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
             toolbar
             if matches.isEmpty {
                 ContentUnavailableView(
@@ -192,6 +200,8 @@ enum TermEditor {
             }
         }
     }
+
+    private var capacity: DictionaryCapacity { DictionaryCapacity(count: terms.count) }
 
     private var toolbar: some View {
         HStack(spacing: 10) {
@@ -327,36 +337,24 @@ private struct TermCell: View {
     @State private var draft = ""
     @State private var issue: String?
     @State private var importing = false
+    @State private var preview: DictionaryImport?
     @FocusState private var focused: Bool
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(original == nil ? l.text("添加到词典", "Add to dictionary") : l.text("编辑词条", "Edit word"))
-                .font(.system(size: 21, weight: .semibold))
-            TextField(l.text("输入新词", "Enter a word"), text: $draft)
-                .font(.system(size: 15)).textFieldStyle(.plain)
-                .focused($focused)
-                .padding(11)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? HTTheme.accent : HTTheme.line, lineWidth: 1.5)
-                        .allowsHitTesting(false)
+            if let preview {
+                importPreview(preview)
+            } else if original == nil, let notice = DictionaryCapacity(count: model.settings.vocabulary.count).notice(l) {
+                Text(l.text("添加到词典", "Add to dictionary")).font(.title2.bold())
+                Text(notice).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button(l.text("关闭", "Close")) { model.addingTerm = false }
+                        .buttonStyle(HTButtonStyle(primary: true)).keyboardShortcut(.cancelAction)
                 }
-                .onChange(of: draft) { issue = nil }
-                .onSubmit(save)
-            if let issue { Text(issue).foregroundStyle(.red) }
-            HStack {
-                if original == nil {
-                    Button(l.text("导入 CSV", "Import CSV")) { importing = true }
-                        .buttonStyle(.plain).foregroundStyle(HTTheme.accent)
-                }
-                Spacer()
-                Button(l.text("取消", "Cancel")) { model.addingTerm = false }
-                    .buttonStyle(HTButtonStyle()).keyboardShortcut(.cancelAction)
-                Button(original == nil ? l.text("添加", "Add") : l.text("保存", "Save"), action: save)
-                    .buttonStyle(HTButtonStyle(primary: true))
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                editor
             }
         }
         .padding(24)
@@ -365,6 +363,72 @@ private struct TermCell: View {
         .onAppear { draft = original ?? ""; focused = true }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.commaSeparatedText, .plainText],
                       onCompletion: importTerms)
+    }
+
+    @ViewBuilder private var editor: some View {
+        Text(original == nil ? l.text("添加到词典", "Add to dictionary") : l.text("编辑词条", "Edit word"))
+            .font(.system(size: 21, weight: .semibold))
+        TextField(l.text("输入新词", "Enter a word"), text: $draft)
+            .font(.system(size: 15)).textFieldStyle(.plain)
+            .focused($focused)
+            .padding(11)
+            .overlay {
+                RoundedRectangle(cornerRadius: 9).strokeBorder(focused ? HTTheme.accent : HTTheme.line, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+            .onChange(of: draft) { issue = nil }
+            .onSubmit(save)
+        if let issue { Text(issue).foregroundStyle(.red) }
+        HStack {
+            if original == nil {
+                Button(l.text("导入 CSV", "Import CSV")) { importing = true }
+                    .buttonStyle(.plain).foregroundStyle(HTTheme.accent)
+            }
+            Spacer()
+            Button(l.text("取消", "Cancel")) { model.addingTerm = false }
+                .buttonStyle(HTButtonStyle()).keyboardShortcut(.cancelAction)
+            Button(original == nil ? l.text("添加", "Add") : l.text("保存", "Save"), action: save)
+                .buttonStyle(HTButtonStyle(primary: true))
+                .keyboardShortcut(.defaultAction)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    @ViewBuilder private func importPreview(_ plan: DictionaryImport) -> some View {
+        Text(l.text("导入 CSV", "Import CSV")).font(.system(size: 21, weight: .semibold))
+        Text(l.text("按文件顺序导入可容纳的词条，现有词条保持不变。",
+                    "Terms will be added in file order. Existing terms will be preserved."))
+            .fixedSize(horizontal: false, vertical: true)
+        VStack(spacing: 10) {
+            LabeledContent(l.text("可添加", "Can add"), value: String(plan.additions.count))
+            LabeledContent(l.text("重复", "Duplicates"), value: String(plan.duplicates))
+            LabeledContent(l.text("无效", "Invalid"), value: String(plan.invalid))
+            LabeledContent(l.text("超出容量", "Over the limit"), value: String(plan.overflow))
+        }
+        .monospacedDigit().padding(14)
+        .background(HTTheme.rail, in: RoundedRectangle(cornerRadius: 10))
+        if let issue { Text(issue).foregroundStyle(HTTheme.accent).fixedSize(horizontal: false, vertical: true) }
+        HStack {
+            Spacer()
+            Button(l.text("取消", "Cancel")) { model.addingTerm = false }
+                .buttonStyle(HTButtonStyle()).keyboardShortcut(.cancelAction)
+            Button(l.text("导入 \(plan.additions.count) 条", "Import \(plan.additions.count)")) {
+                commit(plan, allowPartial: true)
+            }
+            .buttonStyle(HTButtonStyle(primary: true)).keyboardShortcut(.defaultAction)
+            .disabled(plan.additions.isEmpty)
+        }
+    }
+
+    private func commit(_ plan: DictionaryImport, allowPartial: Bool = false) {
+        var settings = model.settings
+        guard plan.apply(to: &settings, allowPartial: allowPartial) else {
+            preview = DictionaryImport(plan.rows, current: settings.vocabulary)
+            issue = l.text("词典有变化，已更新预览，请重新确认。", "The dictionary changed. Please review the updated preview.")
+            return
+        }
+        if !plan.additions.isEmpty { model.settings = settings }
+        onSaved(plan.summary(l))
     }
 
     private func save() {
@@ -381,17 +445,15 @@ private struct TermCell: View {
     private func importTerms(_ result: Result<URL, any Error>) {
         do {
             let imported = try DictionaryCSV.read(result.get())
-            var settings = model.settings
-            let added = TermEditor.merge(imported, in: &settings)
-            let skipped = imported.count - added
-            if added > 0 { model.settings = settings }
-            onSaved(l.text("已导入 \(added) 条，跳过 \(skipped) 条重复或无效的词条。",
-                           "Imported \(added) terms. Skipped \(skipped) duplicate or invalid terms."))
+            let plan = DictionaryImport(imported, current: model.settings.vocabulary)
+            issue = nil
+            if plan.overflow > 0 { preview = plan }
+            else { commit(plan) }
         } catch {
             if (error as NSError).code == NSUserCancelledError { return }
             switch error {
             case DictionaryCSV.ImportError.fileTooLarge:
-                issue = l.text("请选择小于 1 MB 的 CSV 文件。", "Choose a CSV file under 1 MB.")
+                issue = l.text("请选择不超过 1 MiB 的 CSV 文件。", "Choose a CSV file up to 1 MiB.")
             case DictionaryCSV.ImportError.invalidEncoding:
                 issue = l.text("请使用 UTF-8 或带字节顺序标记的 UTF-16 文件。", "Use UTF-8 or UTF-16 with a byte-order mark.")
             case DictionaryCSV.ImportError.malformedCSV:

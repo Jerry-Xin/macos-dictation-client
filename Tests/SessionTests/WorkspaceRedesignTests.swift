@@ -49,13 +49,17 @@ final class WorkspaceRedesignTests: XCTestCase {
         var settings = DictationSettings()
         let raw = ["Alpha", "ALPHA", "  ", "Pine, Inc.", #"A "quoted" term"#, String(repeating: "X", count: 97)]
         let parsed = try DictionaryCSV.decode(DictionaryCSV.encode(raw))
-        XCTAssertEqual(TermEditor.merge(parsed, in: &settings), 3)
+        let initial = DictionaryImport(parsed, current: settings.vocabulary)
+        XCTAssertEqual(initial.additions.count, 3)
+        XCTAssertTrue(initial.apply(to: &settings))
         XCTAssertEqual(WordFilter.manual.terms(settings, query: ""), ["Alpha", "Pine, Inc.", #"A "quoted" term"#])
         do { _ = try DictionaryCSV.decode(Data("word\n\"unfinished".utf8)); XCTFail("Malformed CSV") }
         catch DictionaryCSV.ImportError.malformedCSV {}
         let imported = (1...1000).map { "样词\($0)" }
         let words = try DictionaryCSV.decode(DictionaryCSV.encode(imported + ["Alpha", "样词1000"]))
-        XCTAssertEqual(TermEditor.merge(words, in: &settings), 1000)
+        let batch = DictionaryImport(words, current: settings.vocabulary)
+        XCTAssertEqual(batch.additions.count, 1000)
+        XCTAssertTrue(batch.apply(to: &settings))
         try TermEditor.save("Extra", in: &settings)
         try TermEditor.save("ALPHA", replacing: "Alpha", in: &settings)
         XCTAssertEqual(settings.vocabulary.count, 1004)

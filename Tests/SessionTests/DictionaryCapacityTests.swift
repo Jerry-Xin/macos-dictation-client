@@ -1,0 +1,156 @@
+import DictationContracts
+import Foundation
+@testable import AppUI
+import XCTest
+
+final class DictionaryCapacityTests: XCTestCase {
+    private func fixture(_ count: Int) -> DictationSettings {
+        var settings = DictationSettings()
+        settings.vocabulary = (0..<count).map { "Sample\($0)" }
+        return settings
+    }
+
+    func testD01CapacityUsesWholeDictionaryAndHasLocalizedNotices() {
+        XCTAssertEqual(DictionaryVocabulary.capacity, 5_000)
+        XCTAssertEqual(DictionaryVocabulary.transcribeLimit, 1_000)
+        XCTAssertEqual(DictionaryCapacity(count: 23).counter, "23 / 5,000")
+        XCTAssertEqual(DictionaryCapacity(count: 5_001).counter, "5,001 / 5,000")
+        XCTAssertEqual(DictionaryCapacity(count: 5_000).notice(.chinese), "词典已满。删除部分词条后可继续添加。")
+        XCTAssertTrue(DictionaryCapacity(count: 5_000).notice(.english)?.contains("Dictionary full") == true)
+        for count in [0, 23, 999, 1_000, 1_001, 4_999, 5_000, 5_001] {
+            let state = DictionaryCapacity(count: count)
+            XCTAssertEqual(state.remaining, max(0, 5_000 - count))
+            XCTAssertEqual(state.isFull, count >= 5_000)
+            for lang in [InterfaceLanguage.chinese, .english] {
+                XCTAssertEqual(state.notice(lang) != nil, state.isFull)
+                XCTAssertTrue(state.explanation(lang).contains("5,000"))
+                if count > 5_000 { XCTAssertTrue(state.notice(lang)?.contains("5,001") == true) }
+            }
+        }
+    }
+
+    func testD02ManualLearningAndUndoCompeteForLastSlot() throws {
+        var settings = fixture(4_999)
+        try TermEditor.save(" Test Name ", in: &settings)
+        XCTAssertEqual(settings.vocabulary.last, "Test Name")
+        XCTAssertNil(VocabularyChange.apply("Extra", to: &settings.vocabulary))
+        do { try TermEditor.save("Extra", in: &settings); XCTFail("Manual overflow") }
+        catch TermEditor.Issue.full {}
+        do { try TermEditor.save("TEST NAME", in: &settings); XCTFail("Duplicate") }
+        catch TermEditor.Issue.duplicate {}
+        do { try TermEditor.save("  ", in: &settings); XCTFail("Invalid") }
+        catch TermEditor.Issue.invalid {}
+        let spelling = try XCTUnwrap(VocabularyChange.apply("SAMPLE2", to: &settings.vocabulary))
+        XCTAssertEqual(settings.vocabulary[2], "SAMPLE2")
+        spelling.undo(in: &settings.vocabulary)
+        XCTAssertEqual(settings.vocabulary[2], "Sample2")
+        try TermEditor.save("Reviewed", replacing: "Test Name", in: &settings)
+        XCTAssertEqual(settings.termSources["Reviewed"], "manual")
+        let removal = try XCTUnwrap(TermEditor.remove("Reviewed", in: &settings))
+        let learned = try XCTUnwrap(VocabularyChange.apply("New term", to: &settings.vocabulary))
+        let full = settings
+        do { try removal.restore(&settings); XCTFail("Undo exceeded capacity") }
+        catch TermEditor.Issue.full {}
+        XCTAssertEqual(settings, full)
+        learned.undo(in: &settings.vocabulary)
+        try removal.restore(&settings)
+        XCTAssertEqual(settings.vocabulary.count, 5_000)
+        XCTAssertEqual(settings.vocabulary.last, "Reviewed")
+        XCTAssertEqual(settings.termSources["Reviewed"], "manual")
+    }
+
+    func testD03PreviewCountsAndPartialImportRequireConsent() throws {
+        var settings = fixture(4_998)
+        let prior = settings
+        let csv = "word\r\nSample0\r\nGreen\r\n\r\nGREEN\r\n Blue \r\nRed\r\nred\r\nYellow\r\n"
+            + String(repeating: "x", count: 97) + "\r\n"
+        let rows = try DictionaryCSV.decode(Data(csv.utf8))
+        let plan = DictionaryImport(rows, current: settings.vocabulary)
+        XCTAssertEqual(plan.invalid, 2)
+        XCTAssertEqual(plan.duplicates, 3)
+        XCTAssertEqual(plan.overflow, 2)
+        XCTAssertEqual(plan.additions, ["Green", "Blue"])
+        XCTAssertFalse(plan.apply(to: &settings))
+        XCTAssertEqual(settings, prior)
+        XCTAssertTrue(plan.apply(to: &settings, allowPartial: true))
+        XCTAssertEqual(settings.vocabulary, prior.vocabulary + ["Green", "Blue"])
+        XCTAssertEqual(settings.termSources, ["Green": "manual", "Blue": "manual"])
+        XCTAssertFalse(plan.apply(to: &settings, allowPartial: true))
+        XCTAssertEqual(settings.vocabulary.count, 5_000)
+    }
+
+    func testD03StalePreviewCannotOverwriteAutomaticLearning() throws {
+        var settings = fixture(4_998)
+        let preview = DictionaryImport(["A", "B", "C"], current: settings.vocabulary)
+        _ = try XCTUnwrap(VocabularyChange.apply("a", to: &settings.vocabulary))
+        let afterLearning = settings
+        XCTAssertFalse(preview.apply(to: &settings, allowPartial: true))
+        XCTAssertEqual(settings, afterLearning)
+        let updated = DictionaryImport(preview.rows, current: settings.vocabulary)
+        XCTAssertEqual(updated.additions, ["B"])
+        XCTAssertEqual(updated.duplicates, 1)
+        XCTAssertEqual(updated.overflow, 1)
+        try TermEditor.save("New spelling", replacing: "a", in: &settings)
+        XCTAssertFalse(updated.apply(to: &settings, allowPartial: true))
+        let final = DictionaryImport(preview.rows, current: settings.vocabulary)
+        XCTAssertTrue(final.apply(to: &settings, allowPartial: true))
+        XCTAssertEqual(settings.vocabulary.last, "A")
+        XCTAssertEqual(settings.vocabulary.count, 5_000)
+    }
+
+    func testD03CSVSizeEncodingAndMissingColumnProtection() throws {
+        do { _ = try DictionaryCSV.decode(Data(repeating: 0, count: 1_048_577)); XCTFail("Oversized CSV") }
+        catch DictionaryCSV.ImportError.fileTooLarge {}
+        do { _ = try DictionaryCSV.decode(Data([0xFF, 0xFF, 0xFF])); XCTFail("Invalid UTF-8") }
+        catch DictionaryCSV.ImportError.invalidEncoding {}
+        let input = "\r\nsource,word\r\na,alpha\r\nb\r\nc,\r\nd,bravo\r\n"
+        let plan = DictionaryImport(try DictionaryCSV.decode(Data(input.utf8)), current: [])
+        XCTAssertEqual(plan.additions, ["alpha", "bravo"])
+        XCTAssertEqual(plan.invalid, 2)
+    }
+
+    func testD04LegacyExcessPreservedThroughSaveExportAndCleanup() throws {
+        let legacy = fixture(5_001)
+        var settings = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(legacy))
+        XCTAssertEqual(settings.vocabulary, legacy.vocabulary)
+        XCTAssertEqual(try DictionaryCSV.decode(DictionaryCSV.encode(settings.vocabulary)), legacy.vocabulary)
+        XCTAssertNil(VocabularyChange.apply("Extra", to: &settings.vocabulary))
+        try TermEditor.save("Renamed", replacing: "Sample0", in: &settings)
+        XCTAssertEqual(settings.vocabulary.first, "Renamed")
+        XCTAssertEqual(settings.vocabulary.count, 5_001)
+        XCTAssertEqual(DictionaryImport(["Another"], current: settings.vocabulary).overflow, 1)
+        _ = TermEditor.remove("Sample1", in: &settings)
+        do { try TermEditor.save("Extra", in: &settings); XCTFail("Added while full") }
+        catch TermEditor.Issue.full {}
+        _ = TermEditor.remove("Sample2", in: &settings)
+        try TermEditor.save("Extra", in: &settings)
+        XCTAssertEqual(settings.vocabulary.last, "Extra")
+        XCTAssertEqual(settings.vocabulary.count, 5_000)
+    }
+
+    func testD05SelectionFollowsInsertionOrderAcrossFiltersCorrectionsAndUndo() throws {
+        var settings = fixture(4_997)
+        let csv = DictionaryImport(["Panel", "Sample47", "Window"], current: settings.vocabulary)
+        XCTAssertTrue(csv.apply(to: &settings))
+        _ = try XCTUnwrap(VocabularyChange.apply("Swift", to: &settings.vocabulary))
+        settings.termSources["Swift"] = "auto"
+        try TermEditor.save("New spelling", replacing: "Sample42", in: &settings)
+        try TermEditor.save("WINDOW", replacing: "Window", in: &settings)
+        let deletion = try XCTUnwrap(TermEditor.remove("Sample4000", in: &settings))
+        try deletion.restore(&settings)
+        XCTAssertEqual(WordFilter.manual.terms(settings, query: "panel"), ["Panel"])
+        XCTAssertEqual(WordFilter.auto.terms(settings, query: ""), ["Swift"])
+
+        let snapshot = settings.vocabulary
+        let lastThousand = Array(snapshot.suffix(1_000))
+        XCTAssertEqual(lastThousand.first, "Sample4000")
+        XCTAssertEqual(Array(lastThousand.suffix(3)), ["Panel", "WINDOW", "Swift"])
+        for choice in GoogleDictationModel.allCases {
+            let route = SpeechRoute(provider: .google, mode: .dictate, googleModel: choice)
+            let verbatim = SpeechRoute(provider: .google, mode: .verbatim, googleModel: choice)
+            XCTAssertEqual(route.terms(snapshot), choice == .transcribe ? lastThousand : snapshot)
+            XCTAssertEqual(verbatim.terms(snapshot), lastThousand)
+        }
+        XCTAssertEqual(settings.vocabulary, snapshot)
+    }
+}

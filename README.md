@@ -36,16 +36,18 @@ open ".build/HeyType.app"
 
 ## 模型和数据
 
-| 供应商 | 听写成稿 | 逐字稿 |
-| --- | --- | --- |
-| Google | `gemini-transcribe-1` SMART，可选 Flash-Lite 文风整理 | `gemini-transcribe-1` VERBATIM |
-| OpenAI | `gpt-audio-1.5` 音频加文字指令 | `gpt-transcribe` |
+| 供应商 | 智能听写 | 随便问 | 逐字转写 |
+|---|---|---|---|
+| Google | 默认 Gemini 3.8 Flash low，可选 3.6 Flash minimal、Transcribe 1 SMART | 默认 Gemini 3.8 Flash low，可选 3.6 Flash low | Gemini Transcribe 1 VERBATIM |
+| OpenAI | GPT Audio 1.5 | GPT Audio 1.5 | GPT Transcribe |
 
-支持智能听写、逐字稿、翻译、选区改写和语音提问。可为每种模式分配多个快捷键，选择识别语言和书写变体，并在「设置 → 语言」切换最多三个翻译目标。词典支持搜索、添加、删除和 CSV 导入导出。音频设置可选择麦克风和提示音。
+在「设置 → 模型服务」里选择 Google，可以分别指定智能听写和随便问的模型。按 Fn + 空格发起随便问，回答直接来自一条音频请求，只在面板预览。启用选区引用后，当前选区可作为问答参考。Google 翻译和选区改写仍使用 Transcribe 加 Flash-Lite。
 
-自 0.5.0 构建 32 起，个人词典不设条数上限。每次语音识别和历史重试会向所选服务发送完整有效词表，包含手动、导入和自动学习的词条。仍按单词条 1 至 96 个字符校验，去重后保存。大词典可能增加费用、延迟，或超过服务端请求限制。[后续优化 #2](https://github.com/Jerry-Xin/macos-dictation-client/issues/2)
+从 0.6.0 构建 33 起，每次录音最多 5 分钟，最后 30 秒显示倒计时，到时自动停止。首次听写和历史重试都会在本机检测人声。GPT Audio 智能听写的请求副本在首尾补入短暂静音，历史、播放与导出保留原始录音。
 
-在「设置 → 关于」可查看运行中的版本、构建号并复制版本信息。
+个人词典最多 5,000 条，手动添加、自动学习和 CSV 共用容量。单条 1 至 96 个字符，按添加顺序保存。容量不足时先确认部分导入，不会自动删除旧词。旧版超额词库可导出完整内容，默认使用最近 5,000 条。所有经过 Google Transcribe 的请求最多使用最近添加的 1,000 条。OpenAI 逐字稿按实测表单容量限制，自动识别语言最多 998 条，指定语言最多 997 条。通用模型按有效词条与请求预算发送，历史详情显示当次用量。大词表会增加费用和延迟。
+
+[0.6.0 设计及验收用例](docs/HeyType-0.6.0-plan.md) · [大词典后续优化 #2](https://github.com/Jerry-Xin/macos-dictation-client/issues/2)
 
 ### API Key 本机加密存储
 

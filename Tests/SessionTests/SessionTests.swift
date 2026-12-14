@@ -243,6 +243,36 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(target.deliveries.isEmpty)
     }
 
+    @MainActor func testAskUsesStartSnapshotAndOnlyAllowedSelection() async {
+        for allowed in [true, false] {
+            let target = TargetDouble()
+            target.anchor = FocusAnchor(appName: "Test", bundleIdentifier: "fixture",
+                isEditable: true, selectedText: "selection")
+            let session = makeSession(RecorderDouble(), target, ProviderDouble { request in
+                XCTAssertEqual(request.mode, .ask)
+                XCTAssertEqual(request.selectedText, allowed ? "selection" : nil)
+                XCTAssertEqual(request.googleModel, .transcribe)
+                XCTAssertEqual(request.googleAskModel, .flash36)
+                request.trace.record(request.googleAskModel.modelID)
+                return "answer"
+            })
+            let archive = ArchiveProbe()
+            session.onArchive = archive.receive
+            var settings = DictationSettings()
+            settings.mode = .ask
+            settings.googleModel = .transcribe
+            settings.googleAskModel = .flash36
+            settings.useSelectionForAsk = allowed
+            session.toggle(settings: settings)
+            settings.googleAskModel = .flash38
+            session.toggle(settings: settings)
+            await waitUntil { session.snapshot.phase == .preview }
+            XCTAssertEqual(archive.entries.first?.requiresSelection, allowed)
+            XCTAssertEqual(archive.entries.first?.original?.models, ["gemini-3.6-flash"])
+            XCTAssertTrue(target.deliveries.isEmpty)
+        }
+    }
+
     @MainActor func testQuestionResultStaysInPreviewWhenAutoPasteIsOn() async {
         let target = TargetDouble()
         let session = makeSession(RecorderDouble(), target, ProviderDouble { request in
@@ -360,6 +390,8 @@ final class SessionTests: XCTestCase {
 
 @MainActor private final class RecorderDouble: AudioRecorder {
     var starts = 0
+    var processesOffMain = false
+    var stops = 0
     var hasSpeech = true
     var wav = Data([1])
     var startError: DictationError?
@@ -370,6 +402,7 @@ final class SessionTests: XCTestCase {
         if let startError { throw startError }
     }
     func stop() throws -> AudioRecording {
+        stops += 1
         if let stopError { throw stopError }
         return AudioRecording(wav: wav, duration: 1, hasSpeech: hasSpeech)
     }
@@ -549,7 +582,7 @@ extension SessionTests {
             let controller = HistoryController(model: model, store: store)
             let target = TargetDouble()
             let recorder = RecorderDouble()
-            let wav = HistoryAudio.header(pcmBytes: 32_000) + Data(repeating: 3, count: 32_000)
+            let wav = retrySpeechFixture()
             recorder.wav = wav
             let session = makeSession(recorder, target, ProviderDouble { _ in throw DictationError.networkUnavailable })
             session.onArchive = { controller.enqueue($0) }
@@ -600,7 +633,7 @@ extension SessionTests {
         }
     }
 
-    @MainActor func testHT06ASilenceKeepsPlayableAudioAndWaitsForExplicitHistoryRetry() throws {
+    @MainActor func testHT06ASilenceKeepsPlayableAudioAndRemainsSilentOnExplicitRetry() throws {
         let recorder = RecorderDouble()
         recorder.wav = HistoryAudio.header(pcmBytes: 32_000) + Data(repeating: 0, count: 32_000)
         recorder.hasSpeech = false
@@ -623,7 +656,7 @@ extension SessionTests {
         let bytes = try XCTUnwrap(archive.audio[entry.id])
         XCTAssertEqual(bytes, recorder.wav)
         let retry = try HistoryPipeline.retryRequest(for: entry, wav: bytes, mode: .dictate, settings: DictationSettings())
-        XCTAssertTrue(retry.audio.hasSpeech)
+        XCTAssertFalse(retry.audio.hasSpeech)
         XCTAssertEqual(retry.audio.wav, bytes)
     }
 
@@ -738,5 +771,80 @@ extension SessionTests {
             session.retry()
             XCTAssertEqual(target.deliveries.map(\.0), ["首稿"])
         }
+    }
+}
+
+extension SessionTests {
+    @MainActor func testT01CountdownAndTimerUseSameFiveMinuteLimit() {
+        for time in [1.0, 59, 119, 120, 121, 269.99, 300, 301] {
+            XCTAssertNil(SessionCoordinator.countdown(elapsed: time))
+        }
+        XCTAssertEqual(SessionCoordinator.countdown(elapsed: 270), 30)
+        XCTAssertEqual(SessionCoordinator.countdown(elapsed: 299.9), 1)
+    }
+
+    @MainActor func testT02AutoStopOnlyOnceAndPreserveSettingsSnapshot() async throws {
+        let mic = RecorderDouble(), target = TargetDouble()
+        mic.processesOffMain = true
+        let history = ArchiveProbe()
+        let session = SessionCoordinator(recorder: mic, target: target, providers: [ProviderDouble { req in
+            XCTAssertEqual(req.googleModel, .flash36)
+            XCTAssertEqual(req.vocabulary, ["before"])
+            req.trace.record(req.googleModel.modelID)
+            return "once"
+        }], maximumDuration: 0.04) { _ in "test" }
+        session.onArchive = history.receive
+        var settings = DictationSettings()
+        settings.googleModel = .flash36
+        settings.vocabulary = ["before"]
+        session.toggle(settings: settings)
+        settings.googleModel = .transcribe
+        settings.vocabulary.append("after")
+        await waitUntil { target.deliveries.count == 1 }
+        session.interruptRecording()
+        XCTAssertEqual(mic.stops, 1)
+        XCTAssertEqual(target.deliveries.count, 1)
+        XCTAssertEqual(history.entries.count, 1)
+        XCTAssertEqual(history.entries.first?.original?.vocabularySent, 1)
+        XCTAssertEqual(history.entries.first?.original?.thinkingLevel, "minimal")
+    }
+
+    @MainActor func testT03InterruptedCaptureCanRecoverWithoutAutomaticUpload() async throws {
+        let mic = RecorderDouble(), target = TargetDouble()
+        let history = ArchiveProbe()
+        let session = makeSession(mic, target, ProviderDouble { _ in XCTFail("Unrequested upload"); return "" })
+        session.onArchive = history.receive
+        session.toggle(settings: .init())
+        session.interruptRecording()
+        session.interruptRecording()
+        XCTAssertTrue(session.snapshot.canRetry)
+        XCTAssertEqual(history.entries.first?.status, .failed)
+        XCTAssertEqual(history.entries.first?.hasAudio, true)
+        XCTAssertEqual(mic.stops, 1)
+        XCTAssertTrue(target.deliveries.isEmpty)
+        session.cancel()
+        XCTAssertEqual(session.snapshot.phase, .idle)
+    }
+
+    @MainActor func testA01SilentHistoryRetryRequiresNeitherKeyNorNetwork() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secret = P256.KeyAgreement.PrivateKey()
+        let device = DeviceAgreement { _, peer in (Data([1]), try secret.sharedSecretFromKeyAgreement(with: peer)) }
+        let store = LocalHistory(fileURL: root.appendingPathComponent("test.json"), device: device)
+        let model = PreferencesModel(settings: .init())
+        let controller = HistoryController(model: model, store: store)
+        let entry = HistoryEntry(mode: .dictate, provider: .google, appName: nil, text: "", audioDuration: 1, status: .silent, hasAudio: true)
+        let wav = SpeechAudio.wav(pcm: .init(repeating: 0, count: 16_000))
+        controller.enqueue(.begin(entry, wav))
+        await withCheckedContinuation { c in controller.flush { c.resume() } }
+        controller.retry(entry.id, using: ProviderDouble { _ in XCTFail("Unexpected request"); return "" }, mode: .dictate) {
+            XCTFail("Unexpected key lookup")
+            return nil
+        }
+        await waitUntil { model.retrying.isEmpty && !controller.busy }
+        XCTAssertEqual(model.history.first?.attempts.last?.status, .silent)
+        XCTAssertEqual(model.history.first?.attempts.last?.vocabularySent, 0)
+        XCTAssertEqual(try store.wav(for: entry.id), wav)
     }
 }

@@ -2,6 +2,7 @@ import DictationContracts
 import Foundation
 import LocalData
 import SessionCore
+import OSLog
 
 /// All disk operations, including reads issued by the player, run away from the UI.
 private actor HistoryWorker {
@@ -33,6 +34,10 @@ private actor HistoryWorker {
         committed = true
         cached = records
         return (records, store.sizeOnDisk)
+    }
+
+    func retryRequest(_ entry: HistoryEntry, mode: DictationMode, settings: DictationSettings) throws -> ProviderRequest {
+        try HistoryPipeline.retryRequest(for: entry, wav: store.wav(for: entry.id), mode: mode, settings: settings)
     }
 
     func wav(_ id: UUID) throws -> Data { try store.wav(for: id) }
@@ -134,18 +139,24 @@ private actor HistoryWorker {
             guard let self else { return }
             defer { retries[id] = nil; model.retrying.remove(id) }
             do {
-                let wav = try await worker.wav(id)
+                let request = try await worker.retryRequest(entry, mode: mode, settings: settings)
                 try Task.checkCancellation()
-                let request = try HistoryPipeline.retryRequest(for: entry, wav: wav, mode: mode, settings: settings)
-                guard let credential = try key(), !credential.isEmpty else { throw DictationError.invalidCredential }
+                guard model.settings.historyRetention != .disabled, model.history.contains(where: { $0.id == id }) else { return }
+                let log = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
+                log.notice("retry history id=\(id.uuidString, privacy: .public) provider=\(provider.id.rawValue, privacy: .public) duration=\(request.audio.duration) speech=\(request.audio.hasSpeech)")
+                let start = ProcessInfo.processInfo.systemUptime
                 let attempt: HistoryAttempt
                 do {
+                    guard request.audio.hasSpeech else { throw DictationError.emptyAudio }
+                    guard let credential = try key(), !credential.isEmpty else { throw DictationError.invalidCredential }
                     let result = try await provider.process(request, apiKey: credential)
                     attempt = HistoryPipeline.attempt(request, provider: provider.id, text: result, language: l)
                 } catch {
                     attempt = HistoryPipeline.attempt(request, provider: provider.id, error: error, language: l)
                 }
                 guard !Task.isCancelled, model.history.contains(where: { $0.id == id }) else { return }
+                let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                log.notice("retry finished model=\(attempt.models.first ?? "-", privacy: .public) status=\(attempt.status.rawValue, privacy: .public) terms=\(attempt.vocabularySent ?? 0)/\(request.vocabulary.count) ms=\(elapsed)")
                 enqueue(.complete(id, attempt))
                 await last?.value
                 if !Task.isCancelled {
@@ -155,12 +166,16 @@ private actor HistoryWorker {
                     }
                     model.notice = attempt.status == .success
                         ? l.text("重试完成，请在「查看全部内容」中查看。", "Retry saved. Open details to compare.")
-                        : attempt.error ?? l.text("未识别到文字。", "No transcript.")
+                        : attempt.error ?? (attempt.status == .silent
+                            ? l.text("音频无声，未发送录音。", "No speech detected. Nothing was uploaded.")
+                            : l.text("未识别到文字。", "No transcript."))
                 }
             } catch is CancellationError {
                 return
             } catch {
-                model.notice = (error as? DictationError)?.description(in: l)
+                model.notice = (error as? DictationError) == .invalidRequest
+                    ? l.text("录音无法读取，请检查音频格式。", "Unable to read the recording. Check its format.")
+                    : (error as? DictationError)?.description(in: l)
                     ?? l.text("无法读取录音或密钥，请检查设置。", "Audio or credentials unavailable.")
             }
         }

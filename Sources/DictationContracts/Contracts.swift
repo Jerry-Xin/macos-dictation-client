@@ -84,6 +84,12 @@ public final class RequestTrace: @unchecked Sendable {
 
 public struct ProviderRequest: Sendable {
     public let trace = RequestTrace()
+    public let googleModel: GoogleDictationModel
+    public let googleAskModel: GoogleAskModel
+
+    public func terms(for provider: ProviderID) -> [String] {
+        SpeechRoute(provider: provider, mode: mode, googleModel: googleModel, googleAskModel: googleAskModel, languageHint: languageHint).terms(vocabulary)
+    }
     public let audio: AudioRecording
     public let mode: DictationMode
     public let vocabulary: [String]
@@ -96,8 +102,11 @@ public struct ProviderRequest: Sendable {
     public init(
         audio: AudioRecording, mode: DictationMode, vocabulary: [String] = [],
         targetLanguage: String = "English", selectedText: String? = nil, style: String? = nil,
-        languageHint: String? = nil, writingVariant: String? = nil
+        languageHint: String? = nil, writingVariant: String? = nil,
+        googleModel: GoogleDictationModel = .flash38, googleAskModel: GoogleAskModel = .flash38
     ) {
+        self.googleModel = googleModel
+        self.googleAskModel = googleAskModel
         self.audio = audio
         self.mode = mode
         self.vocabulary = vocabulary
@@ -120,6 +129,16 @@ public enum DeliveryResult: Equatable, Sendable {
     func start() throws
     func stop() throws -> AudioRecording
     func cancel()
+    var processesOffMain: Bool { get }
+    func detachRecording() throws -> @Sendable () throws -> AudioRecording
+}
+
+public extension AudioRecorder {
+    var processesOffMain: Bool { false }
+    func detachRecording() throws -> @Sendable () throws -> AudioRecording {
+        let recording = try stop()
+        return { recording }
+    }
 }
 
 @MainActor public protocol TextTargeting: AnyObject {
@@ -137,7 +156,7 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
     case permissionDenied(String)
     case audioUnavailable, emptyAudio, noTranscript, recordingFailed
     case invalidCredential, quotaExceeded, rateLimited, providerUnavailable(status: Int)
-    case invalidResponse, invalidRequest, unsupportedMode, networkUnavailable
+    case invalidResponse, invalidRequest, unsupportedMode, networkUnavailable, requestTimedOut
 
     public var errorDescription: String? { description(in: .chinese) }
 
@@ -167,6 +186,8 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
             language.text("请求参数有误，或音频超出模型限制。", "The request was invalid or the audio exceeded a model limit.")
         case .unsupportedMode:
             language.text("当前模型不支持此模式。", "The current model does not support this mode.")
+        case .requestTimedOut:
+            language.text("请求超时，请检查网络后重试。", "The request timed out. Check your connection and retry.")
         case .networkUnavailable:
             language.text("无法连接 API。录音已保留，可重试。", "Could not reach the API. You can retry with this recording.")
         }

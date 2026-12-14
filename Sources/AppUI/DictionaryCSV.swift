@@ -39,8 +39,9 @@ enum DictionaryCSV {
         let literalIndex = wordHeader == nil ? nil : headers.firstIndex(of: literalColumn)
         let wordIndex = wordHeader ?? 0
 
-        return rows.dropFirst(wordHeader == nil ? 0 : 1).compactMap { row in
-            guard row.indices.contains(wordIndex) else { return nil }
+        return rows.dropFirst(wordHeader == nil ? 0 : 1).map { row in
+            // Count missing values as invalid rows in the import summary.
+            guard row.indices.contains(wordIndex) else { return "" }
             let word = row[wordIndex]
             if let literalIndex, row.indices.contains(literalIndex),
                row[literalIndex] == "1", word.first == "'" {
@@ -81,7 +82,8 @@ enum DictionaryCSV {
 
         func finishRow() {
             finishField()
-            if row.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            // Ignore leading empty lines so header detection still works.
+            if !rows.isEmpty || row.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                 rows.append(row)
             }
             row.removeAll(keepingCapacity: true)

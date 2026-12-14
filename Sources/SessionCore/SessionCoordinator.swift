@@ -7,6 +7,11 @@ import OSLog
         let id = UUID()
         let startedAt = Date()
         var entryID: UUID { anchor?.id ?? id }
+        var selectedText: String? {
+            guard settings.mode == .rewrite || (settings.mode == .ask && settings.useSelectionForAsk)
+            else { return nil }
+            return anchor?.selectedText
+        }
         let settings: DictationSettings
         let anchor: FocusAnchor?
         var authorizedKey: String?
@@ -22,6 +27,17 @@ import OSLog
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
     private var session: Session?
     private var starting = false
+    private var recordingStart: TimeInterval?
+    public var countdown: Int? {
+        guard snapshot.phase == .recording, let recordingStart else { return nil }
+        let elapsed = ProcessInfo.processInfo.systemUptime - recordingStart
+        return Self.countdown(elapsed: elapsed, limit: maximumDuration)
+    }
+
+    public static func countdown(elapsed: TimeInterval, limit: TimeInterval = SpeechAudio.maximumDuration) -> Int? {
+        let left = limit - elapsed
+        return left > 0 && left <= 30 ? Int(ceil(left)) : nil
+    }
     private var task: Task<Void, Never>?
     private var timer: Task<Void, Never>?
 
@@ -37,14 +53,14 @@ import OSLog
         recorder: any AudioRecorder,
         target: any TextTargeting,
         providers: [any SpeechProvider],
-        maximumDuration: TimeInterval = 120,
+        maximumDuration: TimeInterval = SpeechAudio.maximumDuration,
         accessibilityAllowed: @escaping () -> Bool = { true },
         keyForProvider: @escaping (ProviderID) throws -> String?
     ) {
         self.recorder = recorder
         self.target = target
         self.providers = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
-        self.maximumDuration = maximumDuration
+        self.maximumDuration = min(maximumDuration, SpeechAudio.maximumDuration)
         self.accessibilityAllowed = accessibilityAllowed
         self.keyForProvider = keyForProvider
     }
@@ -147,9 +163,13 @@ import OSLog
             }
             session?.authorizedKey = key
             try recorder.start()
+            recordingStart = ProcessInfo.processInfo.systemUptime
             logger.notice("recording session=\(id, privacy: .public)")
             snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(settings.provider.title)")
-            startTimer(for: maximumDuration) { $0.stop() }
+            startTimer(for: maximumDuration) { coordinator in
+                guard coordinator.session?.id == pending.id else { return }
+                coordinator.stop(reason: "limit")
+            }
         } catch {
             guard session?.id == pending.id else { return }
             if self.session?.authorizedKey != nil { beginHistory(pending, audio: nil, failure: error as? DictationError) }
@@ -168,7 +188,7 @@ import OSLog
         let entry = HistoryEntry(id: session.entryID, date: session.startedAt, mode: settings.mode,
             provider: settings.provider, appName: session.anchor?.appName, text: "",
             audioDuration: audio?.duration ?? 0, status: .processing, hasAudio: audio != nil,
-            requiresSelection: settings.mode == .rewrite || (settings.mode == .ask && session.anchor?.selectedText != nil))
+            requiresSelection: settings.mode == .rewrite || (settings.mode == .ask && session.selectedText != nil))
         archive(.begin(entry, audio?.wav), session)
         if audio == nil || audio?.hasSpeech == false {
             archive(.complete(entry.id, HistoryAttempt(provider: settings.provider, mode: settings.mode,
@@ -178,17 +198,57 @@ import OSLog
         }
     }
 
-    private func stop() {
-        guard snapshot.phase == .recording, var session else { return }
+    public func interruptRecording() {
+        stop(reason: "interrupted")
+    }
+
+    private func stop(reason: String = "manual") {
+        guard snapshot.phase == .recording, let current = session else { return }
         timer?.cancel()
+        recordingStart = nil
         do {
-            let audio = try recorder.stop()
-            logger.notice("recording stopped session=\(session.id.uuidString, privacy: .public) duration_seconds=\(audio.duration, privacy: .public) has_speech=\(audio.hasSpeech, privacy: .public)")
+            let convert = try recorder.detachRecording()
+            if recorder.processesOffMain {
+                snapshot = SessionSnapshot(phase: .processing, message: language.text("正在检查录音…", "Checking recording…"))
+                task = Task { [weak self] in
+                    let result = await Task.detached(priority: .userInitiated) { Result { try convert() } }.value
+                    guard !Task.isCancelled else { return }
+                    self?.finishCapture(result, sessionID: current.id, reason: reason)
+                }
+            } else {
+                finishCapture(Result { try convert() }, sessionID: current.id, reason: reason)
+            }
+        } catch {
+            finishCapture(.failure(error), sessionID: current.id, reason: reason)
+        }
+    }
+
+    private func finishCapture(_ result: Result<AudioRecording, Error>, sessionID: UUID, reason: String) {
+        guard var session, session.id == sessionID else { return }
+        do {
+            let audio = try result.get()
+            logger.notice("recording stopped session=\(session.id.uuidString, privacy: .public) reason=\(reason, privacy: .public) duration_seconds=\(audio.duration, privacy: .public) has_speech=\(audio.hasSpeech, privacy: .public)")
             guard !audio.wav.isEmpty else { throw DictationError.emptyAudio }
             beginHistory(session, audio: audio)
-            guard audio.hasSpeech else { cancel(); return }
+            guard audio.hasSpeech else {
+                clearSession()
+                snapshot = SessionSnapshot()
+                return
+            }
             session.audio = audio
             self.session = session
+            if reason == "interrupted" {
+                let message = language.text("录音已中断。可重试识别已录部分。", "Recording interrupted. Retry to process the captured audio.")
+                archive(.complete(session.entryID, HistoryAttempt(provider: session.settings.provider,
+                    mode: session.settings.mode, language: session.settings.languageHint, target: session.settings.targetLanguage,
+                    error: message, status: .failed)), session)
+                snapshot = SessionSnapshot(phase: .failed, message: message, canRetry: true)
+                startTimer(for: 120) {
+                    $0.releaseAnchor()
+                    $0.snapshot.canRetry = false
+                }
+                return
+            }
             process(session, audio: audio)
         } catch {
             let failure = (error as? DictationError) == .audioUnavailable ? DictationError.audioUnavailable : .recordingFailed
@@ -213,9 +273,10 @@ import OSLog
         let style = settings.style.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = ProviderRequest(
             audio: audio, mode: settings.mode, vocabulary: settings.vocabulary,
-            targetLanguage: settings.targetLanguage, selectedText: session.anchor?.selectedText,
+            targetLanguage: settings.targetLanguage, selectedText: session.selectedText,
             style: style.isEmpty ? nil : style,
-            languageHint: settings.languageHint, writingVariant: settings.writingVariant
+            languageHint: settings.languageHint, writingVariant: settings.writingVariant,
+            googleModel: settings.googleModel, googleAskModel: settings.googleAskModel
         )
         snapshot = SessionSnapshot(phase: .processing, message: language.text("\(settings.provider.title) 正在处理…", "\(settings.provider.title) is processing…"))
         task = Task { [weak self] in
@@ -235,10 +296,11 @@ import OSLog
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { throw DictationError.noTranscript }
                 let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+                let attempt = HistoryPipeline.attempt(request, provider: settings.provider, text: trimmed, language: language)
+                logger.notice("result model=\(attempt.models.first ?? "-", privacy: .public) terms=\(attempt.vocabularySent ?? 0)/\(request.vocabulary.count) filter=\(attempt.vocabularyNote ?? "-", privacy: .public)")
                 logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
                 self.session?.audio = nil
-                archive(.complete(current.entryID, HistoryPipeline.attempt(request, provider: settings.provider,
-                    text: trimmed, language: language)), current)
+                archive(.complete(current.entryID, attempt), current)
                 onResult?(HistoryEntry(
                     id: sessionID, mode: settings.mode, provider: settings.provider,
                     appName: current.anchor?.appName, text: trimmed, audioDuration: audio.duration
@@ -354,6 +416,7 @@ import OSLog
         timer?.cancel()
         task = nil
         timer = nil
+        recordingStart = nil
         recorder.cancel()
         releaseAnchor()
     }

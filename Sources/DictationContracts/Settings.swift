@@ -85,6 +85,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     private mutating func syncCorrectionProvider() {
         if followsProvider { correction.engine = providerEngine }
     }
+    public var googleAskModel: GoogleAskModel = .flash38
+    public var googleModel: GoogleDictationModel = .flash38
     public var mode: DictationMode = .dictate
     public var targetLanguage: String = "English"
     public var translationTargets: [String] = ["English"]
@@ -112,7 +114,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case observationSeconds, saveFinalText, termSources
-        case provider, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
+        case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
 
@@ -120,6 +122,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.init()
         let data = try decoder.container(keyedBy: CodingKeys.self)
         provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
+        googleAskModel = (try? data.decode(GoogleAskModel.self, forKey: .googleAskModel)) ?? .flash38
+        googleModel = (try? data.decode(GoogleDictationModel.self, forKey: .googleModel)) ?? .flash38
         mode = try data.decodeIfPresent(DictationMode.self, forKey: .mode) ?? mode
         let savedTarget = try data.decodeIfPresent(String.self, forKey: .targetLanguage)?
             .trimmingCharacters(in: .whitespacesAndNewlines)

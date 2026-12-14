@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 public final class SessionHUDModel: ObservableObject {
     @Published public var phase: SessionPhase = .idle
+    @Published public var countdown: Int?
     @Published public var level: Double = 0
 
     public init() {}
@@ -60,7 +61,14 @@ public struct SessionHUDView: View {
     private var recordingControls: some View {
         HStack(spacing: 6) {
             HUDIconButton(icon: "xmark", title: language.text("取消录音", "Cancel recording"), action: onCancel)
-            meter
+            if let seconds = model.countdown {
+                Text(String(format: "0:%02d", seconds))
+                    .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(HUDStyle.accent).frame(width: 48, height: 22)
+                    .accessibilityLabel(language.text("还可录音 \(seconds) 秒", "\(seconds) seconds remaining"))
+            } else {
+                meter
+            }
             HUDIconButton(
                 icon: "checkmark", title: language.text("完成录音", "Finish recording"),
                 tint: HUDStyle.accent, action: onStop

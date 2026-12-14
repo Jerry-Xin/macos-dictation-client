@@ -121,12 +121,32 @@ import SwiftUI
             Picker(l.text("连接方式", "Connect To"), selection: $model.settings.provider) {
                 ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
             }
-            LabeledContent(l.text("听写模型", "Dictation model"),
-                           value: model.settings.provider == .google ? "gemini-transcribe-1" : "gpt-audio-1.5")
-            if model.settings.provider == .openAI {
-                LabeledContent(l.text("逐字转写", "Verbatim"), value: "gpt-transcribe")
+            if model.settings.provider == .google {
+                Picker(l.text("智能听写模型", "Smart dictation"), selection: $model.settings.googleModel) {
+                    ForEach(GoogleDictationModel.allCases, id: \.self) { engine in
+                        Text(engine.title).tag(engine)
+                    }
+                }
+                Picker(l.text("随便问模型", "Ask by Voice"), selection: $model.settings.googleAskModel) {
+                    ForEach(GoogleAskModel.allCases, id: \.self) { engine in
+                        Text(engine.title).tag(engine)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l.text("逐字稿固定使用 Gemini Transcribe，最多参考最近添加的 1,000 条。", "Verbatim uses Gemini Transcribe and the latest 1,000 additions."))
+                    if model.settings.googleModel == .transcribe,
+                       model.settings.vocabulary.count > DictionaryVocabulary.transcribeLimit {
+                        Text(l.text("智能听写也将参考最近添加的 1,000 条，其余词条仍保留在本机。", "Smart dictation also uses the latest 1,000 additions. All terms stay on this Mac."))
+                            .foregroundStyle(HTTheme.accent)
+                    }
+                }.font(.callout).foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
             } else {
-                LabeledContent(l.text("文字处理", "Text processing"), value: "gemini-3.5-flash-lite")
+                LabeledContent(l.text("智能听写与随便问", "Smart dictation and Ask"), value: "GPT Audio 1.5")
+                LabeledContent(l.text("逐字转写", "Verbatim"), value: "GPT Transcribe")
+                if model.settings.vocabulary.count > 997 {
+                    Text(l.text("OpenAI 逐字稿最多参考最近 998 条，指定语言时为 997 条。", "OpenAI verbatim uses the latest 998 terms, or 997 with a language hint."))
+                        .font(.callout).foregroundStyle(HTTheme.muted)
+                }
             }
             LabeledContent(l.text("本机存储", "Local Storage")) {
                 Label(
@@ -278,6 +298,8 @@ import SwiftUI
             }
             permission(l.text("录音权限", "Microphone Permission"), step: model.microphonePermission, action: model.onRequestMicrophone)
         }
+        Text(l.text("单次录音最长 5 分钟，到时自动停止并处理。", "Each recording stops automatically after 5 minutes and is then processed."))
+            .font(.callout).foregroundStyle(HTTheme.muted)
         HTSettingsGroup(l.text("声音", "Sounds")) {
             Toggle(l.text("开始与结束录音时播放提示音", "Play sounds when recording starts and stops"), isOn: $model.settings.interactionSounds)
         }

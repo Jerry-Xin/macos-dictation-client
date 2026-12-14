@@ -117,7 +117,7 @@ final class HistoryWorkflowTests: XCTestCase {
         e.requiresSelection = true
         e.append(.init(provider: .google, mode: .rewrite, status: .failed))
         var records = [e]
-        let data = Data([7])
+        let data = retrySpeechFixture()
         do {
             _ = try HistoryPipeline.retryRequest(for: e, wav: data, mode: .rewrite, settings: .init())
             XCTFail("Missing selection")
@@ -199,7 +199,7 @@ final class HistoryWorkflowTests: XCTestCase {
         var e = row(original, mode: .translate)
         e.append(.init(provider: .google, mode: .translate, language: "zh", target: "French", text: original))
         e.submission = .init(entryIDs: [e.id], text: final, action: "search")
-        let wav = HistoryAudio.header(pcmBytes: 3200) + Data(repeating: 0, count: 3200)
+        let wav = retrySpeechFixture()
         controller.enqueue(.begin(e, wav))
         await withCheckedContinuation { c in controller.flush { c.resume() } }
         let provider = LateResponse()

@@ -73,6 +73,7 @@ import SwiftUI
         item.button?.toolTip = AppVersion.productName
         statusItem = item
 
+        recorder.onInterruption = { [weak self] in self?.coordinator.interruptRecording() }
         bindPreferences()
         coordinator.onChange = { [weak self] in self?.updateSession($0) }
         coordinator.onArchive = { [weak self] in self?.history.enqueue($0) }
@@ -260,7 +261,7 @@ import SwiftUI
     private func addLearnedTerm(_ term: String, id: String, ids: [UUID]) -> Bool {
         var vocabulary = preferences.settings.vocabulary
         guard let change = VocabularyChange.apply(term, to: &vocabulary) else {
-            dictionaryLogger.notice("correction skipped: duplicate anchor=\(id, privacy: .public)")
+            dictionaryLogger.notice("correction skipped: duplicate or full anchor=\(id, privacy: .public)")
             return false
         }
         var settings = preferences.settings
@@ -407,12 +408,15 @@ import SwiftUI
         } else if let meterTimer {
             meterTimer.invalidate()
             self.meterTimer = nil
+            hudModel.countdown = nil
             hudModel.level = 0
             if preferences.inputLevel != 0 { preferences.inputLevel = 0 }
         }
     }
 
     @objc private func refreshMeter() {
+        let remaining = coordinator.countdown
+        if hudModel.countdown != remaining { hudModel.countdown = remaining }
         let level = recorder.inputLevel
         let displayed = hudModel.level
         let response = level > displayed ? 0.72 : 0.24
@@ -729,7 +733,7 @@ import SwiftUI
             if hudContent == nil || hudLanguage != language {
                 hudContent = HUDHostingView(rootView: SessionHUDView(
                     model: hudModel, language: language,
-                    onStop: { [weak self] in self?.toggleRecording() },
+                    onStop: { [weak self] in if self?.coordinator.snapshot.phase == .recording { self?.toggleRecording() } },
                     onCancel: { [weak self] in self?.coordinator.cancel() }
                 ))
                 hudLanguage = language

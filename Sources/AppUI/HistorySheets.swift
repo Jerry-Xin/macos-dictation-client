@@ -27,6 +27,17 @@ enum HistoryPresentation {
     }
 }
 
+private func vocabularySummary(total: Int, used: Int, note: String?, language l: InterfaceLanguage) -> String {
+    let reason: String = switch note {
+    case "budget": l.text(" · 请求长度限制", " · Request size limit")
+    case "format": l.text(" · 已跳过不兼容词条", " · Unsupported terms skipped")
+    case "dedup": l.text(" · 已去重", " · Duplicates skipped")
+    case "capacity": l.text(" · 按添加顺序取最近词条", " · Latest additions")
+    default: ""
+    }
+    return l.text("\(used) 条（本机 \(total) 条）", "\(used) of \(total) local terms") + reason
+}
+
 struct HistoryDetails: View {
     let id: UUID
     @ObservedObject var model: PreferencesModel
@@ -67,6 +78,7 @@ struct HistoryDetails: View {
                                 let label = index == 0 ? l.text("首次", "First") : l.text("重试 \(index)", "Retry \(index)")
                                 let description = ([label, attempt.provider.title, attempt.mode.title(in: l)] + attempt.models).joined(separator: " · ")
                                 block(description, attemptText(attempt), copy: !attempt.text.isEmpty)
+                                termCount(attempt)
                             }
                         }
                     }.padding(.trailing, 12).frame(maxWidth: .infinity, alignment: .leading)
@@ -117,6 +129,12 @@ struct HistoryDetails: View {
         }
     }
 
+    @ViewBuilder private func termCount(_ attempt: HistoryAttempt) -> some View {
+        if let count = attempt.vocabularySent, let total = attempt.vocabularyTotal {
+            field(l.text("发送词条", "Terms sent"), vocabularySummary(total: total, used: count, note: attempt.vocabularyNote, language: l))
+        }
+    }
+
     @ViewBuilder private func metadata(_ e: HistoryEntry) -> some View {
         let result = e.original
         field(l.text("录音时间", "Recorded"), e.date.formatted(.dateTime.year().month().day().hour().minute().second().locale(Locale(identifier: l.usesChinese ? "zh_CN" : "en_US"))) + String(format: " · %.1f s", e.audioDuration))
@@ -126,6 +144,8 @@ struct HistoryDetails: View {
         if let result {
             field(l.text("输入语言", "Input language"), result.language ?? l.text("自动识别", "Automatic"))
             if let target = result.target { field(l.text("翻译目标", "Translate to"), target) }
+            if e.attempts.count == 1 { termCount(result) }
+            if let level = result.thinkingLevel { field(l.text("思考级别", "Thinking level"), level) }
             if !result.models.isEmpty { field(l.text("听写模型", "Models"), result.models.joined(separator: " → ")) }
         }
         if let delivery = e.delivery {
@@ -173,6 +193,21 @@ struct RetryView: View {
         _provider = State(initialValue: entry.provider)
     }
 
+    private var requestSummary: some View {
+        let chosen: DictationMode = verbatim ? .verbatim : entry.mode
+        let settings = model.settings
+        let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
+                                googleAskModel: settings.googleAskModel, languageHint: entry.attempts.first?.language)
+        let planned = route.selection(settings.vocabulary)
+        let name = [chosen.title(in: l), route.modelID, route.thinkingLevel].compactMap { $0 }.joined(separator: " · ")
+        let count = vocabularySummary(total: settings.vocabulary.count, used: planned.words.count,
+                                      note: planned.reason, language: l)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(name)
+            Text(l.text("预计参考 ", "Planned vocabulary · ") + count)
+        }.font(.callout).foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
+    }
+
     var body: some View {
         let needsContext = entry.requiresSelection || entry.mode == .rewrite
         let available = model.configuredProviders.contains(provider)
@@ -187,14 +222,12 @@ struct RetryView: View {
             } else if entry.mode != .verbatim {
                 Toggle(l.text("改用逐字转写", "Use verbatim mode"), isOn: $verbatim)
             }
-            let chosen = verbatim ? DictationMode.verbatim : entry.mode
-            let modelName = provider == .openAI ? (chosen == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5") : "gemini-transcribe-1"
-            Text(chosen.title(in: l) + " · " + modelName).foregroundStyle(HTTheme.muted)
+            requestSummary
             if !available {
                 Text(l.text("请先配置 \(provider.title) 的 API Key。", "Configure a \(provider.title) key first.")).foregroundStyle(.orange)
             }
-            Text(l.text("将把录音发送到 \(provider.title)，可能产生 API 费用。保留原稿，不会粘贴到输入框。",
-                        "Sends audio to \(provider.title). API fees may apply. Keeps the original and never pastes."))
+            Text(l.text("检测到人声后才会发送到 \(provider.title)，可能产生 API 费用。保留原稿，不会粘贴到输入框。",
+                        "Only audio with detected speech goes to \(provider.title). API fees may apply. Keeps the original and never pastes."))
                 .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()

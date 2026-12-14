@@ -1,6 +1,14 @@
 import Foundation
 
 public enum DictionaryVocabulary {
+    public static let capacity = 5_000
+    public static let transcribeLimit = 1_000
+
+    /// Existing over-capacity dictionaries stay intact until the user removes terms.
+    public static func remainingSlots(count: Int) -> Int {
+        max(0, capacity - count)
+    }
+
     public static func term(_ raw: String) -> String? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.count <= 96,
@@ -27,6 +35,7 @@ public struct VocabularyChange: Sendable {
             terms[index] = term
             return Self(term: term, previous: previous)
         }
+        guard DictionaryVocabulary.remainingSlots(count: terms.count) > 0 else { return nil }
         terms.append(term)
         return Self(term: term, previous: nil)
     }

@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import DictationContracts
 import Foundation
@@ -5,7 +6,14 @@ import Foundation
 /// Captures one bounded recording in memory and exports mono, 16 kHz PCM WAV.
 @MainActor
 public final class MacAudioRecorder: AudioRecorder {
-    public static let maximumDuration: TimeInterval = 120
+    public static let maximumDuration = SpeechAudio.maximumDuration
+    public var processesOffMain: Bool { true }
+
+    /// Called on the main actor with captured frames still available to detach.
+    public var onInterruption: (() -> Void)?
+    private var engineObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var disconnectObserver: NSObjectProtocol?
 
     /// A Core Audio device UID, or nil to follow the system input for each recording.
     public var preferredInputDeviceID: String?
@@ -86,28 +94,67 @@ public final class MacAudioRecorder: AudioRecorder {
 
         engine = newEngine
         capture = newCapture
+        // An engine can post from its private queue. Detach on a subsequent
+        // main-actor turn, never inside the audio engine's notification.
+        let interrupt: @Sendable (Notification) -> Void = { [weak self, weak newCapture] _ in
+            Task { @MainActor [weak self, weak newCapture] in
+                guard let self, let newCapture, self.capture === newCapture, self.engineObserver != nil else { return }
+                self.removeObservers()
+                if let onInterruption = self.onInterruption {
+                    onInterruption()
+                } else {
+                    self.cancel()
+                }
+            }
+        }
+        engineObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: newEngine, queue: nil, using: interrupt
+        )
+        // An unplug can leave the new default device at the same sample rate
+        // and channel count, without an engine format-change notification.
+        if let uid = MicrophoneHardware.inputUID(of: input.audioUnit) ?? preferredInputDeviceID {
+            disconnectObserver = NotificationCenter.default.addObserver(
+                forName: .AVCaptureDeviceWasDisconnected, object: nil, queue: nil
+            ) { note in
+                guard (note.object as? AVCaptureDevice)?.uniqueID == uid else { return }
+                interrupt(note)
+            }
+        }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: nil, using: interrupt
+        )
+    }
+
+    private func removeObservers() {
+        if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }
+        disconnectObserver = nil
+        engineObserver = nil
+        sleepObserver = nil
     }
 
     public func stop() throws -> AudioRecording {
+        try detachRecording()()
+    }
+
+    public func detachRecording() throws -> @Sendable () throws -> AudioRecording {
         guard let capture else {
             throw DictationError.emptyAudio
         }
         cancel()
 
-        let pcm = try capture.withFinishedSamples { samples in
-            try WAVEncoder.resample(samples, from: capture.sampleRate)
+        return {
+            let pcm = try capture.withFinishedSamples { samples in
+                try WAVEncoder.resample(samples, from: capture.sampleRate)
+            }
+            guard !pcm.isEmpty else { throw DictationError.emptyAudio }
+            return try SpeechAudio.inspect(SpeechAudio.wav(pcm: pcm))
         }
-        guard !pcm.isEmpty else {
-            throw DictationError.emptyAudio
-        }
-        return AudioRecording(
-            wav: WAVEncoder.encode(pcm),
-            duration: Double(pcm.count) / WAVEncoder.sampleRate,
-            hasSpeech: WAVEncoder.hasSpeech(pcm)
-        )
     }
 
     public func cancel() {
+        removeObservers()
         if let engine {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
@@ -191,8 +238,8 @@ private final class CaptureBuffer: @unchecked Sendable {
     }
 }
 
-private enum WAVEncoder {
-    static let sampleRate = 16_000.0
+enum WAVEncoder {
+    static let sampleRate = Double(SpeechAudio.sampleRate)
 
     static func resample(_ source: UnsafeBufferPointer<Float>, from sourceRate: Double) throws -> [Int16] {
         guard let sourceStart = source.baseAddress, !source.isEmpty else { return [] }
@@ -209,7 +256,8 @@ private enum WAVEncoder {
         }
 
         var pcm: [Int16] = []
-        pcm.reserveCapacity(Int(ceil(Double(source.count) * sampleRate / sourceRate)))
+        let limit = min(SpeechAudio.maximumSamples, Int(ceil(Double(source.count) * sampleRate / sourceRate)))
+        pcm.reserveCapacity(limit)
         var sourceOffset = 0
         while true {
             var conversionError: NSError?
@@ -236,9 +284,9 @@ private enum WAVEncoder {
                 throw DictationError.recordingFailed
             }
 
-            let convertedFrames = Int(output.frameLength)
+            let convertedFrames = min(Int(output.frameLength), limit - pcm.count)
             pcm.append(contentsOf: UnsafeBufferPointer(start: outputChannel, count: convertedFrames))
-            if status == .endOfStream {
+            if status == .endOfStream || pcm.count == limit {
                 return pcm
             }
             if convertedFrames == 0 {
@@ -248,58 +296,5 @@ private enum WAVEncoder {
                 return pcm
             }
         }
-    }
-
-    static func encode(_ pcm: [Int16]) -> Data {
-        let payloadBytes = UInt32(pcm.count * MemoryLayout<Int16>.size)
-        var wav = Data(capacity: 44 + Int(payloadBytes))
-        wav.append(contentsOf: "RIFF".utf8)
-        appendLittleEndian(36 + payloadBytes, to: &wav)
-        wav.append(contentsOf: "WAVEfmt ".utf8)
-        appendLittleEndian(UInt32(16), to: &wav)
-        appendLittleEndian(UInt16(1), to: &wav) // PCM
-        appendLittleEndian(UInt16(1), to: &wav) // Mono
-        appendLittleEndian(UInt32(sampleRate), to: &wav)
-        appendLittleEndian(UInt32(sampleRate * 2), to: &wav)
-        appendLittleEndian(UInt16(2), to: &wav) // Bytes per frame
-        appendLittleEndian(UInt16(16), to: &wav)
-        wav.append(contentsOf: "data".utf8)
-        appendLittleEndian(payloadBytes, to: &wav)
-        // The arm64 host uses little endian, matching PCM WAV.
-        pcm.withUnsafeBytes { wav.append(contentsOf: $0) }
-        return wav
-    }
-
-    /// A short energy gate skips silent/stalled captures and isolated clicks.
-    static func hasSpeech(_ samples: [Int16]) -> Bool {
-        let windowFrames = 320
-        var audibleWindows = 0
-        var audiblePeak = false
-        for start in stride(from: 0, to: samples.count, by: windowFrames) {
-            let end = start + windowFrames
-            guard end <= samples.count else { break }
-            var sum = 0.0
-            var sumSquares = 0.0
-            var peak = 0.0
-            for sample in samples[start..<end] {
-                let value = Double(sample)
-                sum += value
-                sumSquares += value * value
-                peak = max(peak, abs(value))
-            }
-            let mean = sum / Double(windowFrames)
-            let variance = sumSquares / Double(windowFrames) - mean * mean
-            if variance >= 80 * 80 {
-                audibleWindows += 1
-                audiblePeak = audiblePeak || peak >= 320
-                if audibleWindows >= 6 && audiblePeak { return true }
-            }
-        }
-        return false
-    }
-
-    private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
-        var encoded = value.littleEndian
-        withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
     }
 }

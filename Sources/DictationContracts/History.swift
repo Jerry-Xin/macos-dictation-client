@@ -42,6 +42,10 @@ public struct HistoryAttempt: Codable, Equatable, Sendable, Identifiable {
     public var language: String?
     public var target: String?
     public var models: [String]
+    public var vocabularyTotal: Int?
+    public var vocabularySent: Int?
+    public var vocabularyNote: String?
+    public var thinkingLevel: String?
     public var text: String
     public var transcript: String?
     public var error: String?

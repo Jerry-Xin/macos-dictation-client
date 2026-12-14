@@ -17,8 +17,9 @@ private struct FixtureProvider: SpeechProvider {
         guard apiKey == "fixture", request.selectedText == nil else { throw DictationError.invalidRequest }
         try await Task.sleep(for: .milliseconds(800))
         if id == .google {
-            request.trace.record("gemini-transcribe-1")
-            if request.mode == .translate || request.mode == .ask {
+            let route = SpeechRoute(provider: id, mode: request.mode, googleModel: request.googleModel, googleAskModel: request.googleAskModel)
+            request.trace.record(route.modelID)
+            if request.mode == .translate || request.mode == .rewrite {
                 request.trace.record("gemini-3.5-flash-lite", transcript: "周五下午开会")
             }
         } else {

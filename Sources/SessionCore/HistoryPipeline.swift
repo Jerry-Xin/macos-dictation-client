@@ -66,9 +66,20 @@ public enum HistoryPipeline {
         else { status = error == nil ? .success : .failed }
         // Never persist exception text from remote bodies or file paths.
         let message = status == .failed ? (failure ?? .networkUnavailable).description(in: language) : nil
-        return HistoryAttempt(provider: provider, mode: request.mode, language: request.languageHint,
+        var attempt = HistoryAttempt(provider: provider, mode: request.mode, language: request.languageHint,
                               target: request.targetLanguage, models: request.trace.models, text: clean,
                               transcript: request.trace.transcript, error: message, status: status)
+        let route = SpeechRoute(provider: provider, mode: request.mode, googleModel: request.googleModel, googleAskModel: request.googleAskModel, languageHint: request.languageHint)
+        attempt.vocabularyTotal = request.vocabulary.count
+        if attempt.models.isEmpty {
+            attempt.vocabularySent = 0
+        } else {
+            let selection = route.selection(request.vocabulary)
+            attempt.vocabularySent = selection.words.count
+            attempt.vocabularyNote = selection.reason
+            attempt.thinkingLevel = route.thinkingLevel
+        }
+        return attempt
     }
 
     public static func retryRequest(for entry: HistoryEntry, wav: Data, mode: DictationMode,
@@ -77,10 +88,10 @@ public enum HistoryPipeline {
               mode == entry.mode || mode == .verbatim,
               !(entry.requiresSelection || entry.mode == .rewrite) || mode == .verbatim
         else { throw DictationError.invalidRequest }
-        return ProviderRequest(audio: .init(wav: wav, duration: entry.audioDuration, hasSpeech: true),
+        return ProviderRequest(audio: try SpeechAudio.inspect(wav),
             mode: mode, vocabulary: settings.vocabulary, targetLanguage: entry.attempts.first?.target ?? "",
             selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
-            writingVariant: settings.writingVariant)
+            writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel)
     }
 }
 

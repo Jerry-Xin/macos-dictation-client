@@ -45,6 +45,29 @@ final class HistoryArchiveTests: XCTestCase {
         } catch {}
     }
 
+    func testR01FiveMinuteEncryptedHistoryReopenExportAndPurge() throws {
+        var samples = [Int16](repeating: 0, count: SpeechAudio.maximumSamples)
+        var seed: UInt32 = 47
+        for index in samples.indices {
+            seed = 1_664_525 &* seed &+ 1_013_904_223
+            samples[index] = Int16(truncatingIfNeeded: seed >> 16)
+        }
+        let wav = SpeechAudio.wav(pcm: samples)
+        var row = HistoryEntry(mode: .dictate, provider: .google, appName: nil, text: "sample", audioDuration: 300)
+        row.append(.init(provider: .google, mode: .dictate, models: ["gemini-3.8-flash"], text: row.text))
+        row.submission = HistorySubmission(entryIDs: [row.id], text: "sample", action: "send")
+        _ = try store.save([row], retention: .days30, audio: [row.id: wav])
+        let reopened = try store.load(retention: .days30)
+        XCTAssertEqual(reopened.first?.audioDuration, 300)
+        XCTAssertTrue(try store.wav(for: row.id) == wav)
+        let output = root.appendingPathComponent("recordings")
+        try store.export(reopened, to: output)
+        let file = output.appendingPathComponent(row.id.uuidString + ".wav")
+        XCTAssertTrue(try Data(contentsOf: file) == wav)
+        XCTAssertTrue(try store.load(retention: .disabled).isEmpty)
+        XCTAssertFalse(manager.fileExists(atPath: audio(row.id).path))
+    }
+
     func testLosslessAudioWithPartialBlocksSilenceAndLargeChanges() throws {
         for data in [wav(1), wav(4095), wav(4096), wav(4097), wav(), wav(8192) { _ in 0 },
                      wav(8207) { $0 == 12 ? Int16.min : 0 },

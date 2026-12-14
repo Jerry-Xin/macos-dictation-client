@@ -29,6 +29,11 @@ enum MicrophoneHardware {
         return status == noErr && currentInput(of: audioUnit) == device
     }
 
+    static func inputUID(of audioUnit: AudioUnit?) -> String? {
+        guard let audioUnit, let device = currentInput(of: audioUnit) else { return nil }
+        return stringProperty(kAudioDevicePropertyDeviceUID, on: device)
+    }
+
     private static func currentInput(of audioUnit: AudioUnit) -> AudioDeviceID? {
         var device = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)

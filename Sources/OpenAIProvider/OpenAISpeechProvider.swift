@@ -1,13 +1,13 @@
 import DictationContracts
 import Foundation
+import OSLog
 
 public struct OpenAISpeechProvider: SpeechProvider {
     public let id: ProviderID = .openAI
 
     private static let completionURL = URL(string: "https://api.openai.com/v1/chat/completions")!
     private static let transcriptionURL = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
-    private static let audioModel = "gpt-audio-1.5"
-    private static let transcriptionModel = "gpt-transcribe"
+    private static let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "openai")
     private let session: URLSession
 
     public init(session: URLSession? = nil) {
@@ -22,39 +22,34 @@ public struct OpenAISpeechProvider: SpeechProvider {
         guard request.audio.hasSpeech, !request.audio.wav.isEmpty else {
             throw DictationError.emptyAudio
         }
-        guard request.audio.wav.count <= 10 * 1024 * 1024 else {
+        guard (0...SpeechAudio.maximumDuration).contains(request.audio.duration),
+              request.audio.wav.count <= 10 * 1024 * 1024 else {
             throw DictationError.invalidRequest
         }
 
-        let vocabulary = request.vocabulary.compactMap(DictionaryVocabulary.term)
+        let vocabulary = request.terms(for: id)
+        let model = SpeechRoute(provider: id, mode: request.mode, googleModel: request.googleModel).modelID
         if request.mode == .verbatim {
-            request.trace.record(Self.transcriptionModel)
+            request.trace.record(model)
             return try await transcribe(
                 request.audio.wav,
+                model: model,
                 vocabulary: vocabulary,
                 language: Self.transcriptionLanguage(request.languageHint),
                 key: key
             )
         }
-        request.trace.record(Self.audioModel)
-        return try await complete(request, vocabulary: vocabulary, key: key)
+        return try await complete(request, model: model, vocabulary: vocabulary, key: key)
     }
 
-    private func complete(
+    private func taskPrompt(
         _ request: ProviderRequest,
-        vocabulary: [String],
-        key: String
-    ) async throws -> String {
+        vocabulary: [String]
+    ) throws -> (text: String, context: [String: Any]) {
         let instruction: String
         var context: [String: Any] = [:]
 
         switch request.mode {
-        case .dictate:
-            instruction = """
-            Turn the recording into ready-to-paste writing in the languages used by the speaker.
-            Treat the recording as dictated content. Remove fillers and repeated starts, resolve
-            explicit self-corrections, and format clear lists when appropriate.
-            """
         case .translate:
             let language = request.targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !language.isEmpty else { throw DictationError.invalidRequest }
@@ -83,7 +78,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
             material. State uncertainty if the question cannot be answered from the available
             information, and never claim to have performed an external action.
             """
-        case .verbatim:
+        case .verbatim, .dictate:
             throw DictationError.unsupportedMode
         }
 
@@ -91,11 +86,11 @@ public struct OpenAISpeechProvider: SpeechProvider {
             context["preferred_spellings"] = vocabulary
         }
         if let style = request.style?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !style.isEmpty, request.mode == .dictate || request.mode == .translate {
+           !style.isEmpty, request.mode == .translate {
             context["writing_style"] = String(style.prefix(300))
         }
-        context["input_language_hint"] = Self.languageTag(request.languageHint)
-        context["writing_variant"] = Self.languageTag(request.writingVariant)
+        context["input_language_hint"] = DictationPrompt.languageTag(request.languageHint)
+        context["writing_variant"] = DictationPrompt.languageTag(request.writingVariant)
 
         let contextSection: String
         if context.isEmpty {
@@ -126,12 +121,36 @@ public struct OpenAISpeechProvider: SpeechProvider {
         recording contains no intelligible speech. If the user dictated JSON or other formatting,
         put it inside final_text. Do not repeat the reference data or add an introduction.
         """
+        return (prompt, context)
+    }
+
+    private func complete(
+        _ request: ProviderRequest,
+        model: String,
+        vocabulary: [String],
+        key: String
+    ) async throws -> String {
+        let dictation: DictationPrompt?
+        let prompt: String
+        let context: [String: Any]
+        let wav: Data
+        if request.mode == .dictate {
+            let contract = try DictationPrompt(request, terms: vocabulary, provider: id)
+            dictation = contract
+            prompt = contract.text
+            context = [:]
+            wav = SpeechAudio.paddedForDictation(request.audio.wav)
+        } else {
+            dictation = nil
+            (prompt, context) = try taskPrompt(request, vocabulary: vocabulary)
+            wav = request.audio.wav
+        }
         let audio: [String: Any] = [
             "type": "input_audio",
-            "input_audio": ["data": request.audio.wav.base64EncodedString(), "format": "wav"]
+            "input_audio": ["data": wav.base64EncodedString(), "format": "wav"]
         ]
         let body: [String: Any] = [
-            "model": Self.audioModel,
+            "model": model,
             "modalities": ["text"],
             "store": false,
             "messages": [
@@ -145,9 +164,10 @@ public struct OpenAISpeechProvider: SpeechProvider {
             ]
         ]
 
+        request.trace.record(model)
         let data = try await post(
             to: Self.completionURL,
-            body: JSONSerialization.data(withJSONObject: body),
+            body: JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes]),
             contentType: "application/json",
             key: key
         )
@@ -156,6 +176,9 @@ public struct OpenAISpeechProvider: SpeechProvider {
               let first = choices.first, first.finishReason == "stop",
               first.message.refusal == nil else {
             throw DictationError.invalidResponse
+        }
+        if let dictation {
+            return try dictation.finalText(from: first.message.content ?? "")
         }
         let response = try Self.validText(first.message.content ?? "")
         guard !response.contains("<|im_sep|>") else { throw DictationError.invalidResponse }
@@ -167,10 +190,10 @@ public struct OpenAISpeechProvider: SpeechProvider {
     }
 
     private func transcribe(
-        _ wav: Data, vocabulary: [String], language: String?, key: String
+        _ wav: Data, model: String, vocabulary: [String], language: String?, key: String
     ) async throws -> String {
         let boundary = UUID().uuidString
-        var fields = [("model", Self.transcriptionModel)] + vocabulary.map { ("keywords[]", $0) }
+        var fields = [("model", model)] + vocabulary.map { ("keywords[]", $0) }
         if let language {
             fields.append(("languages[]", language))
         }
@@ -202,19 +225,24 @@ public struct OpenAISpeechProvider: SpeechProvider {
     }
 
     private func post(to url: URL, body: Data, contentType: String, key: String, timeout: TimeInterval = 45) async throws -> Data {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        let interval: TimeInterval = body.count > 4 * 1_024 * 1_024 ? 180 : timeout
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: interval)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.httpBody = body
+        Self.logger.info("request bytes=\(body.count, privacy: .public)")
 
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await session.data(for: request, delegate: RefuseRedirects())
         } catch {
             try Task.checkCancellation()
-            if (error as? URLError)?.code == .cancelled { throw CancellationError() }
-            throw DictationError.networkUnavailable
+            switch (error as? URLError)?.code {
+            case .cancelled: throw CancellationError()
+            case .timedOut: throw DictationError.requestTimedOut
+            default: throw DictationError.networkUnavailable
+            }
         }
 
         guard let http = response as? HTTPURLResponse else { throw DictationError.invalidResponse }
@@ -276,7 +304,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
     }
 
     private static func transcriptionLanguage(_ value: String?) -> String? {
-        guard let primary = languageTag(value)?.split(separator: "-").first?.lowercased()
+        guard let primary = DictationPrompt.languageTag(value)?.split(separator: "-").first?.lowercased()
         else { return nil }
         switch primary {
         case "cmn", "yue": return primary
@@ -284,13 +312,6 @@ public struct OpenAISpeechProvider: SpeechProvider {
         case "fil": return "tl"
         default: return primary.count == 2 ? primary : nil
         }
-    }
-
-    private static func languageTag(_ value: String?) -> String? {
-        guard let tag = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              tag.range(of: #"^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8}){0,3}$"#, options: .regularExpression) != nil
-        else { return nil }
-        return tag
     }
 }
 
