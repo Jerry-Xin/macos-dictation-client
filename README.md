@@ -2,115 +2,175 @@
 
 # HeyType
 
-HeyType 是一个面向 Apple Silicon Mac 的菜单栏语音输入客户端。它使用用户自己的 API Key 直连 Google Gemini 或 OpenAI，处理完成后尝试把文字写回原输入框。
+**English** · [简体中文](README.zh-CN.md)
 
-从 0.4.3 起，Voice Draft 更名为 HeyType。升级时退出旧版，再打开 HeyType.app。应用标识沿用 `com.jerryxin.voicedraft`，已有的设置、词典和加密密钥继续使用原路径。0.5.0 会在首次打开时迁移旧历史，校验成功后移除旧 JSON。为保持兼容，签名配置和日志子系统也沿用旧标识。
+HeyType is a menu bar app for Apple silicon Macs. Put the cursor in a text field, tap **Fn**, speak, then tap **Fn** again. HeyType turns your recording into text and tries to insert it at the original cursor. You can also translate speech, rewrite a selection, or ask a question without leaving the app you’re working in.
 
-## 本机运行
+HeyType connects directly to Google Gemini or OpenAI using your own API key. Speech processing requires an internet connection and may incur API charges. There’s no HeyType server to deploy.
 
-环境目标为 Apple M1、arm64、macOS 14+。首轮验收使用 macOS 15.0.1。项目基于 SwiftPM 和系统框架。
+[Build and launch](#build-and-launch) · [First dictation](#first-dictation) · [Shortcuts](#shortcuts) · [Models](#models) · [Privacy and storage](#privacy-and-storage) · [Development](#development)
 
-首次构建先为当前仓库指定可用的代码签名身份。若已配置，可跳过这一步。更换为 Apple 签发的证书时，使用新证书的指纹更新同一项配置。
+## Build and launch
+
+You’ll need macOS 14 or later, an Apple silicon Mac, and Xcode or the Xcode Command Line Tools. The project uses Swift Package Manager and macOS frameworks. The build targets arm64.
+
+```sh
+git clone https://github.com/Jerry-Xin/macos-dictation-client.git
+cd macos-dictation-client
+```
+
+For regular use, choose a code signing identity already available on your Mac. Run the first command to list identities, then replace the placeholder with the full fingerprint of your chosen certificate. You only need to set this once per checkout.
 
 ```sh
 security find-identity -p codesigning
-git config --local voicedraft.signingIdentity '替换为选定证书的完整指纹'
-```
-
-```sh
+git config --local voicedraft.signingIdentity 'YOUR_CERTIFICATE_FINGERPRINT'
 ./scripts/build-app.sh
 open ".build/HeyType.app"
 ```
 
-单次构建可用环境变量 `VOICE_DRAFT_SIGNING_IDENTITY` 覆盖本地配置。缺少签名身份时打包会停止。仅临时调试可显式运行 `VOICE_DRAFT_SIGNING_IDENTITY=- ./scripts/build-app.sh`。建议持续使用固定签名，避免因应用身份改变而需要重新授权麦克风和辅助功能。签名私钥和 Git 本地配置均不随仓库提交。此脚本面向本机开发，未配置对外分发的公证流程。
-
-「开启权限」只触发系统权限请求。仍需操作时，可点「打开系统设置」手动前往对应页面。
-
-在菜单栏找到波形图标并选择「打开 HeyType 主页」。在「设置 → 模型服务 → 供应商」选择 Google 或 OpenAI，输入或粘贴 API Key，点击「保存」，在「音频」和「常规」开启麦克风和辅助功能。HeyType 的辅助功能权限用于全局快捷键和跨应用写回。若 macOS 在重新打包后撤销了权限，可在系统设置中为当前应用包重新授权。回到 TextEdit 或其他编辑器，把光标放在输入处，按 **Fn** 开始，松开后再按一次结束。默认 **Fn + 左 Shift** 翻译，**Fn + 空格** 语音提问。 屏幕底部的小状态条显示录音电平和 Thinking。没有识别到文字时，状态条会自动收起。处理时可按 **Esc** 取消。也可以从首页用鼠标开始录音。
-
-可在「设置 → 常规 → 高级」点「测试写回」，再把光标放到测试输入框中。此操作使用固定测试文字，从同一个写回模块插入。可用浏览器打开 [写回测试页](Tests/Fixtures/writeback.html)，依次测试自动加前缀、拒绝粘贴和普通输入。每次测试只应收到一个粘贴事件。
-
-普通听写发出粘贴后，如果原输入框内容已改变且非空，但无法逐字核实，浮窗会收起，日志记录 `receipt=changed result=pasteRequested`。该状态不保证文字完整，可从菜单栏「查看最近成稿」取回原文。输入框保持原样或被清空时，仍显示复制入口。不会自动重复粘贴。
-
-选区改写需要先选中文字。结果面板提供预览和确认。语音提问的回答会显示在面板内。切换焦点、无法确认目标时，成稿会留在面板供复制。
-
-## 模型和数据
-
-| 功能 | Google 默认 | Google 其他选项 | OpenAI |
-|---|---|---|---|
-| 智能听写 | Gemini 3.8 Flash | 3.6 Flash、Transcribe 1 SMART | GPT Audio 1.5 |
-| 随便问、选区改写 | Gemini 3.8 Flash | 3.6 Flash | GPT Audio 1.5 |
-| 翻译 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | GPT Audio 1.5 |
-| Transcribe SMART 文风润色 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | 不适用 |
-| 逐字转写 | Gemini Transcribe 1 VERBATIM | 无 | GPT Transcribe |
-
-在「设置 → 模型服务」里选择 Google，可以分别指定智能听写、随便问、翻译和选区改写的模型。按 Fn + 空格发起随便问，回答直接来自一条音频请求，只在面板预览。启用选区引用后，当前选区可作为问答参考。从 0.6.1 构建 34 起，Google 翻译与选区改写都用单次音频请求。翻译带目标语言和可选文风，改写带选区原文，替换前仍需确认。历史重试翻译沿用原目标语言，采用当前翻译模型。旧记录的模型和转写原文保留。选择 Transcribe SMART 后可单独选择文风润色模型。只有配置了个人文风或书写变体时，才会额外调用一次文字模型。详见 [0.6.2 模型对比与测试](docs/HeyType-0.6.2-QA.md)。
-
-从 0.6.0 构建 33 起，每次录音最多 5 分钟，最后 30 秒显示倒计时，到时自动停止。首次听写和历史重试都会在本机检测人声。GPT Audio 智能听写的请求副本在首尾补入短暂静音，历史、播放与导出保留原始录音。
-
-个人词典最多 5,000 条，手动添加、自动学习和 CSV 共用容量。单条 1 至 96 个字符，按添加顺序保存。容量不足时先确认部分导入，不会自动删除旧词。旧版超额词库可导出完整内容，默认使用最近 5,000 条。所有经过 Google Transcribe 的请求最多使用最近添加的 1,000 条。OpenAI 逐字稿按实测表单容量限制，自动识别语言最多 998 条，指定语言最多 997 条。通用模型按有效词条与请求预算发送，历史详情显示当次用量。大词表会增加费用和延迟。
-
-从 0.6.1 起，点击词条可查看创建时间和最后修改时间。手动添加、自动学习和 CSV 导入的新词会记录这两个时间。改名或调整大小写只更新修改时间，撤销会还原原记录。升级前缺失的时间显示为「未知」。时间仅保存在本机，不影响按添加顺序选词。CSV 仍只导出词条，重新导入的新词以导入时间为准。
-
-[0.6.0 设计及验收用例](docs/HeyType-0.6.0-plan.md) · [大词典后续优化 #2](https://github.com/Jerry-Xin/macos-dictation-client/issues/2)
-
-### API Key 本机加密存储
-
-「设置 → 模型服务」包含供应商、模型、数据安全三组。切换供应商时，密钥状态和模型列表随之更新。没有密钥时，可在安全输入框用 ⌘V 粘贴，按回车或点「保存」。已有密钥时显示「已加密保存」，这只表示本机存储状态。点击「修改密钥」可输入新密钥，保存成功前保留旧密钥。取消、切换供应商或离开设置会丢弃草稿。
-
-点「移除…」并确认后，只删除所选供应商在本机的密钥，不会撤销供应商端的 API Key。从 0.4.1 或更早版本升级后需重新输入密钥。HeyType 不会读取、迁移或删除旧钥匙串条目。
-
-Google 和 OpenAI 的密钥分别保存在 `~/Library/Application Support/com.jerryxin.voicedraft/Credentials/`。应用通过 Secure Enclave 中的 P-256 密钥进行 ECDH 密钥协商，用 HKDF 派生对称密钥，再用 AES-256-GCM 加密并校验数据。保存和读取 API Key 无需输入本机密码。硬件不可用时操作会失败，不会改用明文存储。
-
-密钥受这台 Mac 的硬件保护。换机后需要重新填写 API Key。同一台 Mac 上以同一用户身份运行的其他程序，如果能读到完整凭据文件，也可能解密它。请勿共享该目录或将其提交到仓库。
-
-### 修改后自动学习词条
-
-「设置 → 个性化 → 提交后学习手动纠正」可关闭学习或选择「仅本地」和「跟随听写供应商」。新装和旧配置迁移默认仅本地。启用跟随后，在「设置 → 模型服务」切换供应商即可同步切换词典模型和对应的 API Key。在「设置 → 个性化 → 词典学习」选择模型，无需输入模型 ID。
-
-| 听写供应商 | 默认词典模型 | 其他选项 |
-|---|---|---|
-| Google | Gemini 3.8 Flash | Gemini 3.6 Flash、Gemini 3.5 Flash-Lite |
-| OpenAI | GPT-6 Luna | 暂无，界面只展示模型名称 |
-
-在支持的输入框中，默认每次写回后观察 60 秒，可在「设置 → 个性化 → 高级」切换为 45 秒。观察不延迟提交确认。同一个窗口、同一个输入框中连续听写，已确认且相邻的片段会合并。可以修正前一段人名并删除后一次重念。按回车或点击发送、搜索后，程序检查原输入框是否已清空，或搜索页是否跳转到对应查询。若无法确认提交，跳过学习。切换输入框、超时、原有前后文变化、控件读数不可靠时不会跨范围合并。
-
-从 0.6.2 起，旧版保存的列表外词典模型会恢复为相应供应商的默认值。0.6.1 已选的列表内模型会保留。已关闭学习或使用仅本地模式的用户仍保持原设置。
-
-本地模式使用 Apple Natural Language 分词及规则。仅改变大小写时使用本地识别，不调用云端。已入词典的同名词会更新大小写，撤销时恢复原拼写。云端模式在提交确认后才发送修改前后的听写片段，每侧最多 512 字，变化范围两端各保留最多 60 字上下文。词典模型的提示词不包含音频、历史记录或 API Key。超长片段、部分常见密钥格式、无密钥、接口异常会回退本地。需要处理敏感文本时请使用仅本地模式或关闭学习。模型明确返回无改词时不再用规则猜测。每次最多学习一个出现在改稿里的完整词条，并可通过浮窗撤销。加入的词条会在后续听写中提供给语音供应商。
-
-### 历史、重试和导出
-
-录音停止后，有语音的录音、当前模式所需的词条和获准的选区会发送给所选供应商。无声时自动收起，不发模型请求。保留历史时，文字、失败原因、重试版本和有效录音在本机加密归档。原始识别结果始终保留，重试不会覆盖首稿或自动粘贴。手动重试会再次请求你选择的供应商，可能产生费用。
-
-- 「历史记录」或「设置 → 隐私与数据」共用一个保留期限。默认 30 天，也可选 1 天、7 天、永久、不保存。升级保留旧选择。关闭保存会清除本机历史，不影响独立词典。
-- 历史位于 `~/Library/Application Support/Voice Draft/history.archive/`，使用 SQLite 存储加密记录，独立加密 FLAC 保存音频。旧版纯文字记录没有音频。密钥受设备保护，整个目录仍应视为敏感数据。
-- 自 0.5.0 构建 31 起，「记录最终使用文字」默认开启。已有配置保存过该开关时沿用原值。可在「设置 → 隐私与数据」关闭，选择「不保存」时不会留存终稿。开启后，仅在系统辅助功能能核验本次听写范围及提交动作时保存对应片段。它与词典学习各自独立。点击「⋯ → 查看全部内容」比较首稿、最终文字、模型与重试记录。提交证据不保证消息送达。
-- 通过「设置 → 隐私与数据 → 导出语料」审核后导出本地 WAV 和 JSONL。导出文件没有加密，独立于保留期限，不自动上传。同一提交组的终稿只导出一次，缺少组成员时不导出共享终稿。
-
-[0.5.0 测试用例](docs/HeyType-0.5.0-test-cases.md) 覆盖 16 组场景。运行 `./scripts/build-qa-host.sh` 可生成使用虚构数据、离线模型和独立目录的 UI 测试应用。它不注册全局快捷键，也不读写用户的真实历史或凭据。
-
-
-## 开发
-
-`DictationContracts` 定义会话、音频、供应商及交付接口。录音、macOS 集成、两家供应商、会话、本机存储和界面可单独开发。应用入口负责装配。取消、焦点校验以及只交付一次的行为由会话与系统集成负责。
+For a temporary local build without a signing certificate, use the following commands from the repository root.
 
 ```sh
-./scripts/test.sh
+VOICE_DRAFT_SIGNING_IDENTITY=- ./scripts/build-app.sh
+open ".build/HeyType.app"
 ```
 
-单元测试使用模拟录音、模拟目标控件和模拟 HTTP 响应。麦克风授权、辅助功能、快捷键和跨应用粘贴需要使用本机应用包验收。
+The build script runs the offline test suite before replacing the app. It requires an explicit signing choice. A consistent identity helps macOS recognize HeyType across updates. Ad hoc builds may require you to grant permissions again. To override the Git setting for one build, set `VOICE_DRAFT_SIGNING_IDENTITY` to a certificate fingerprint. This script builds a local app and does not notarize it for distribution.
 
-配置固定签名后，可在支持 Secure Enclave 的 Mac 上运行 `./scripts/test-signing-upgrade.sh`。测试程序在临时目录使用虚构密钥，调用真实硬件验证加密保存、跨版本读取、覆盖和删除。修改签名、打包或密钥存储代码后请重跑此项。
+## First dictation
 
-如果本机 Command Line Tools 的 SwiftPM 构建失败，应用打包脚本会尝试直接调用 Swift 编译器。也可通过 `VOICE_DRAFT_BUILD_SYSTEM=native ./scripts/build-app.sh` 直接选择该路径。每次功能修改或修复都要补充回归用例并运行全部测试。打包脚本会先运行全套离线测试，失败时停止。安装 Xcode 时使用 XCTest，仅安装 Command Line Tools 时用兼容断言执行同一批 Swift 测试源文件，自动核对发现的测试方法数量。
+1. Click the waveform icon in the menu bar and choose **Settings…**. If the interface opens in Chinese, choose **设置 → 语言 → 界面语言 → English**.
+2. In **Providers**, select **Google** or **OpenAI**. Paste that provider’s API key with **⌘V** and press **Return** or click **Save**. **Encrypted** means the key is stored on this Mac. HeyType checks the key with the provider when you make a request.
+3. In **Audio**, grant microphone access. In **General**, grant Accessibility access for global shortcuts and text insertion. If macOS still needs your approval, click **Open System Settings** and enable HeyType.
+4. Open a blank TextEdit document, click where the text should go, and tap **Fn**. Say a sentence and tap **Fn** again. Keep the cursor in the same field while HeyType processes the recording.
 
-## 诊断日志
+A panel at the bottom of the screen shows the input level and processing status. Press **Esc** to cancel. Recording stops automatically at five minutes, with a countdown during the last 30 seconds. If the local speech detector finds no speech, HeyType closes the panel and skips the API request.
 
-使用 macOS 统一日志查看权限、录音、本机密钥存储状态、模型请求、文本写回及词典学习的诊断事件。日志不包含密钥、录音、转写正文或词条内容。
+## Shortcuts
 
-词典诊断使用同一个 `anchor` 关联听写目标。一条 `submit attempt` 记录发送信号、即时回读状态、改稿来源和候选结果。`post-submit read` 和 `submit result` 使用 `attempt` 关联应用清空输入框、切换窗口或等待超时等后续结果。`correction added` 表示词条已加入本机词典。
+| Mode | Default shortcut | What happens |
+|---|---|---|
+| Dictate | **Fn** | Cleans up fillers and false starts, then inserts the result. |
+| Verbatim | **Fn + V** | Transcribes speech without an extra writing pass. |
+| Translate | **Fn + Left Shift** | Translates speech into the target language you chose. |
+| Rewrite Selection | **Fn + R** | Applies spoken instructions to selected text. Review the replacement before confirming. |
+| Ask by Voice | **Fn + Space** | Shows the answer in a panel. You can allow the current selection as context in **General**. |
+
+Change bindings in **Settings → Shortcuts** or start a recording from **Home**. Choose input languages, writing variants, and translation targets in **Languages**. To preview dictation and translation without inserting text automatically, turn off **Insert dictation and translation at the original cursor** in **General**.
+
+## Models
+
+Switch providers in **Settings → Providers**. The model list and key status follow your selection. Google lets you choose models independently for dictation, translation, rewriting, and questions.
+
+| Task | Google default | Other Google options | OpenAI |
+|---|---|---|---|
+| Smart dictation | Gemini 3.8 Flash | Gemini 3.6 Flash, Transcribe 1 SMART | GPT Audio 1.5 |
+| Ask by Voice | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 |
+| Rewrite Selection | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 |
+| Translation | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT Audio 1.5 |
+| Style polishing for Transcribe SMART | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | — |
+| Verbatim | Gemini Transcribe 1 VERBATIM | — | GPT Transcribe |
+| Cloud dictionary learning | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT-6 Luna |
+
+Google handles translation, rewriting, and voice questions in one audio request each. Translation includes the target language and optional writing style. Rewriting includes the selected text. **Style polishing** appears only when you choose **Transcribe 1 SMART**. If you set a writing style or variant, HeyType sends the transcript to the polishing model in a second, text-only request.
+
+For GPT Audio smart dictation, HeyType adds a short silence at both ends of the copy sent to the provider. Playback and export use the original recording.
+
+See the [Flash model comparison](docs/HeyType-0.6.2-QA.md) for the tests behind the available choices. The report is in Chinese.
+
+## Personal dictionary
+
+Add names, product terms, and preferred spellings in **Dictionary**. Manual entries, learned corrections, and CSV imports share a limit of 5,000 terms. Each term can contain 1–96 characters. If an import exceeds the remaining space, HeyType asks before importing a subset.
+
+The number of terms included in a request depends on the model. **History → … → View details** shows the count used for that request.
+
+| Request | Vocabulary included |
+|---|---|
+| Google Transcribe, both SMART and VERBATIM | Up to the 1,000 most recently added terms |
+| OpenAI verbatim | Up to 998 terms with automatic language detection or 997 with a language hint |
+| Other speech models | Up to 5,000 eligible terms, subject to the request size limit |
+
+Larger dictionaries can increase latency and cost. Selection follows insertion order. Renaming a term or changing its capitalization updates its modification time without moving it to the end. Click a term to see both dates. Missing dates on older entries appear as **Unknown**. CSV exports contain only words, so newly imported entries get the import date. Older dictionaries over the limit remain exportable in full.
+
+### Learn from submitted edits
+
+In **Settings → Personalization**, use **Learn corrections after submitting** to turn learning on or off. New installations use **Local only**. Choose **Follow dictation provider** to use the selected provider’s key and dictionary model.
+
+For example, if you change “Cloud Code” to “Claude Code” and submit the message, HeyType can learn “Claude”. You can undo the addition from the notification.
+
+- In supported fields, HeyType watches the inserted text for up to 60 seconds. You can shorten the window to 45 seconds under **Advanced**. Submitting triggers an immediate check.
+- HeyType can combine adjacent dictations in the same field when it can verify their boundaries. It looks for evidence such as the field clearing after submission or a search navigating to the matching query. If it cannot confirm the submission, it skips learning.
+- Local learning uses Apple’s Natural Language framework and rules. Case-only changes stay local. Cloud learning sends a before-and-after excerpt only for an eligible, confirmed edit. Each side is limited to 512 characters, with up to 60 characters of context on either side of the change.
+- The correction request contains text only. If the key is missing, the edit is too long, a credential pattern is detected, or the request fails, HeyType falls back to local analysis. An explicit “no correction” response ends the check. Each submission can add at most one term.
+
+## Privacy and storage
+
+### What leaves your Mac
+
+When speech is detected, HeyType sends the recording, applicable dictionary terms, and any selection authorized for the task directly to your chosen provider. The same local speech check runs when you retry a recording. **Local only** applies to dictionary learning. Speech recognition still uses the selected cloud provider.
+
+### API keys
+
+**Settings → Providers** groups the connection and API key under **Provider**, followed by **Models** and **Data security**. **Change key** opens an empty secure field. Your current key stays in use until the new one is saved. Canceling, switching providers, or leaving the page discards the draft. **Remove…** deletes only the selected provider’s local key after confirmation. To revoke the key, use the provider’s dashboard.
+
+HeyType stores each provider’s key separately in `~/Library/Application Support/com.jerryxin.voicedraft/Credentials/`. It uses a Secure Enclave P-256 key for ECDH, derives a key with HKDF, and encrypts the credential with AES-256-GCM. If the hardware is unavailable, the operation fails without writing plaintext.
+
+You’ll need to enter your keys again on a different Mac. Treat the credentials directory as sensitive. Other programs running under your user account on the same Mac may be able to decrypt the files if they can read the complete records.
+
+### History, retries, and exports
+
+History keeps the original result, available recordings, errors, and retries on your Mac. Open **History → … → View details** to compare the original, submitted text, models, and retry results.
+
+- **Retention** defaults to 30 days. Choose one day, seven days, 30 days, forever, or **Do Not Save** in **History** or **Settings → Privacy & Data**. **Do Not Save clears existing local history.** Your dictionary is independent.
+- **Save submitted text** is on by default. It saves only the portion HeyType can attribute to your dictation after detecting a submission. Submission detection cannot prove message delivery. You can disable this independently of dictionary learning.
+- **Retry** sends the saved audio to the provider you select and may incur another charge. It preserves the original and never pastes the retry automatically. Translation retries keep the original target language and use the current translation model. Tasks that depended on a selection can only be retried as verbatim transcription.
+- **Export dataset…** in **Privacy & Data** lets you review and export WAV and JSONL files. **Exports are unencrypted** and remain outside the retention policy. HeyType does not upload them. A shared submission is exported once, and its final text is omitted if a group member is missing.
+
+The archive lives in `~/Library/Application Support/Voice Draft/history.archive/`. SQLite holds encrypted records, and audio is stored separately as encrypted FLAC files. Older text-only entries have no recording.
+
+## Troubleshooting text insertion
+
+If the cursor moves or the original target cannot be verified, HeyType keeps the result available to copy. If the field changes after a paste but HeyType cannot verify every character, the panel may close. Use **Show Last Result** in the menu bar to recover the draft. HeyType never automatically repeats a paste.
+
+To test insertion without recording audio, choose **Settings → General → Advanced → Test Writeback**, then focus a test field. The [local test page](Tests/Fixtures/writeback.html) includes ordinary, auto-formatting, and paste-rejecting fields. Open the file from your checkout in a browser and check that each test generates a single paste event.
+
+```sh
+open Tests/Fixtures/writeback.html
+```
+
+To see recent diagnostics for permissions, recording, provider requests, insertion, and correction learning, run the following command.
 
 ```sh
 /usr/bin/log show --last 30m --info --predicate 'subsystem == "com.jerryxin.voicedraft"'
 ```
+
+The logs omit keys, audio, transcript text, and dictionary contents. Match `submit attempt`, `post-submit read`, and `submit result` using the `anchor` and `attempt` identifiers. `correction added` marks a learned term. `receipt=changed result=pasteRequested` means the field changed but full insertion could not be verified.
+
+## Development
+
+```sh
+./scripts/test.sh
+./scripts/build-qa-host.sh
+```
+
+The test suite uses simulated audio, target fields, and HTTP responses. The script uses XCTest when available and a compatible assertion runner with the Command Line Tools otherwise. The QA host uses fictional data in a separate directory, with no global shortcuts, live providers, or access to your actual credentials and history. Check microphone access, Accessibility, hardware shortcuts, and cross-app insertion in the signed app on a Mac.
+
+The build script tries SwiftPM first and falls back to the Swift compiler if needed. To select the compiler directly, run `VOICE_DRAFT_BUILD_SYSTEM=native ./scripts/build-app.sh`. After changes to signing, packaging, or credential storage, run `./scripts/test-signing-upgrade.sh` with a stable signing identity on a Mac with a Secure Enclave. It uses temporary files and fictional credentials.
+
+| Module | Responsibility |
+|---|---|
+| `DictationContracts` | Shared types, model routing, prompts, and provider interfaces |
+| `AudioCapture` | Microphone recording and audio preparation |
+| `MacIntegration` | Global shortcuts, focus tracking, and text insertion |
+| `GoogleProvider` and `OpenAIProvider` | Direct requests to each provider |
+| `SessionCore` | Recording lifecycle, cancellation, result delivery, and learning |
+| `LocalData` | Settings, encrypted credentials, and history |
+| `AppUI` and `DictationApp` | Windows, settings, menu bar, and app startup |
+
+Read the [development guidelines](AGENTS.md) before making changes. The [design and acceptance plan](docs/HeyType-0.6.0-plan.md) and [UI test cases](docs/HeyType-0.5.0-test-cases.md) are in Chinese. [Issue #2](https://github.com/Jerry-Xin/macos-dictation-client/issues/2) tracks large-dictionary improvements.
+
+## Upgrading from Voice Draft
+
+Quit the old app before opening HeyType. The name changed in 0.4.3. The bundle identifier, signing configuration, log subsystem, and some data paths still use `com.jerryxin.voicedraft` or `Voice Draft` for compatibility.
+
+Upgrades from 0.4.1 or earlier require you to enter API keys again. HeyType leaves old Keychain entries untouched. The 0.5.0 history migration verifies the converted archive before removing the previous JSON file. Starting with 0.6.2, unsupported custom dictionary model IDs revert to the provider default. Existing local-only and disabled learning preferences are preserved.

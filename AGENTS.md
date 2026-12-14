@@ -1,6 +1,6 @@
-# HeyType 开发约定
+# HeyType development guidelines
 
-- 每项功能变更都要补充对应的自动化测试。修复缺陷时，加入能够重现该缺陷的回归用例。
-- 每次修改代码后运行 `./scripts/test.sh` 全量测试。处理所有失败，再重新运行全套测试。打包和发布前确认结果全部通过。
-- 修改 UI 后检查实际应用界面。汇报时区分自动化测试、实机验证及仍未验证的范围。
-- 离线测试使用虚构的输入和模拟网络。禁止把密钥或用户的实际听写内容写入仓库。
+- Add automated tests for every feature change. For each bug fix, include a regression test that reproduces the original failure.
+- Run the full test suite with `./scripts/test.sh` after every code change. Fix any failures, then rerun the entire suite. Confirm that all tests pass before packaging or releasing the app.
+- After a UI change, check the interface in the running Mac app. Report automated test results, checks performed on a real Mac, and any unverified behavior separately.
+- Use fictional inputs and mocked network responses in offline tests. Never commit credentials or real user dictation to the repository.
