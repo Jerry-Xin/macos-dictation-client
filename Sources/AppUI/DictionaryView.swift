@@ -42,7 +42,7 @@ import UniformTypeIdentifiers
             isPresented: $exporting,
             document: exportDocument,
             contentType: .commaSeparatedText,
-            defaultFilename: "VoiceDraft Dictionary",
+            defaultFilename: "HeyType Dictionary",
             onCompletion: finishExport
         )
     }

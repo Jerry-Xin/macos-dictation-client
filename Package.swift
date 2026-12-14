@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "VoiceDraft",
+    name: "HeyType",
     platforms: [.macOS(.v14)],
     products: [.executable(name: "DictationApp", targets: ["DictationApp"])],
     targets: [

@@ -319,7 +319,7 @@ final class SessionTests: XCTestCase {
         let session = makeSession(RecorderDouble(), TargetDouble(), ProviderDouble { request in
             XCTAssertEqual(request.languageHint, "yue-Hant-HK")
             XCTAssertEqual(request.writingVariant, "zh-Hant-HK")
-            XCTAssertEqual(request.vocabulary, ["Voice Draft"])
+            XCTAssertEqual(request.vocabulary, ["HeyType"])
             return "  語音稿  "
         })
         var entries = [HistoryEntry]()
@@ -327,7 +327,7 @@ final class SessionTests: XCTestCase {
         var settings = DictationSettings()
         settings.languageHint = "yue-Hant-HK"
         settings.writingVariant = "zh-Hant-HK"
-        settings.vocabulary = ["Voice Draft"]
+        settings.vocabulary = ["HeyType"]
 
         session.toggle(settings: settings)
         session.toggle(settings: settings)

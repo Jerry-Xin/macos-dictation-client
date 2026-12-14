@@ -42,7 +42,7 @@ import SwiftUI
         .overlay {
             if confirmKeyRemoval {
                 ConfirmationHUD(
-                    title: l.text("移除 Voice Draft 保存的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key saved by Voice Draft?"),
+                    title: l.text("移除 HeyType 保存的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key saved by HeyType?"),
                     actionTitle: l.text("移除密钥", "Remove Key"), language: l,
                     onCancel: { confirmKeyRemoval = false },
                     onConfirm: {
@@ -94,8 +94,8 @@ import SwiftUI
                     Text(message).font(.callout).foregroundStyle(.secondary)
                 } else if !configured {
                     Text(l.text(
-                        "从 0.4.1 或更早版本升级？请重新填写密钥。Voice Draft 不会读取旧钥匙串条目。",
-                        "Upgrading from 0.4.1 or earlier? Enter your key again. Voice Draft won’t read old Keychain entries."
+                        "从 0.4.1 或更早版本升级？请重新填写密钥。HeyType 不会读取旧钥匙串条目。",
+                        "Upgrading from 0.4.1 or earlier? Enter your key again. HeyType won’t read old Keychain entries."
                     ))
                     .font(.callout).foregroundStyle(.secondary)
                 }
@@ -108,7 +108,7 @@ import SwiftUI
                 "Keys are encrypted separately on this Mac. Saving and using them requires no Mac password."
             ))
             .font(.callout).foregroundStyle(.secondary)
-            Text(l.text("Voice Draft 会把录音、词典和本次允许引用的选区直接发给当前供应商。", "Voice Draft sends audio, dictionary terms, and any selection you choose to include directly to the current provider."))
+            Text(l.text("HeyType 会把录音、词典和本次允许引用的选区直接发给当前供应商。", "HeyType sends audio, dictionary terms, and any selection you choose to include directly to the current provider."))
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
@@ -245,7 +245,7 @@ import SwiftUI
             Toggle(l.text("语音提问可引用原选区", "Allow Ask by Voice to use the selection"), isOn: $model.settings.useSelectionForAsk)
             permission(l.text("辅助功能", "Accessibility"), step: model.accessibilityPermission, action: model.onRequestAccessibility)
             if !model.accessibilityAllowed {
-                Text(l.text("允许 Voice Draft 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow Voice Draft in Accessibility to use global shortcuts and insert text in other apps."))
+                Text(l.text("允许 HeyType 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow HeyType in Accessibility to use global shortcuts and insert text in other apps."))
                     .font(.callout).foregroundStyle(.secondary)
             } else {
                 Button(

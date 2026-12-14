@@ -2,6 +2,7 @@ import Foundation
 
 /// Read the running bundle so an older copy can always identify itself.
 public struct AppVersion: Equatable, Sendable {
+    public static let productName = "HeyType"
     public let version: String
     public let build: String
 
@@ -15,5 +16,5 @@ public struct AppVersion: Equatable, Sendable {
         build = field("CFBundleVersion")
     }
 
-    public var displayString: String { "Voice Draft \(version) (\(build))" }
+    public var displayString: String { "\(Self.productName) \(version) (\(build))" }
 }

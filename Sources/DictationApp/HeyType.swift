@@ -11,7 +11,7 @@ import SessionCore
 import ServiceManagement
 import SwiftUI
 
-@main enum VoiceDraft {
+@main enum HeyType {
     @MainActor static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -66,8 +66,8 @@ import SwiftUI
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
         logger.notice("launch version=\(version, privacy: .public) microphone=\(MacAudioRecorder.isMicrophoneAuthorized, privacy: .public) accessibility=\(MacHotkeyMonitor.isTrusted, privacy: .public)")
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Voice Draft")
-        item.button?.toolTip = "Voice Draft"
+        item.button?.image = HeyTypeStatusIcon.idle
+        item.button?.toolTip = AppVersion.productName
         statusItem = item
 
         bindPreferences()
@@ -136,7 +136,7 @@ import SwiftUI
                 if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
-                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已移除 Voice Draft 保存的 \(provider.title) 密钥。", "Removed the \(provider.title) key saved by Voice Draft.")
+                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已移除 HeyType 保存的 \(provider.title) 密钥。", "Removed the \(provider.title) key saved by HeyType.")
             } catch {
                 preferences.credentialMessage = error.localizedDescription
             }
@@ -279,8 +279,8 @@ import SwiftUI
         if preferences.loginEnabled != enabled { preferences.loginEnabled = enabled }
         if status == .requiresApproval {
             let message = preferences.settings.interfaceLanguage.text(
-                "请在系统设置的「登录项」中允许 Voice Draft。",
-                "Allow Voice Draft in Login Items in System Settings."
+                "请在系统设置的「登录项」中允许 HeyType。",
+                "Allow HeyType in Login Items in System Settings."
             )
             if preferences.loginMessage != message { preferences.loginMessage = message }
         }
@@ -436,7 +436,7 @@ import SwiftUI
         default: break
         }
 
-        let sample = language.text("Voice Draft 写回测试。\n\n第二段文字。", "Voice Draft writeback test.\n\nSecond paragraph.")
+        let sample = language.text("HeyType 写回测试。\n\n第二段文字。", "HeyType writeback test.\n\nSecond paragraph.")
         textTarget.stopObservingCorrection()
         logger.notice("writeback test scheduled")
         preferences.writebackTestRunning = true
@@ -513,7 +513,7 @@ import SwiftUI
                 contentRect: NSRect(x: 0, y: 0, width: 805, height: 605),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false
             )
-            window.title = "Voice Draft"
+            window.title = AppVersion.productName
             window.contentMinSize = NSSize(width: 735, height: 530)
             window.isReleasedWhenClosed = false
             preferences.window = window
@@ -534,7 +534,7 @@ import SwiftUI
         settings.keyEquivalent = ","
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
-        let quit = menuItem(language.text("退出 Voice Draft", "Quit Voice Draft"), #selector(quit))
+        let quit = menuItem(language.text("退出 HeyType", "Quit HeyType"), #selector(quit))
         quit.keyEquivalent = "q"
         appMenu.addItem(quit)
         appItem.submenu = appMenu
@@ -601,11 +601,11 @@ import SwiftUI
             menu.addItem(menuItem(language.text("查看最近成稿", "Show Last Result"), #selector(showLatestResult)))
         }
         menu.addItem(.separator())
-        menu.addItem(menuItem(language.text("打开 Voice Draft", "Open Voice Draft"), #selector(showHome)))
+        menu.addItem(menuItem(language.text("打开 HeyType", "Open HeyType"), #selector(showHome)))
         menu.addItem(menuItem(language.text("历史记录", "History"), #selector(showHistory)))
         menu.addItem(menuItem(language.text("词典", "Dictionary"), #selector(showDictionary)))
         menu.addItem(menuItem(language.text("设置…", "Settings…"), #selector(showSettings)))
-        menu.addItem(menuItem(language.text("退出 Voice Draft", "Quit Voice Draft"), #selector(quit)))
+        menu.addItem(menuItem(language.text("退出 HeyType", "Quit HeyType"), #selector(quit)))
         menu.autoenablesItems = false
         statusItem?.menu = menu
     }
@@ -648,8 +648,9 @@ import SwiftUI
         }
         wasRecording = recording
         updateMeterSampling(recording: recording)
-        let symbol = recording ? "mic.fill" : "waveform"
-        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Voice Draft")
+        statusItem?.button?.image = recording
+            ? NSImage(systemSymbolName: "mic.fill", accessibilityDescription: AppVersion.productName)
+            : HeyTypeStatusIcon.idle
         rebuildMenu()
         if snapshot.phase == .idle {
             statusPanel?.orderOut(nil)

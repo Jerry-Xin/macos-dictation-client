@@ -143,7 +143,15 @@ private struct VersionView: View {
 
     var body: some View {
         Form {
-            Section("Voice Draft") {
+            Section {
+                HStack(spacing: 12) {
+                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                        .resizable().frame(width: 68, height: 68)
+                        .accessibilityHidden(true)
+                    Text(AppVersion.productName).font(.title2.bold())
+                }
+            }
+            Section {
                 LabeledContent(language.text("当前版本", "Current Version"), value: app.version)
                 LabeledContent(language.text("构建号", "Build"), value: app.build)
                 Button {

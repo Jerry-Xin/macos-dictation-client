@@ -1,6 +1,10 @@
-# Voice Draft
+<img src="packaging/HeyType.png" width="112" alt="HeyType">
 
-Voice Draft 是一个面向 Apple Silicon Mac 的菜单栏语音输入客户端。它使用用户自己的 API Key 直连 Google Gemini 或 OpenAI，处理完成后尝试把文字写回原输入框。
+# HeyType
+
+HeyType 是一个面向 Apple Silicon Mac 的菜单栏语音输入客户端。它使用用户自己的 API Key 直连 Google Gemini 或 OpenAI，处理完成后尝试把文字写回原输入框。
+
+从 0.4.3 起，Voice Draft 更名为 HeyType。升级时退出旧版，再打开 HeyType.app。应用标识沿用 `com.jerryxin.voicedraft`，已有的设置、词典和加密密钥继续使用原路径。历史记录仍在 `~/Library/Application Support/Voice Draft/history.json`。为保持兼容，签名配置和日志子系统也沿用旧标识。
 
 ## 本机运行
 
@@ -15,14 +19,14 @@ git config --local voicedraft.signingIdentity '替换为选定证书的完整指
 
 ```sh
 ./scripts/build-app.sh
-open ".build/Voice Draft.app"
+open ".build/HeyType.app"
 ```
 
 单次构建可用环境变量 `VOICE_DRAFT_SIGNING_IDENTITY` 覆盖本地配置。缺少签名身份时打包会停止。仅临时调试可显式运行 `VOICE_DRAFT_SIGNING_IDENTITY=- ./scripts/build-app.sh`。建议持续使用固定签名，避免因应用身份改变而需要重新授权麦克风和辅助功能。签名私钥和 Git 本地配置均不随仓库提交。此脚本面向本机开发，未配置对外分发的公证流程。
 
 「开启权限」只触发系统权限请求。仍需操作时，可点「打开系统设置」手动前往对应页面。
 
-在菜单栏找到波形图标并选择「打开 Voice Draft」。在「API 连接」粘贴所选供应商的 API Key，在「音频」和「常规」开启麦克风和辅助功能。Voice Draft 的辅助功能权限用于全局快捷键和跨应用写回。若 macOS 在重新打包后撤销了权限，可在系统设置中为当前应用包重新授权。回到 TextEdit 或其他编辑器，把光标放在输入处，按 **Fn** 开始，松开后再按一次结束。默认 **Fn + 左 Shift** 翻译，**Fn + 空格** 语音提问。 屏幕底部的小状态条显示录音电平和 Thinking。没有识别到文字时，状态条会自动收起。处理时可按 **Esc** 取消。菜单栏也提供录音入口。
+在菜单栏找到波形图标并选择「打开 HeyType」。在「API 连接」粘贴所选供应商的 API Key，在「音频」和「常规」开启麦克风和辅助功能。HeyType 的辅助功能权限用于全局快捷键和跨应用写回。若 macOS 在重新打包后撤销了权限，可在系统设置中为当前应用包重新授权。回到 TextEdit 或其他编辑器，把光标放在输入处，按 **Fn** 开始，松开后再按一次结束。默认 **Fn + 左 Shift** 翻译，**Fn + 空格** 语音提问。 屏幕底部的小状态条显示录音电平和 Thinking。没有识别到文字时，状态条会自动收起。处理时可按 **Esc** 取消。菜单栏也提供录音入口。
 
 可在「常规」点「测试写回」，再把光标放到测试输入框中。此操作使用固定测试文字，从同一个写回模块插入。可用浏览器打开 [写回测试页](Tests/Fixtures/writeback.html)，依次测试自动加前缀、拒绝粘贴和普通输入。每次测试只应收到一个粘贴事件。
 
@@ -43,7 +47,7 @@ open ".build/Voice Draft.app"
 
 ### API Key 本机加密存储
 
-从 0.4.1 或更早版本升级到 0.4.2 后，请在「API 连接」中切换到要使用的供应商，重新粘贴密钥并点击「保存密钥」。Voice Draft 不会读取、迁移或删除旧钥匙串条目。「移除密钥」只删除本应用当前保存的对应供应商密钥，不会撤销供应商端的 API Key。
+从 0.4.1 或更早版本升级到 0.4.2 或更新版本后，请在「API 连接」中切换到要使用的供应商，重新粘贴密钥并点击「保存密钥」。HeyType 不会读取、迁移或删除旧钥匙串条目。「移除密钥」只删除本应用当前保存的对应供应商密钥，不会撤销供应商端的 API Key。
 
 Google 和 OpenAI 的密钥分别保存在 `~/Library/Application Support/com.jerryxin.voicedraft/Credentials/`。应用通过 Secure Enclave 中的 P-256 密钥进行 ECDH 密钥协商，用 HKDF 派生对称密钥，再用 AES-256-GCM 加密并校验数据。保存和读取 API Key 无需输入本机密码。硬件不可用时操作会失败，不会改用明文存储。
 

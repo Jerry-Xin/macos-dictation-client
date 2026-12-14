@@ -3,7 +3,7 @@ set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 build_root="$project_root/.build"
-app="$build_root/Voice Draft.app"
+app="$build_root/HeyType.app"
 configuration="${CONFIGURATION:-debug}"
 source "$project_root/scripts/signing.sh"
 signing_identity="$(voice_draft_signing_identity)"
@@ -30,11 +30,12 @@ case "$build_system" in
 esac
 /usr/bin/plutil -lint "$project_root/packaging/Info.plist"
 
-stage="$(mktemp -d "$build_root/voice-draft-package.XXXXXX")"
+stage="$(mktemp -d "$build_root/heytype-package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-staged_app="$stage/Voice Draft.app"
+staged_app="$stage/HeyType.app"
 
-mkdir -p "$staged_app/Contents/MacOS"
+mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
+"$project_root/scripts/build-icon.sh" "$staged_app/Contents/Resources/HeyType.icns"
 install -m 644 "$project_root/packaging/Info.plist" "$staged_app/Contents/Info.plist"
 install -m 755 "$executable" "$staged_app/Contents/MacOS/DictationApp"
 if [[ "$signing_identity" == "-" ]]; then
@@ -44,6 +45,7 @@ else
     --sign "$signing_identity" --timestamp=none "$staged_app"
 fi
 /usr/bin/codesign --verify --strict --deep "$staged_app"
+"$project_root/scripts/test-branding.sh" "$staged_app" >&2
 
 rm -rf "$app"
 mv "$staged_app" "$app"

@@ -3,6 +3,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 "$project_root/scripts/test-signing-policy.sh"
+"$project_root/scripts/test-branding.sh"
 
 # Never retry a failed XCTest run under a different runner.
 if /usr/bin/xcrun --find xctest >/dev/null 2>&1; then
