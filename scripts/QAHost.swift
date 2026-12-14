@@ -168,9 +168,16 @@ private final class QAHost: NSObject, NSApplicationDelegate {
         model.configuredProviders = Set(ProviderID.allCases)
         model.inputLevel = 0.45
         model.onCheckUpdates = { [weak self] in self?.model.updateMessage = "QA · 已模拟离线状态" }
-        model.onSaveKey = { [weak self] _, _ in
-            self?.model.credentialMessage = "QA · 不读取或保存凭据"
-            return false
+        // Simulate only presence in memory. Never use a vault or send a credential.
+        model.onSaveKey = { [weak self] value, id in
+            guard let self else { return false }
+            guard value == "fixture-key" else {
+                model.credentialMessage = "QA · 模拟保存失败"
+                return false
+            }
+            model.configuredProviders.insert(id)
+            model.credentialMessage = nil
+            return true
         }
         model.onRemoveKey = { [weak self] id in self?.model.configuredProviders.remove(id) }
         model.onSetLoginEnabled = { [weak self] in self?.model.loginEnabled = $0 }

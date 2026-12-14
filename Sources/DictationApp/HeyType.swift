@@ -131,7 +131,7 @@ import SwiftUI
                 if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
-                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已在本机加密保存 \(provider.title) 密钥。", "Encrypted and saved the \(provider.title) key on this Mac.")
+                preferences.credentialMessage = nil
                 return true
             } catch {
                 preferences.credentialMessage = error.localizedDescription
@@ -145,7 +145,7 @@ import SwiftUI
                 if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
-                preferences.credentialMessage = preferences.settings.interfaceLanguage.text("已移除 HeyType 保存的 \(provider.title) 密钥。", "Removed the \(provider.title) key saved by HeyType.")
+                preferences.credentialMessage = nil
             } catch {
                 preferences.credentialMessage = error.localizedDescription
             }

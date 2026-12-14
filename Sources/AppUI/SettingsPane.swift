@@ -4,9 +4,7 @@ import SwiftUI
 
 @MainActor struct SettingsPane: View {
     @ObservedObject var model: PreferencesModel
-    @State private var key = ""
-    @State private var clipboardMessage: String?
-    @State private var confirmKeyRemoval = false
+    @State private var keyEditor = ProviderKeyEditor()
     @State private var targetToAdd = ""
     @State private var confirmClear = false
     @State private var copied = false
@@ -73,22 +71,19 @@ import SwiftUI
         }
         .onChange(of: model.settings.provider) {
             clearKeyDraft()
-            model.credentialMessage = nil
         }
         .onChange(of: model.settingsPage) {
-            confirmKeyRemoval = false
             confirmClear = false
             clearKeyDraft()
         }
         .onDisappear(perform: clearKeyDraft)
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { event in
             guard PreferencesModel.closesWorkspace(event, owner: model.window) else { return }
-            confirmKeyRemoval = false
             confirmClear = false
             clearKeyDraft()
         }
-        .disabled(confirmKeyRemoval || confirmClear)
-        .accessibilityHidden(confirmKeyRemoval || confirmClear)
+        .disabled(keyEditor.removing != nil || confirmClear)
+        .accessibilityHidden(keyEditor.removing != nil || confirmClear)
         .overlay {
             if confirmClear {
                 ConfirmationHUD(
@@ -101,110 +96,20 @@ import SwiftUI
                         model.onClearHistory()
                     }
                 )
-            } else if confirmKeyRemoval {
+            } else if let provider = keyEditor.removing {
                 ConfirmationHUD(
-                    title: l.text("移除 HeyType 保存的 \(model.settings.provider.title) 密钥？", "Remove the \(model.settings.provider.title) key saved by HeyType?"),
+                    title: l.text("移除这台 Mac 上保存的 \(provider.title) 密钥？移除后需重新输入才能使用 \(provider.title)，不会撤销供应商端的密钥。",
+                                  "Remove the \(provider.title) key from this Mac? You’ll need to enter it again to use \(provider.title). The key remains active with the provider."),
                     actionTitle: l.text("移除密钥", "Remove Key"), language: l,
-                    onCancel: { confirmKeyRemoval = false },
-                    onConfirm: {
-                        confirmKeyRemoval = false
-                        model.onRemoveKey(model.settings.provider)
-                    }
+                    onCancel: clearKeyDraft,
+                    onConfirm: { keyEditor.confirmRemoval(of: provider, in: model) }
                 )
             }
         }
     }
 
-    private func flashPicker(_ label: String, _ selection: Binding<GoogleFlashModel>,
-                             options: [GoogleFlashModel] = GoogleFlashModel.allCases) -> some View {
-        Picker(label, selection: selection) {
-            ForEach(options, id: \.self) { engine in
-                Text(engine.title).tag(engine)
-            }
-        }
-    }
-
-    @ViewBuilder private var connection: some View {
-        let configured = model.configuredProviders.contains(model.settings.provider)
-        HTSettingsGroup(l.text("供应商", "Provider")) {
-            Picker(l.text("连接方式", "Connect To"), selection: $model.settings.provider) {
-                ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
-            }
-            if model.settings.provider == .google {
-                Picker(l.text("智能听写模型", "Smart dictation"), selection: $model.settings.googleModel) {
-                    ForEach(GoogleDictationModel.allCases, id: \.self) { engine in
-                        Text(engine.title).tag(engine)
-                    }
-                }
-                if model.settings.googleModel == .transcribe {
-                    flashPicker(l.text("文风润色模型", "Style polishing"), $model.settings.googlePolishModel)
-                        .help(l.text("仅设置个人文风或书写变体后使用。", "Used only with a writing style or writing variant."))
-                }
-                flashPicker(l.text("随便问模型", "Ask by Voice"), $model.settings.googleAskModel, options: GoogleFlashModel.options(for: .ask))
-                flashPicker(l.text("翻译模型", "Translation"), $model.settings.googleTranslationModel)
-                flashPicker(l.text("选区改写模型", "Rewrite selection"), $model.settings.googleRewriteModel, options: GoogleFlashModel.options(for: .rewrite))
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(l.text("逐字稿固定使用 Gemini Transcribe，最多参考最近添加的 1,000 条。", "Verbatim uses Gemini Transcribe and the latest 1,000 additions."))
-                    if model.settings.googleModel == .transcribe,
-                       model.settings.vocabulary.count > DictionaryVocabulary.transcribeLimit {
-                        Text(l.text("智能听写也将参考最近添加的 1,000 条，其余词条仍保留在本机。", "Smart dictation also uses the latest 1,000 additions. All terms stay on this Mac."))
-                            .foregroundStyle(HTTheme.accent)
-                    }
-                }.font(.callout).foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
-            } else {
-                LabeledContent(l.text("智能听写与随便问", "Smart dictation and Ask"), value: "GPT Audio 1.5")
-                LabeledContent(l.text("翻译与选区改写", "Translation and rewrite"), value: "GPT Audio 1.5")
-                LabeledContent(l.text("逐字转写", "Verbatim"), value: "GPT Transcribe")
-                if model.settings.vocabulary.count > 997 {
-                    Text(l.text("OpenAI 逐字稿最多参考最近 998 条，指定语言时为 997 条。", "OpenAI verbatim uses the latest 998 terms, or 997 with a language hint."))
-                        .font(.callout).foregroundStyle(HTTheme.muted)
-                }
-            }
-            LabeledContent(l.text("本机存储", "Local Storage")) {
-                Label(
-                    configured ? l.text("密钥已加密保存", "Key encrypted and saved") : l.text("尚未设置", "No key saved"),
-                    systemImage: configured ? "checkmark.circle.fill" : "key"
-                )
-                .foregroundStyle(configured ? Color.green : Color.secondary)
-            }
-        }
-        HTSettingsGroup("API Key") {
-            VStack(alignment: .leading, spacing: 9) {
-                Text(l.text("粘贴 \(model.settings.provider.title) API Key", "Paste your \(model.settings.provider.title) API key"))
-                    .font(.headline)
-                SecureKeyField(
-                    text: $key, label: "\(model.settings.provider.title) API Key",
-                    prompt: model.settings.provider == .openAI ? "sk-…" : l.text("在这里输入或粘贴", "Type or paste here"),
-                    onSubmit: saveKey
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 31)
-                .onChange(of: key) { clipboardMessage = nil }
-                HStack {
-                    Button(l.text("保存密钥", "Save Key"), action: saveKey)
-                        .buttonStyle(HTButtonStyle(primary: true))
-                        .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button(l.text("从剪贴板粘贴", "Paste from Clipboard"), action: pasteKey)
-
-                    if configured {
-                        Button(l.text("移除密钥…", "Remove Key…")) { confirmKeyRemoval = true }
-                    }
-                }
-                if let message = clipboardMessage ?? model.credentialMessage {
-                    Text(message).font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            .padding(.vertical, 4)
-        }
-        HTSettingsGroup(l.text("数据安全", "Privacy")) {
-            Text(l.text(
-                "各供应商的密钥在这台 Mac 上分别加密保存。保存和使用密钥无需输入本机密码。",
-                "Keys are encrypted separately on this Mac. Saving and using them requires no Mac password."
-            ))
-            .font(.callout).foregroundStyle(.secondary)
-            Text(l.text("HeyType 会把录音、词典和本次允许引用的选区直接发给当前供应商。", "HeyType sends audio, dictionary terms, and any selection you choose to include directly to the current provider."))
-                .font(.callout).foregroundStyle(.secondary)
-        }
+    private var connection: some View {
+        ProviderSettings(model: model, editor: $keyEditor)
     }
 
     @ViewBuilder private var shortcuts: some View {
@@ -449,24 +354,9 @@ import SwiftUI
         }
     }
 
-    private func pasteKey() {
-        guard let copied = SecureKeyField.clipboardText(from: .general) else {
-            clipboardMessage = l.text("剪贴板没有文字。请先复制 API Key。", "The clipboard has no text. Copy the API key first.")
-            return
-        }
-        key = copied
-        clipboardMessage = nil
-        model.credentialMessage = nil
-    }
-
-    private func saveKey() {
-        guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if model.onSaveKey(key, model.settings.provider) { clearKeyDraft() }
-    }
-
     private func clearKeyDraft() {
-        key = ""
-        clipboardMessage = nil
+        keyEditor = ProviderKeyEditor()
+        model.credentialMessage = nil
     }
 
     private func localeName(_ identifier: String) -> String {

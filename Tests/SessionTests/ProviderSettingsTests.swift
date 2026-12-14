@@ -1,0 +1,123 @@
+import AppKit
+import SwiftUI
+import DictationContracts
+@testable import AppUI
+import XCTest
+
+final class ProviderSettingsTests: XCTestCase {
+    @MainActor func testReplacementFieldIsSecureEditableAndClearsWhenDetached() {
+        let input = SecureKeyField(text: .constant("fixture-key"), label: "Test API Key",
+                                   prompt: "Enter a replacement", focusOnCreation: true, onSubmit: {})
+        let coordinator = input.makeCoordinator()
+        let field: NSSecureTextField = coordinator.makeField()
+        XCTAssertTrue(input.focusOnCreation)
+        XCTAssertTrue(field.isEditable && field.isSelectable)
+        XCTAssertEqual(field.controlSize, .large)
+        XCTAssertEqual(field.stringValue, "fixture-key")
+        SecureKeyField.dismantleNSView(field, coordinator: coordinator)
+        XCTAssertTrue(field.stringValue.isEmpty)
+        XCTAssertNil(field.delegate)
+    }
+
+    @MainActor func testNewKeyTrimsInputRejectsWhitespaceAndSavesOnce() {
+        let model = PreferencesModel(settings: .init())
+        var editor = ProviderKeyEditor()
+        var saves = [ProviderID]()
+        model.onSaveKey = { [weak model] value, provider in
+            XCTAssertEqual(value, "fixture!$&")
+            saves.append(provider)
+            model?.configuredProviders.insert(provider)
+            return true
+        }
+        XCTAssertEqual(editor.presentation(for: .google, configured: false), .empty)
+        editor.update("  \n", for: .google, in: model)
+        XCTAssertFalse(editor.canSave(.google))
+        editor.save(.google, in: model)
+        XCTAssertTrue(saves.isEmpty)
+        editor.update("  fixture!$&\n", for: .google, in: model)
+        editor.save(.google, in: model)
+        editor.save(.google, in: model)
+        XCTAssertEqual(saves, [.google])
+        XCTAssertTrue(editor.text(for: .google).isEmpty)
+        XCTAssertEqual(editor.presentation(for: .google, configured: true), .saved)
+    }
+
+    @MainActor func testReplacementNeedsExplicitEditAndPreservesOldKeyUntilSaveSucceeds() {
+        var editor = ProviderKeyEditor()
+        let model = PreferencesModel(settings: .init())
+        model.configuredProviders = [.google, .openAI]
+        var saved = "previous"
+        model.onSaveKey = { [weak model] value, provider in
+            XCTAssertEqual(provider, .google)
+            guard value == "replacement" else {
+                model?.credentialMessage = "Test failure"
+                return false
+            }
+            saved = value
+            return true
+        }
+        editor.update("replacement", for: .google, in: model)
+        editor.save(.google, in: model)
+        XCTAssertEqual(saved, "previous")
+        editor.replace(.google)
+        XCTAssertEqual(editor.presentation(for: .google, configured: true), .replacing)
+        XCTAssertTrue(editor.text(for: .google).isEmpty)
+        editor.update("bad value", for: .google, in: model)
+        editor.save(.google, in: model)
+        XCTAssertEqual(saved, "previous")
+        XCTAssertNotNil(model.credentialMessage)
+        XCTAssertEqual(editor.text(for: .google), "bad value")
+        editor.update("replacement", for: .google, in: model)
+        XCTAssertNil(model.credentialMessage)
+        editor.save(.google, in: model)
+        XCTAssertEqual(saved, "replacement")
+        XCTAssertEqual(editor.presentation(for: .google, configured: true), .saved)
+        XCTAssertTrue(editor.text(for: .google).isEmpty)
+    }
+
+    @MainActor func testStaleEditorCannotSaveToAnotherProviderOrOverwriteAnAddedKey() {
+        let model = PreferencesModel(settings: .init())
+        model.settings.googleTranslationModel = .flash35Lite
+        model.onSaveKey = { _, _ in XCTFail("Stale save"); return false }
+        var editor = ProviderKeyEditor()
+        editor.update("fixture", for: .google, in: model)
+        model.settings.provider = .openAI
+        XCTAssertTrue(editor.text(for: .openAI).isEmpty)
+        editor.update("late callback", for: .google, in: model)
+        editor.save(.google, in: model)
+        editor.save(.openAI, in: model)
+        XCTAssertEqual(editor.text(for: .google), "fixture")
+        model.configuredProviders.insert(.google)
+        model.settings.provider = .google
+        editor.save(.google, in: model)
+        XCTAssertEqual(model.settings.googleTranslationModel, .flash35Lite)
+        editor = ProviderKeyEditor()
+        XCTAssertTrue(editor.text(for: .google).isEmpty)
+    }
+
+    @MainActor func testRemovalMustBeConfirmedForTheSameConfiguredProviderOnce() {
+        let model = PreferencesModel(settings: .init())
+        model.configuredProviders = [.google, .openAI]
+        var removed = [ProviderID]()
+        model.onRemoveKey = { [weak model] provider in
+            removed.append(provider)
+            model?.configuredProviders.remove(provider)
+        }
+        var editor = ProviderKeyEditor()
+        editor.requestRemoval(.google)
+        XCTAssertTrue(removed.isEmpty)
+        editor = ProviderKeyEditor()
+        editor.confirmRemoval(of: .google, in: model)
+        editor.requestRemoval(.google)
+        editor.confirmRemoval(of: .openAI, in: model)
+        model.settings.provider = .openAI
+        editor.confirmRemoval(of: .google, in: model)
+        XCTAssertTrue(removed.isEmpty)
+        XCTAssertNil(editor.removing)
+        editor.requestRemoval(.openAI)
+        editor.confirmRemoval(of: .openAI, in: model)
+        editor.confirmRemoval(of: .openAI, in: model)
+        XCTAssertEqual(removed, [.openAI])
+        XCTAssertEqual(model.configuredProviders, [.google])
+    }
+}

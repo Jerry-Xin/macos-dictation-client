@@ -1,0 +1,211 @@
+import DictationContracts
+import SwiftUI
+
+/// Holds only new input. Saving and confirming removal are scoped to the original provider.
+@MainActor struct ProviderKeyEditor {
+    enum Presentation { case empty, saved, replacing }
+
+    private var owner: ProviderID?
+    private var draft = ""
+    private var replacing = false
+    private(set) var removing: ProviderID?
+
+    func presentation(for provider: ProviderID, configured: Bool) -> Presentation {
+        guard configured else { return .empty }
+        return owner == provider && replacing ? .replacing : .saved
+    }
+
+    func text(for provider: ProviderID) -> String { owner == provider ? draft : "" }
+
+    mutating func replace(_ provider: ProviderID) {
+        self = Self()
+        owner = provider
+        replacing = true
+    }
+
+    mutating func update(_ value: String, for provider: ProviderID, in model: PreferencesModel) {
+        guard model.settings.provider == provider, removing == nil,
+              presentation(for: provider, configured: model.configuredProviders.contains(provider)) != .saved
+        else { return }
+        owner = provider
+        draft = value
+        model.credentialMessage = nil
+    }
+
+    func canSave(_ provider: ProviderID) -> Bool {
+        removing == nil && !text(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    mutating func save(_ provider: ProviderID, in model: PreferencesModel) {
+        guard model.settings.provider == provider, canSave(provider),
+              replacing == model.configuredProviders.contains(provider) else { return }
+        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if model.onSaveKey(value, provider) { self = Self() }
+    }
+
+    mutating func requestRemoval(_ provider: ProviderID) {
+        self = Self()
+        removing = provider
+    }
+
+    mutating func confirmRemoval(of provider: ProviderID, in model: PreferencesModel) {
+        guard removing == provider else { return }
+        self = Self()
+        guard model.settings.provider == provider, model.configuredProviders.contains(provider) else { return }
+        model.onRemoveKey(provider)
+    }
+}
+
+@MainActor struct ProviderSettings: View {
+    @ObservedObject var model: PreferencesModel
+    @Binding var editor: ProviderKeyEditor
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+    private var provider: ProviderID { model.settings.provider }
+
+    var body: some View {
+        HTSettingsGroup(l.text("供应商", "Provider")) {
+            row(l.text("连接方式", "Connect to")) {
+                Picker(l.text("连接方式", "Connect to"), selection: $model.settings.provider) {
+                    ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.segmented)
+            }
+            keyRow(for: provider)
+                .id(provider)
+        }
+        HTSettingsGroup(l.text("模型", "Models")) {
+            if provider == .google {
+                googleModels
+            } else {
+                fixedModel(l.text("智能听写与随便问", "Dictation & Ask"), "GPT Audio 1.5")
+                fixedModel(l.text("翻译与选区改写", "Translate & rewrite"), "GPT Audio 1.5")
+                fixedModel(l.text("逐字转写", "Verbatim"), "GPT Transcribe")
+                if model.settings.vocabulary.count > 997 {
+                    note(l.text("OpenAI 逐字稿最多参考最近 998 条，指定语言时为 997 条。",
+                                "OpenAI verbatim uses the latest 998 terms, or 997 with a language hint."))
+                }
+            }
+        }
+        HTSettingsGroup(l.text("数据安全", "Data security")) {
+            VStack(alignment: .leading, spacing: 8) {
+                securityNote("lock", l.text("各供应商的密钥分别加密保存在这台 Mac 上。",
+                                            "Keys for each provider are encrypted separately on this Mac."))
+                securityNote("arrow.up.right", l.text(
+                    "听写时，录音、适用的词条和允许引用的选区会直接发送给 \(provider.title)。",
+                    "During dictation, audio, relevant terms and permitted selections go directly to \(provider.title)."))
+            }
+        }
+    }
+
+    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(title).frame(width: l.usesChinese ? 94 : 124, alignment: .leading)
+            content().frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private func keyRow(for id: ProviderID) -> some View {
+        let state = editor.presentation(for: id, configured: model.configuredProviders.contains(id))
+        VStack(alignment: .leading, spacing: 6) {
+            row("API Key") {
+                if state == .saved {
+                    HStack(spacing: 12) {
+                        Label(l.text("已加密保存", "Encrypted"), systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(HTTheme.accent)
+                        Spacer(minLength: 0)
+                        Button(l.text("修改密钥", "Change key")) {
+                            model.credentialMessage = nil
+                            editor.replace(id)
+                        }
+                        Button(l.text("移除…", "Remove…"), role: .destructive) {
+                            model.credentialMessage = nil
+                            editor.requestRemoval(id)
+                        }
+                        .buttonStyle(.plain).foregroundStyle(Color.red)
+                        .accessibilityLabel(l.text("移除 \(id.title) 密钥", "Remove \(id.title) key"))
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        SecureKeyField(
+                            text: Binding(get: { editor.text(for: id) },
+                                          set: { editor.update($0, for: id, in: model) }),
+                            label: "\(id.title) API Key",
+                            prompt: state == .replacing
+                                ? l.text("输入新的 \(id.title) 密钥", "New \(id.title) key")
+                                : l.text("输入或粘贴 \(id.title) 密钥", "Enter your \(id.title) key"),
+                            focusOnCreation: state == .replacing,
+                            onSubmit: { editor.save(id, in: model) }
+                        )
+                        .frame(maxWidth: .infinity).frame(height: 32)
+                        if state == .replacing {
+                            Button(l.text("取消", "Cancel")) {
+                                editor = ProviderKeyEditor()
+                                model.credentialMessage = nil
+                            }
+                        }
+                        Button(l.text("保存", "Save")) { editor.save(id, in: model) }
+                            .buttonStyle(HTButtonStyle(primary: true))
+                            .disabled(!editor.canSave(id))
+                    }
+                }
+            }
+            if let message = model.credentialMessage {
+                Text(message).font(.callout).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if state == .replacing {
+                note(l.text("保存新密钥前，原密钥仍可使用。", "Your current key stays in use until you save the new one."))
+            }
+        }
+    }
+
+    @ViewBuilder private var googleModels: some View {
+        let label = l.text("智能听写", "Smart dictation")
+        row(label) {
+            Picker(label, selection: $model.settings.googleModel) {
+                ForEach(GoogleDictationModel.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.labelsHidden()
+        }
+        if model.settings.googleModel == .transcribe {
+            flashPicker(l.text("文风润色", "Style polishing"), $model.settings.googlePolishModel)
+                .help(l.text("仅设置个人文风或书写变体后使用。", "Used only with a writing style or writing variant."))
+        }
+        flashPicker(l.text("随便问", "Ask by Voice"), $model.settings.googleAskModel, options: GoogleFlashModel.options(for: .ask))
+        flashPicker(l.text("翻译", "Translation"), $model.settings.googleTranslationModel, options: GoogleFlashModel.options(for: .translate))
+        flashPicker(l.text("选区改写", "Rewrite selection"), $model.settings.googleRewriteModel, options: GoogleFlashModel.options(for: .rewrite))
+        fixedModel(l.text("逐字转写", "Verbatim"), "Gemini Transcribe 1")
+        if model.settings.googleModel == .transcribe {
+            note(l.text("逐字转写和 SMART 最多参考最近添加的 1,000 个词条。",
+                        "Verbatim and SMART use up to 1,000 of the most recently added terms."))
+        } else {
+            note(l.text("逐字转写最多参考最近添加的 1,000 个词条。",
+                        "Verbatim uses up to 1,000 of the most recently added terms."))
+        }
+    }
+
+    private func flashPicker(_ label: String, _ selection: Binding<GoogleFlashModel>,
+                             options: [GoogleFlashModel] = GoogleFlashModel.allCases) -> some View {
+        row(label) {
+            Picker(label, selection: selection) {
+                ForEach(options, id: \.self) { Text($0.title).tag($0) }
+            }.labelsHidden()
+        }
+    }
+
+    private func fixedModel(_ title: String, _ name: String) -> some View {
+        row(title) {
+            Text(name).foregroundStyle(HTTheme.muted).padding(.leading, 9)
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func securityNote(_ symbol: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).frame(width: 14).foregroundStyle(HTTheme.muted)
+            note(text)
+        }
+    }
+}

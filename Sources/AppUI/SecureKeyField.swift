@@ -5,10 +5,19 @@ import SwiftUI
     @Binding var text: String
     let label: String
     let prompt: String
+    var focusOnCreation = false
     let onSubmit: () -> Void
 
     func makeNSView(context: Context) -> NSSecureTextField {
-        context.coordinator.makeField()
+        let field = context.coordinator.makeField()
+        if focusOnCreation {
+            // Wait until SwiftUI has attached the newly revealed field to its window.
+            DispatchQueue.main.async { [weak field] in
+                guard let field, field.delegate != nil, let window = field.window else { return }
+                window.makeFirstResponder(field)
+            }
+        }
+        return field
     }
 
     func updateNSView(_ field: NSSecureTextField, context: Context) {
@@ -20,10 +29,10 @@ import SwiftUI
         Coordinator(entry: self)
     }
 
-    static func clipboardText(from pasteboard: NSPasteboard) -> String? {
-        guard let text = pasteboard.string(forType: .string)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        return text
+    static func dismantleNSView(_ field: NSSecureTextField, coordinator: Coordinator) {
+        field.delegate = nil
+        field.currentEditor()?.string = ""
+        field.stringValue = ""
     }
 
     @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
@@ -33,11 +42,14 @@ import SwiftUI
 
         func makeField() -> NSSecureTextField {
             let field = NSSecureTextField()
+            field.controlSize = .large
+            field.font = .systemFont(ofSize: 13)
             field.isBezeled = true
             field.bezelStyle = .roundedBezel
             field.isEditable = true
             field.isSelectable = true
             field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             field.delegate = self
             update(field)
             return field
