@@ -89,7 +89,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var targetLanguage: String = "English"
     public var translationTargets: [String] = ["English"]
     public var observationSeconds = 60
-    public var saveFinalText = false
+    public var saveFinalText = true
     public var termSources: [String: String] = [:]
     public var vocabulary: [String] = []
     public var correction = CorrectionSettings()
@@ -138,7 +138,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         termSources = try data.decodeIfPresent([String: String].self, forKey: .termSources) ?? [:]
         termSources = termSources.filter { vocabulary.contains($0.key) && ["auto", "manual"].contains($0.value) }
         observationSeconds = try data.decodeIfPresent(Int.self, forKey: .observationSeconds) == 45 ? 45 : 60
-        saveFinalText = try data.decodeIfPresent(Bool.self, forKey: .saveFinalText) ?? false
+        saveFinalText = try data.decodeIfPresent(Bool.self, forKey: .saveFinalText) ?? saveFinalText
         correction = (try? data.decode(CorrectionSettings.self, forKey: .correction)) ?? correction
         syncCorrectionProvider()
         learnDictionaryCorrections = try data.decodeIfPresent(Bool.self, forKey: .learnDictionaryCorrections) ?? learnDictionaryCorrections

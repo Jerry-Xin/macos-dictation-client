@@ -29,7 +29,8 @@ final class HistoryWorkflowTests: XCTestCase {
         let defaults = try JSONDecoder().decode(DictationSettings.self, from: Data("{}".utf8))
         XCTAssertEqual(defaults.historyRetention, .days30)
         XCTAssertEqual(defaults.observationSeconds, 60)
-        XCTAssertFalse(defaults.saveFinalText)
+        XCTAssertTrue(defaults.saveFinalText)
+        XCTAssertTrue(DictationSettings().savesSubmission)
         for policy in HistoryRetention.allCases {
             var settings = DictationSettings()
             settings.historyRetention = policy
@@ -42,6 +43,40 @@ final class HistoryWorkflowTests: XCTestCase {
             XCTAssertEqual(settings, migrated)
             XCTAssertEqual(try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(migrated)), migrated)
         }
+    }
+
+    @MainActor func testHT01FinalTextDefaultAndExplicitOptOutSurviveRestart() throws {
+        let domain = "HeyType.tests." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { prefs.removePersistentDomain(forName: domain) }
+        func load() -> DictationSettings { LocalSettings(defaults: prefs).load() }
+        XCTAssertTrue(load().saveFinalText)
+        prefs.set(Data(#"{"historyRetention":"days7","learnDictionaryCorrections":false}"#.utf8),
+                  forKey: "dictation.settings.v1")
+        var settings = load()
+        XCTAssertEqual(settings.historyRetention, .days7)
+        XCTAssertTrue(settings.savesSubmission)
+        XCTAssertTrue(settings.observesSubmission)
+        XCTAssertFalse(settings.learnDictionaryCorrections)
+        for choice in [false, true, false] {
+            settings.saveFinalText = choice
+            LocalSettings(defaults: prefs).save(settings)
+            settings = load()
+            XCTAssertEqual(settings.saveFinalText, choice)
+            XCTAssertEqual(settings.observesSubmission, choice)
+            XCTAssertEqual(settings.historyRetention, .days7)
+        }
+    }
+
+    func testHT07NoHistoryOverridesNewDefaultEvenAfterMigration() throws {
+        let data = Data(#"{"historyRetention":"disabled","learnDictionaryCorrections":false}"#.utf8)
+        let settings = try JSONDecoder().decode(DictationSettings.self, from: data)
+        XCTAssertTrue(settings.saveFinalText)
+        XCTAssertFalse(settings.savesSubmission)
+        XCTAssertFalse(settings.observesSubmission)
+        let restarted = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertFalse(restarted.savesSubmission)
+        XCTAssertFalse(restarted.observesSubmission)
     }
 
     @MainActor func testHT02RetentionCountIncludesAudioAndExpiredRows() {

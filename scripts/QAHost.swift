@@ -58,7 +58,6 @@ private struct Fixtures {
         // Seed an existing user with permanent history so the 31-day row
         // is visible until the tester deliberately shortens retention.
         settings.historyRetention = .forever
-        settings.saveFinalText = true
         settings.followsProvider = true
         settings.vocabulary = ["Claude", "OCTO", "青松站"] + (4...24).map { String(format: "样词%02d", $0) }
         for (index, term) in settings.vocabulary.enumerated() where term != "青松站" {
