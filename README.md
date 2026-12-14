@@ -42,11 +42,16 @@ The build script runs the offline test suite before replacing the app. It requir
 Use a Developer ID Application identity for distribution outside the Mac App Store. The local development identity is configured separately. Set up a [notarytool Keychain profile](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) interactively and keep the password out of shell history.
 
 ```sh
+# One-time setup for the Finder layout on the build Mac
+python3 -m venv .build/dmg-tools
+.build/dmg-tools/bin/python -m pip install -r packaging/dmg-requirements.txt
 security find-identity -v -p codesigning
 git config --local heytype.developerID 'FULL_DEVELOPER_ID_APPLICATION_SHA1'
 xcrun notarytool store-credentials HeyType-Notary --apple-id 'YOUR_APPLE_ACCOUNT' --team-id 'YOUR_TEAM_ID'
 ./scripts/release.sh
 ```
+
+To install from the DMG, drag HeyType on the left onto Applications on the right. Eject the image and open HeyType from Applications.
 
 The script runs the offline suite, makes a timestamped arm64 release build, signs the app and disk image, submits the DMG to Apple, staples and validates the ticket, and checks Gatekeeper. Find the DMG and SHA-256 checksum under `.build/distribution/<version>-<build>/`. Review the notary log there before sharing. Nothing is published to GitHub.
 

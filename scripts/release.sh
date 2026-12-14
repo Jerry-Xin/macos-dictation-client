@@ -33,20 +33,52 @@ release_payload() {
     ln -s /Applications "$folder/Applications"
 }
 
-release_prepare() (
+release_background() (
+    local stage="$1" project_root="$root" dimensions
+    source "$root/scripts/native-toolchain.sh"
+    dimensions="$(/usr/bin/python3 "$root/packaging/dmg-layout.py" dimensions)"
+    "$swiftc" "${swift_flags[@]}" "$root/packaging/InstallerBackground.swift" -o "$stage/render"
+    "$stage/render" "$stage" $dimensions
+    /usr/bin/tiffutil -cathidpicheck "$stage/guide.png" "$stage/guide@2x.png" -out "$stage/image/.background.tiff"
+)
+
+release_image() (
+    local stage="$1" image="$2" mnt
+    release_background "$stage"
+    /usr/bin/hdiutil create -fs HFS+ -volname HeyType -size 48m "$stage/working.dmg"
+    # Keep the mount outside the staging directory, even if detach fails.
+    mnt="$(mktemp -d /private/tmp/heytype-layout.XXXXXXXX)"
+    trap 'if [[ -d "$mnt" ]]; then /usr/bin/hdiutil detach "$mnt" >/dev/null 2>&1 || true; rmdir "$mnt" 2>/dev/null || true; fi' EXIT
+    /usr/bin/hdiutil attach -nobrowse -mountpoint "$mnt" "$stage/working.dmg"
+    /usr/bin/ditto "$stage/image/HeyType.app" "$mnt/HeyType.app"
+    /bin/cp -P "$stage/image/Applications" "$stage/image/.background.tiff" "$mnt/"
+    "$root/.build/dmg-tools/bin/python" "$root/packaging/dmg-layout.py" write "$mnt"
+    /usr/bin/hdiutil detach "$mnt"
+    /usr/bin/hdiutil convert "$stage/working.dmg" -format UDZO -o "$image"
+)
+
+release_package() (
     local stage
     stage="$(mktemp -d "$root/.build/disk.XXXXXXXX")"
     trap 'rm -rf "$stage"' EXIT
-    HEYTYPE_DISTRIBUTION=1 CONFIGURATION=release VOICE_DRAFT_SIGNING_IDENTITY="$identity" \
-        "$root/scripts/build-app.sh"
     release_verify_signature "$root/.build/HeyType.app" "$identity"
     release_payload "$root/.build/HeyType.app" "$stage/image"
-    /usr/bin/hdiutil create -fs HFS+ -volname HeyType -format UDZO -srcfolder "$stage/image" "$stage/$name"
+    release_image "$stage" "$stage/$name"
     /usr/bin/codesign --sign "$identity" --timestamp --identifier com.jerryxin.voicedraft.dmg "$stage/$name"
     release_verify_signature "$stage/$name" "$identity"
     /usr/bin/hdiutil verify "$stage/$name"
     mv "$stage/$name" "$pending"
     printf 'Signed DMG awaiting notarization at %s\n' "$pending"
+)
+
+release_prepare() (
+    if ! "$root/.build/dmg-tools/bin/python" -c 'import ds_store, mac_alias'; then
+        echo "Install the DMG packaging dependencies as described in README.md." >&2
+        return 1
+    fi
+    HEYTYPE_DISTRIBUTION=1 CONFIGURATION=release VOICE_DRAFT_SIGNING_IDENTITY="$identity" \
+        "$root/scripts/build-app.sh"
+    release_package
 )
 
 release_accepted() {

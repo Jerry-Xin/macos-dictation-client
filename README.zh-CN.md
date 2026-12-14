@@ -28,6 +28,15 @@ open ".build/HeyType.app"
 
 正式分发使用独立的 Developer ID Application 证书，先运行 `git config --local heytype.developerID '证书完整 SHA-1 指纹'`，再按 [Apple 公证说明](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) 用 `xcrun notarytool store-credentials HeyType-Notary` 交互式配置钥匙串。不要把密码写入命令或仓库。
 
+仅制作 DMG 时需在打包机上安装一次 Finder 布局工具。
+
+```sh
+python3 -m venv .build/dmg-tools
+.build/dmg-tools/bin/python -m pip install -r packaging/dmg-requirements.txt
+```
+
+打开 DMG 后，将左侧 HeyType 拖到右侧「应用程序」，等复制完成后推出镜像，从「应用程序」启动 HeyType。
+
 运行 `./scripts/release.sh` 会测试、编译、加时间戳签名，生成带「应用程序」快捷方式的 DMG，提交 Apple 公证，附加并验证票据，检查 Gatekeeper，最后输出 SHA-256 校验文件。成品和公证日志位于 `.build/distribution/<版本>-<构建号>/`，分发前请查看日志。脚本不会上传到 GitHub。使用 `--prepare-only` 仅生成签名镜像，`--notarize` 可继续提交这份镜像。
 
 「开启权限」只触发系统权限请求。仍需操作时，可点「打开系统设置」手动前往对应页面。
