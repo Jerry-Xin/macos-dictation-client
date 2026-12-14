@@ -11,3 +11,11 @@ xcuserdata/
 
 # Device-bound encrypted credentials
 *.vdc
+
+# Apple signing and local distribution
+*.p8
+*.p12
+*.cer
+*.certSigningRequest
+*.dmg
+*.dmg.sha256

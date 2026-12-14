@@ -24,7 +24,11 @@ git config --local voicedraft.signingIdentity '替换为选定证书的完整指
 open ".build/HeyType.app"
 ```
 
-单次构建可用环境变量 `VOICE_DRAFT_SIGNING_IDENTITY` 覆盖本地配置。缺少签名身份时打包会停止。仅临时调试可显式运行 `VOICE_DRAFT_SIGNING_IDENTITY=- ./scripts/build-app.sh`。建议持续使用固定签名，避免因应用身份改变而需要重新授权麦克风和辅助功能。签名私钥和 Git 本地配置均不随仓库提交。此脚本面向本机开发，未配置对外分发的公证流程。
+单次构建可用环境变量 `VOICE_DRAFT_SIGNING_IDENTITY` 覆盖本地配置。缺少签名身份时打包会停止。仅临时调试可显式运行 `VOICE_DRAFT_SIGNING_IDENTITY=- ./scripts/build-app.sh`。建议持续使用固定签名，避免因应用身份改变而需要重新授权麦克风和辅助功能。签名私钥和 Git 本地配置均不随仓库提交。此脚本面向本机开发。
+
+正式分发使用独立的 Developer ID Application 证书，先运行 `git config --local heytype.developerID '证书完整 SHA-1 指纹'`，再按 [Apple 公证说明](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) 用 `xcrun notarytool store-credentials HeyType-Notary` 交互式配置钥匙串。不要把密码写入命令或仓库。
+
+运行 `./scripts/release.sh` 会测试、编译、加时间戳签名，生成带「应用程序」快捷方式的 DMG，提交 Apple 公证，附加并验证票据，检查 Gatekeeper，最后输出 SHA-256 校验文件。成品和公证日志位于 `.build/distribution/<版本>-<构建号>/`，分发前请查看日志。脚本不会上传到 GitHub。使用 `--prepare-only` 仅生成签名镜像，`--notarize` 可继续提交这份镜像。
 
 「开启权限」只触发系统权限请求。仍需操作时，可点「打开系统设置」手动前往对应页面。
 

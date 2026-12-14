@@ -37,6 +37,21 @@ open ".build/HeyType.app"
 
 The build script runs the offline test suite before replacing the app. It requires an explicit signing choice. A consistent identity helps macOS recognize HeyType across updates. Ad hoc builds may require you to grant permissions again. To override the Git setting for one build, set `VOICE_DRAFT_SIGNING_IDENTITY` to a certificate fingerprint. This script builds a local app and does not notarize it for distribution.
 
+### Developer ID disk image
+
+Use a Developer ID Application identity for distribution outside the Mac App Store. The local development identity is configured separately. Set up a [notarytool Keychain profile](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) interactively and keep the password out of shell history.
+
+```sh
+security find-identity -v -p codesigning
+git config --local heytype.developerID 'FULL_DEVELOPER_ID_APPLICATION_SHA1'
+xcrun notarytool store-credentials HeyType-Notary --apple-id 'YOUR_APPLE_ACCOUNT' --team-id 'YOUR_TEAM_ID'
+./scripts/release.sh
+```
+
+The script runs the offline suite, makes a timestamped arm64 release build, signs the app and disk image, submits the DMG to Apple, staples and validates the ticket, and checks Gatekeeper. Find the DMG and SHA-256 checksum under `.build/distribution/<version>-<build>/`. Review the notary log there before sharing. Nothing is published to GitHub.
+
+Use `--prepare-only` to stop before submission. Use `--notarize` to submit that same signed image from `pending/`. Set `HEYTYPE_DEVELOPER_ID` or `HEYTYPE_NOTARY_PROFILE` for per-run overrides.
+
 ## First dictation
 
 1. Click the waveform icon in the menu bar and choose **Settings…**. If the interface opens in Chinese, choose **设置 → 语言 → 界面语言 → English**.
