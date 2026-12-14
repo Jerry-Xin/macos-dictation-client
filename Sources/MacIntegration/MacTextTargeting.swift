@@ -67,8 +67,14 @@ public final class MacTextTargeting: TextTargeting {
             logger.notice("capture skipped: permission or protected input anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
-        guard application.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !Self.isTerminal(bundle) else { return unidentified }
+        guard application.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            logger.notice("capture skipped: own application foreground")
+            return unidentified
+        }
+        guard !Self.isTerminal(bundle) else {
+            logger.notice("capture skipped: excluded input environment")
+            return unidentified
+        }
         var resolvedFocus = focusedField(in: application, diagnosticID: anchorID)
         if resolvedFocus.map({ !looksLikeEditor($0.field) && !isSecureField($0.field) }) ?? true,
            requestRendererAccessibility(in: application, anchorID: anchorID) {
@@ -209,8 +215,9 @@ public final class MacTextTargeting: TextTargeting {
             }
         }
 
-        guard validatedFocus(target, includeSelection: replaceSelection) != nil else { return .previewRequired }
-        return await withPasteboard(text) { pasteboard, ownedCount in
+        return await withPasteboard(text, valid: {
+            self.validatedFocus(target, includeSelection: replaceSelection) != nil
+        }) { pasteboard, ownedCount in
             await dispatchPaste(text, into: target, replaceSelection: replaceSelection, menuItem: menuItem,
                                 pasteboard: pasteboard, ownedCount: ownedCount)
         }
@@ -224,16 +231,23 @@ public final class MacTextTargeting: TextTargeting {
     }
 
     private func withPasteboard(
-        _ text: String, action: @MainActor (NSPasteboard, Int) async -> DeliveryResult
+        _ text: String, valid: () -> Bool, action: @MainActor (NSPasteboard, Int) async -> DeliveryResult
     ) async -> DeliveryResult {
         let pasteboard = NSPasteboard.general
-        guard !Task.isCancelled, !text.isEmpty, let saved = ClipboardSnapshot.capture(pasteboard),
-              pasteboard.changeCount == saved.changeCount else {
-            logger.notice("prepare skipped: clipboard snapshot unavailable or changed")
+        guard !text.isEmpty else { return .previewRequired }
+        let saved: ClipboardSnapshot
+        do {
+            saved = try await stableClipboard(valid: valid) {
+                try ClipboardSnapshot.capture(pasteboard)
+            }
+        } catch {
+            let reason = (error as? ClipboardIssue)?.rawValue ?? "cancelled"
+            logger.notice("prepare skipped: clipboard reason=\(reason, privacy: .public)")
             return .previewRequired
         }
         let pending = NSPasteboardItem()
-        guard pending.setString(text, forType: .string) else { return .previewRequired }
+        guard pending.setString(text, forType: .string), !Task.isCancelled,
+              pasteboard.changeCount == saved.changeCount else { return .previewRequired }
         let cleared = pasteboard.clearContents()
         guard pasteboard.changeCount == cleared else { return .previewRequired }
         guard pasteboard.writeObjects([pending]) else {
@@ -1511,34 +1525,50 @@ func matchesInsertedSelection(
         || (maySelectInsertedText && selection.location == original.location && selection.length == length)
 }
 
+enum ClipboardIssue: String, Error {
+    case changed, unavailable, protected, oversized, unsupported, focusLost
+    var retryable: Bool { self == .changed || self == .unavailable }
+}
+
+/// Retry only the read. No mutation or paste command can run in this loop.
+@MainActor func stableClipboard<T>(valid: () -> Bool, read: () throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    guard valid() else { throw ClipboardIssue.focusLost }
+    do { return try read() }
+    catch let issue as ClipboardIssue where issue.retryable {
+        try await Task.sleep(for: .milliseconds(65))
+        guard valid() else { throw ClipboardIssue.focusLost }
+        return try read()
+    }
+}
+
 private struct ClipboardSnapshot {
     let changeCount: Int
     let items: [NSPasteboardItem]
 
-    static func capture(_ pasteboard: NSPasteboard) -> Self? {
+    static func capture(_ pasteboard: NSPasteboard) throws -> Self {
         let changeCount = pasteboard.changeCount
         let maximumBytes = 16 * 1024 * 1024
         var bytes = 0
         var saved: [NSPasteboardItem] = []
-        guard let originals = pasteboard.pasteboardItems else { return nil }
+        guard let originals = pasteboard.pasteboardItems else { throw ClipboardIssue.unavailable }
         for original in originals {
             let types = original.types
-            guard !types.isEmpty, !types.contains(where: { type in
+            guard !types.isEmpty else { throw ClipboardIssue.unavailable }
+            guard !types.contains(where: { type in
                 type.rawValue == "org.nspasteboard.ConcealedType"
                     || type.rawValue == "org.nspasteboard.TransientType"
-            }) else { return nil }
+            }) else { throw ClipboardIssue.protected }
             let copy = NSPasteboardItem()
             for type in types {
-                guard
-                    let data = original.data(forType: type),
-                    data.count <= maximumBytes - bytes,
-                    copy.setData(data, forType: type)
-                else { return nil }
+                guard let data = original.data(forType: type) else { throw ClipboardIssue.unavailable }
+                guard data.count <= maximumBytes - bytes else { throw ClipboardIssue.oversized }
+                guard copy.setData(data, forType: type) else { throw ClipboardIssue.unsupported }
                 bytes += data.count
             }
             saved.append(copy)
         }
-        guard pasteboard.changeCount == changeCount else { return nil }
+        guard pasteboard.changeCount == changeCount else { throw ClipboardIssue.changed }
         return Self(changeCount: changeCount, items: saved)
     }
 

@@ -7,6 +7,36 @@ import XCTest
 @testable import MacIntegration
 
 final class PasteShortcutTests: XCTestCase {
+    @MainActor func testHT16TransientClipboardRereadsOnceBeforeSingleDispatch() async throws {
+        for issue in [ClipboardIssue.changed, .unavailable] {
+            var reads = 0, checks = 0, dispatches = 0
+            let result = try await stableClipboard(valid: { checks += 1; return true }) {
+                reads += 1
+                if reads == 1 { throw issue }
+                return "newer clipboard"
+            }
+            dispatches += 1
+            XCTAssertEqual(result, "newer clipboard")
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(checks, 2)
+            XCTAssertEqual(dispatches, 1)
+        }
+    }
+
+    @MainActor func testHT16NoRetryForUnsafeClipboardAndNoMutationIfFocusMoves() async {
+        for issue in [ClipboardIssue.protected, .oversized, .unsupported, .focusLost, .unavailable] {
+            var reads = 0
+            do {
+                let _: Int = try await stableClipboard(valid: { issue != .focusLost || reads == 0 }) {
+                    reads += 1
+                    throw issue == .focusLost ? ClipboardIssue.changed : issue
+                }
+                XCTFail("Cannot proceed to paste")
+            } catch { XCTAssertEqual(error as? ClipboardIssue, issue) }
+            XCTAssertEqual(reads, issue == .unavailable ? 2 : 1)
+        }
+    }
+
     func testKeyCodeFollowsKeyboardLayout() throws {
         let ansiKeyboardType: UInt32 = 40
         let abc = try layoutData(id: "com.apple.keylayout.ABC")
