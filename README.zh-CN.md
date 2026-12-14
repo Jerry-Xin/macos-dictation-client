@@ -116,3 +116,7 @@ Google 和 OpenAI 的密钥分别保存在 `~/Library/Application Support/com.je
 ```sh
 /usr/bin/log show --last 30m --info --predicate 'subsystem == "com.jerryxin.voicedraft"'
 ```
+
+## 许可证
+
+HeyType 采用 [Apache License 2.0](LICENSE) 开源许可证。

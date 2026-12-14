@@ -174,3 +174,7 @@ Read the [development guidelines](AGENTS.md) before making changes. The [design 
 Quit the old app before opening HeyType. The name changed in 0.4.3. The bundle identifier, signing configuration, log subsystem, and some data paths still use `com.jerryxin.voicedraft` or `Voice Draft` for compatibility.
 
 Upgrades from 0.4.1 or earlier require you to enter API keys again. HeyType leaves old Keychain entries untouched. The 0.5.0 history migration verifies the converted archive before removing the previous JSON file. Starting with 0.6.2, unsupported custom dictionary model IDs revert to the provider default. Existing local-only and disabled learning preferences are preserved.
+
+## License
+
+HeyType is licensed under the [Apache License, Version 2.0](LICENSE).
