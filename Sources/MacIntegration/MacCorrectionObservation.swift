@@ -225,6 +225,19 @@ struct CorrectionDraftState {
         return edited
     }
 
+    func snapshotAgeMS(at time: TimeInterval) -> Int {
+        guard let latest else { return -1 }
+        return Int((time - latest.time) * 1000)
+    }
+
+    func canResume(_ contents: String) -> Bool {
+        guard !awaitingPasteReadback, clearedAt == nil, let latest,
+              let current = span.editedText(in: contents), !correctionText(current).isEmpty else { return false }
+        if correctionText(current) == correctionText(latest.text) { return true }
+        // An edit during a focus gap needs a matching surrounding sentence.
+        return span.withInsertedText(latest.text)?.matchesDelayedBaseline(contents, mayContainUserEdit: true) == true
+    }
+
     func recentDraft(before time: TimeInterval) -> String? {
         recentSnapshotStatus(before: time) == .available ? latest?.text : nil
     }
@@ -242,6 +255,7 @@ struct CorrectionEditorRead {
         case ownerUnavailable = "owner_unavailable", permissionDenied = "permission_denied", secure = "secure_input"
         case differentApplication = "different_application", focusUnavailable = "focus_unavailable"
         case differentWindow = "different_window", differentField = "different_field"
+        case temporaryFocus = "temporary_focus"
         case editorIneligible = "editor_ineligible", textUnavailable = "text_unavailable"
     }
 
@@ -361,6 +375,8 @@ final class MacCorrectionObservation {
     private var pending: PendingSubmission?
     private var submissionCount = 0
     private var lastSampleStatus: String?
+    private var lostFocusAt: TimeInterval?
+    private static let focusGrace: TimeInterval = 1.2
 
     init(
         group: ObservedDictation,
@@ -414,8 +430,12 @@ final class MacCorrectionObservation {
         return !stopped
     }
 
+    func acceptsRebuiltDraft(_ text: String) -> Bool {
+        !stopped && pending == nil && draft.canResume(text)
+    }
+
     func continuation(matching contents: String, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> ObservedDictation? {
-        guard !stopped, pending == nil, click == nil, now <= expiry, canRead(),
+        guard !stopped, lostFocusAt == nil, pending == nil, click == nil, now <= expiry, canRead(),
               draft.continuation(matching: contents) != nil else { return nil }
         return group
     }
@@ -464,7 +484,7 @@ final class MacCorrectionObservation {
             stop(reason: "editor cleared without submit event")
             return
         }
-        let read = readDraft(nil)
+        guard let read = scopedDraft(at: now, button: nil) else { return }
         guard read.text != nil || read.canUseRecentDraft else {
             stop(reason: read.status)
             return
@@ -477,6 +497,39 @@ final class MacCorrectionObservation {
             logger.notice("draft sample anchor=\(self.anchorID, privacy: .public) status=\(status, privacy: .public)")
         }
         if keyboardSearch { searchPageAtSample = readPageState(true).url }
+    }
+
+    /// While paused, no previous snapshot can be used as submission evidence.
+    /// Never use the contents of an unrelated field. Only the original editor
+    /// or a verified rebuilt control can provide the next nonempty read.
+    private func scopedDraft(at time: TimeInterval, button: AXUIElement?) -> CorrectionEditorRead? {
+        if let lostFocusAt, time - lostFocusAt > Self.focusGrace {
+            stop(reason: "focus_recovery_timeout")
+            return nil
+        }
+        let read = readDraft(button)
+        if read.status == CorrectionEditorRead.Failure.differentField.rawValue ||
+            read.status == CorrectionEditorRead.Failure.focusUnavailable.rawValue ||
+            read.status == CorrectionEditorRead.Failure.temporaryFocus.rawValue {
+            guard readPageState(false).sameWindow, draft.clearedAt == nil else {
+                stop(reason: "window_or_draft_lost")
+                return nil
+            }
+            if lostFocusAt == nil {
+                lostFocusAt = time
+                logger.notice("focus paused anchor=\(self.anchorID, privacy: .public) reason=\(read.status, privacy: .public)")
+            }
+            return nil
+        }
+        if let since = lostFocusAt {
+            guard let text = read.text, draft.canResume(text) else {
+                stop(reason: read.text == nil ? read.status : "unverified_resume")
+                return nil
+            }
+            lostFocusAt = nil
+            logger.notice("focus resumed anchor=\(self.anchorID, privacy: .public) elapsed_ms=\(Int((time - since) * 1000), privacy: .public)")
+        }
+        return read
     }
 
     private func checkSubmission(_ submission: PendingSubmission, now: TimeInterval) {
@@ -494,7 +547,7 @@ final class MacCorrectionObservation {
         }
         if let origin = submission.searchOrigin, let destination = page.url, origin != destination {
             if confirmsSubmittedSearch(group.span.fullDraft(containing: submission.draft), from: origin, to: destination) {
-                finish(submission, evidence: "search navigation")
+                finish(submission, evidence: "search navigation", at: now)
             } else {
                 stop(reason: "unrelated navigation")
             }
@@ -511,7 +564,7 @@ final class MacCorrectionObservation {
             return
         }
         if contents.isEmpty {
-            finish(submission, evidence: "original editor cleared")
+            finish(submission, evidence: "original editor cleared", at: now)
         } else if let updated = observeDraft(contents, at: now), updated != submission.draft {
             endAttempt("draft_changed_after_event")
         }
@@ -595,7 +648,9 @@ final class MacCorrectionObservation {
     }
 
     private func draftBeforeSubmission(at time: TimeInterval, button: AXUIElement?) -> DraftCapture {
-        let read = readDraft(button)
+        guard let read = scopedDraft(at: time, button: button) else {
+            return DraftCapture(text: nil, source: .unavailable, readStatus: "focus_lost", snapshotStatus: "wrong_scope")
+        }
         if let contents = read.text, !contents.isEmpty {
             let text = observeDraft(contents, at: time)
             return DraftCapture(text: text, source: text == nil ? .unavailable : .fresh,
@@ -627,7 +682,7 @@ final class MacCorrectionObservation {
             attempt: submissionCount, started: started, deadline: started + (searchOrigin == nil ? 1.0 : 1.7),
             action: action, draft: text, submittedText: submitted, searchOrigin: searchOrigin
         )
-        logger.notice("submit attempt anchor=\(self.anchorID, privacy: .public) attempt=\(self.submissionCount, privacy: .public) via=\(action.rawValue, privacy: .public) draft_source=\(capture.source.rawValue, privacy: .public) pre_submit_read=\(capture.readStatus, privacy: .public) snapshot=\(capture.snapshotStatus, privacy: .public) candidate=\(candidate, privacy: .public) search_url_available=\(searchOrigin != nil, privacy: .public)")
+        logger.notice("submit attempt anchor=\(self.anchorID, privacy: .public) attempt=\(self.submissionCount, privacy: .public) via=\(action.rawValue, privacy: .public) draft_source=\(capture.source.rawValue, privacy: .public) pre_submit_read=\(capture.readStatus, privacy: .public) snapshot=\(capture.snapshotStatus, privacy: .public) snapshot_age_ms=\(self.draft.snapshotAgeMS(at: started), privacy: .public) candidate=\(candidate, privacy: .public) search_url_available=\(searchOrigin != nil, privacy: .public)")
     }
 
     private func endAttempt(_ reason: String, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -637,11 +692,11 @@ final class MacCorrectionObservation {
         logger.notice("submit result anchor=\(self.anchorID, privacy: .public) attempt=\(pending.attempt, privacy: .public) status=\(reason, privacy: .public) last_post_submit_read=\(pending.lastRead ?? "none", privacy: .public) elapsed_ms=\(elapsed, privacy: .public)")
     }
 
-    private func finish(_ submission: PendingSubmission, evidence: String) {
+    private func finish(_ submission: PendingSubmission, evidence: String, at now: TimeInterval) {
         guard !stopped, pending?.attempt == submission.attempt else { return }
         let attempt = submission.attempt
         logger.notice("submission verified: \(evidence, privacy: .public) anchor=\(self.anchorID, privacy: .public) attempt=\(attempt, privacy: .public)")
-        endAttempt("verified")
+        endAttempt("verified", at: now)
         stop(reason: "submission verified")
         onSubmission(group.span.insertedText, submission.submittedText, group.anchorIDs, submission.action.rawValue)
     }

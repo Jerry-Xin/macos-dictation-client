@@ -1,5 +1,6 @@
 import DictationContracts
 import Foundation
+import OSLog
 
 public struct CorrectionLearner: Sendable {
     public enum Route: String, Sendable {
@@ -11,15 +12,18 @@ public struct CorrectionLearner: Sendable {
         public let route: Route
     }
 
+    private static let log = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
     private let providers: [any CorrectionProvider]
     public init(providers: [any CorrectionProvider]) { self.providers = providers }
 
     public func identify(
-        original: String, edited: String, settings: CorrectionSettings,
+        original: String, edited: String, settings: CorrectionSettings, anchor: UUID = UUID(),
         loadKey: @MainActor @Sendable (ProviderID) throws -> String?
     ) async -> Result {
         func local(_ route: Route) -> Result {
-            Result(term: DictionaryCorrection.learnedTerm(original: original, edited: edited), route: route)
+            let local = DictionaryCorrection.evaluate(original: original, edited: edited)
+            Self.log.notice("local anchor=\(anchor.uuidString, privacy: .public) route=\(route.rawValue, privacy: .public) decision=\(local.decision.rawValue, privacy: .public)")
+            return Result(term: local.term, route: route)
         }
         let cancelled = Result(term: nil, route: .cancelled)
         guard !Task.isCancelled else { return cancelled }
@@ -33,14 +37,27 @@ public struct CorrectionLearner: Sendable {
             return local(.missingKey)
         }
         guard !Task.isCancelled else { return cancelled }
-        do {
-            let term = try await provider.identify(edit, model: settings.model, apiKey: key)
-            // A valid negative answer must not turn into a local false positive.
-            return Task.isCancelled ? cancelled : Result(term: term, route: .model)
-        } catch is CancellationError {
-            return cancelled
-        } catch {
-            return Task.isCancelled ? cancelled : local(.requestFailed)
+        for attempt in 1...2 {
+            guard !Task.isCancelled else { return cancelled }
+            let start = ProcessInfo.processInfo.systemUptime
+            Self.log.notice("request anchor=\(anchor.uuidString, privacy: .public) provider=\(id.rawValue, privacy: .public) model=\(settings.model, privacy: .public) attempt=\(attempt, privacy: .public) timeout_s=\(settings.timeoutSeconds, privacy: .public)")
+            do {
+                let term = try await provider.identify(edit, model: settings.model, apiKey: key,
+                                                       timeoutSeconds: settings.timeoutSeconds)
+                // A valid negative answer must not turn into a local false positive.
+                return Task.isCancelled ? cancelled : Result(term: term, route: .model)
+            } catch is CancellationError {
+                return cancelled
+            } catch {
+                guard !Task.isCancelled else { return cancelled }
+                let failure = CorrectionRequestFailure(error)
+                let delay = attempt == 1 ? failure.retryDelay : nil
+                let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                Self.log.notice("request failed anchor=\(anchor.uuidString, privacy: .public) attempt=\(attempt, privacy: .public) error=\(failure.diagnostic, privacy: .public) duration_ms=\(elapsed, privacy: .public) retry=\(delay != nil, privacy: .public)")
+                guard let delay else { return local(.requestFailed) }
+                do { try await Task.sleep(for: delay) } catch { return cancelled }
+            }
         }
+        return cancelled
     }
 }

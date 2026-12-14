@@ -31,8 +31,9 @@ import SwiftUI
     private let textTarget = MacTextTargeting()
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "app")
     private let dictionaryLogger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
-    private let learner = CorrectionLearner(providers: [GoogleSpeechProvider(), OpenAISpeechProvider()])
-    private var learningTasks: [UUID: Task<Void, Never>] = [:]
+    private lazy var learning = CorrectionController(model: preferences, history: history,
+        learner: CorrectionLearner(providers: [GoogleSpeechProvider(), OpenAISpeechProvider()]),
+        loadKey: { [storage] in try storage.loadKey($0) })
     private var learnedChange: LearnedTermChange?
     private var learnedTerm: String? { learnedChange?.term }
     private var dismissLearnedTermTask: Task<Void, Never>?
@@ -160,7 +161,7 @@ import SwiftUI
         preferences.onTestWriteback = { [weak self] in self?.testWriteback() }
         preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
         preferences.onSetLoginEnabled = { [weak self] in self?.setLoginEnabled($0) }
-        _ = history
+        learning.onAdded = { [weak self] in self?.showLearnedTerm($0, ids: $1) }
         preferences.onStartMode = { [weak self] in self?.performToggle(mode: $0) }
         preferences.onCheckUpdates = { [weak self] in self?.checkForUpdates() }
         preferences.onRetryHistory = { [weak self] id, provider, mode in
@@ -190,17 +191,7 @@ import SwiftUI
             cancelLearning()
             if settings.observesSubmission {
                 textTarget.onSubmission = { [weak self] original, edited, ids, action in
-                    guard let self, let anchor = ids.last else { return }
-                    let current = preferences.settings
-                    if current.savesSubmission {
-                        var value = HistorySubmission(entryIDs: ids, text: edited, action: action)
-                        value.original = original
-                        value.learning = !current.learnDictionaryCorrections ? "off" : original == edited ? "unchanged" : nil
-                        history.enqueue(.submission(value))
-                    }
-                    if current.learns(original: original, edited: edited) {
-                        learnCorrection(original: original, edited: edited, anchor: anchor, ids: ids)
-                    }
+                    self?.learning.submitted(original: original, edited: edited, ids: ids, action: action)
                 }
             } else { textTarget.onSubmission = nil }
             if !settings.learnDictionaryCorrections { dismissLearnedTerm() }
@@ -212,60 +203,11 @@ import SwiftUI
 
     private func cancelLearning() {
         textTarget.stopObservingCorrection()
-        learningTasks.values.forEach { $0.cancel() }
-        learningTasks.removeAll()
-        preferences.correctionStatus = nil
+        learning.cancel()
     }
 
-    private func learnCorrection(original: String, edited: String, anchor: UUID, ids: [UUID]) {
-        guard preferences.settings.learnDictionaryCorrections, learningTasks[anchor] == nil else { return }
-        let settings = preferences.settings.correction
-        let started = ProcessInfo.processInfo.systemUptime
-        learningTasks[anchor] = Task { [weak self, learner, storage] in
-            let result = await learner.identify(original: original, edited: edited, settings: settings) { provider in
-                guard !Task.isCancelled else { return nil }
-                return try storage.loadKey(provider)
-            }
-            guard let self else { return }
-            defer { learningTasks[anchor] = nil }
-            guard !Task.isCancelled, preferences.settings.learnDictionaryCorrections,
-                  preferences.settings.correction == settings else { return }
-            let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-            let language = preferences.settings.interfaceLanguage
-            dictionaryLogger.notice("correction checked anchor=\(anchor.uuidString, privacy: .public) engine=\(settings.engine.rawValue, privacy: .public) route=\(result.route.rawValue, privacy: .public) duration_ms=\(ms, privacy: .public) candidate=\(result.term != nil, privacy: .public)")
-            switch result.route {
-            case .cancelled: return
-            case .model:
-                preferences.correctionStatus = language.text("上次识别用时 \(ms) 毫秒", "Last analysis took \(ms) ms")
-            case .local:
-                preferences.correctionStatus = nil
-            case .boundedLocal:
-                preferences.correctionStatus = language.text("上次修改仅在本机处理。", "The last edit was processed locally.")
-            case .missingKey, .invalidModel, .requestFailed:
-                preferences.correctionStatus = language.text(
-                    "上次已改用本地识别。请检查密钥或网络。", "Used local detection last time. Check the key or connection."
-                )
-            }
-            var added = false
-            if let candidate = result.term, let term = DictionaryVocabulary.term(candidate) {
-                added = addLearnedTerm(term, id: anchor.uuidString, ids: ids)
-            }
-            if preferences.settings.savesSubmission {
-                let cloud = result.route == .model || result.route == .requestFailed
-                history.enqueue(.learning(ids, added ? "added" : result.route.rawValue, cloud ? settings.model : nil))
-            }
-        }
-    }
-
-    private func addLearnedTerm(_ term: String, id: String, ids: [UUID]) -> Bool {
-        var settings = preferences.settings
-        guard let change = LearnedTermChange.apply(term, to: &settings) else {
-            dictionaryLogger.notice("correction skipped: duplicate or full anchor=\(id, privacy: .public)")
-            return false
-        }
-        preferences.settings = settings
-        dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(settings.vocabulary.count, privacy: .public) replaced=\(change.previous != nil, privacy: .public)")
-        guard coordinator.snapshot.phase == .idle else { return true }
+    private func showLearnedTerm(_ change: LearnedTermChange, ids: [UUID]) {
+        guard coordinator.snapshot.phase == .idle else { return }
         dismissLearnedTerm()
         learnedIDs = ids
         learnedChange = change
@@ -274,7 +216,6 @@ import SwiftUI
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
             self?.dismissLearnedTerm()
         }
-        return true
     }
 
     private func undoLearnedTerm(_ term: String) {

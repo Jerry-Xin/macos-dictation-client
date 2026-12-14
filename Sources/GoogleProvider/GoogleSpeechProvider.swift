@@ -209,13 +209,13 @@ public struct GoogleSpeechProvider: SpeechProvider {
         )
     }
 
-    private func interact(with body: [String: Any], key: String, correction: Bool = false) async throws -> String {
+    private func interact(with body: [String: Any], key: String, correctionTimeout: Int? = nil) async throws -> String {
         let payload = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         let timeout: TimeInterval = payload.count > 4 * 1_024 * 1_024 ? 180 : 45
         var request = URLRequest(
             url: Self.endpoint,
             cachePolicy: .reloadIgnoringLocalCacheData,
-            timeoutInterval: correction ? 8 : timeout
+            timeoutInterval: correctionTimeout.map { TimeInterval($0) } ?? timeout
         )
         request.httpMethod = "POST"
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
@@ -231,6 +231,9 @@ public struct GoogleSpeechProvider: SpeechProvider {
             (data, response) = try await session.data(for: request, delegate: RefuseRedirects())
         } catch {
             try Task.checkCancellation()
+            if correctionTimeout != nil, let network = error as? URLError, network.code != .cancelled {
+                throw CorrectionRequestFailure.transport(network.errorCode)
+            }
             switch (error as? URLError)?.code {
             case .cancelled: throw CancellationError()
             case .timedOut: throw DictationError.requestTimedOut
@@ -239,8 +242,13 @@ public struct GoogleSpeechProvider: SpeechProvider {
         }
 
         guard let http = response as? HTTPURLResponse else { throw DictationError.invalidResponse }
+        if correctionTimeout != nil { Self.logger.notice("correction http_status=\(http.statusCode, privacy: .public)") }
         guard (200..<300).contains(http.statusCode) else {
-            throw Self.responseError(status: http.statusCode, body: data)
+            let failure = Self.responseError(status: http.statusCode, body: data)
+            if correctionTimeout != nil {
+                throw CorrectionRequestFailure.http(http.statusCode, failure, retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+            }
+            throw failure
         }
         guard let interaction = try? JSONDecoder().decode(InteractionResponse.self, from: data),
               interaction.status == "completed", interaction.error == nil else {
@@ -332,7 +340,8 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 }
 
 extension GoogleSpeechProvider: CorrectionProvider {
-    public func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
+    public func identify(_ edit: CorrectionEdit, model: String, apiKey: String,
+                         timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> String? {
         var config: [String: Any] = ["max_output_tokens": 256]
         if GoogleFlashModel(rawValue: model) != nil {
             config = ["thinking_level": "low", "max_output_tokens": 1_024]
@@ -343,7 +352,7 @@ extension GoogleSpeechProvider: CorrectionProvider {
             "generation_config": config,
             "response_format": ["type": "text", "mime_type": "application/json", "schema": CorrectionEdit.schema]
         ]
-        let result = try await interact(with: body, key: apiKey, correction: true)
+        let result = try await interact(with: body, key: apiKey, correctionTimeout: timeoutSeconds)
         return try edit.validatedTerm(from: result)
     }
 }

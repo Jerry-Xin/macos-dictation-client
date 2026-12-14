@@ -7,7 +7,7 @@ private struct FakeDetector: CorrectionProvider {
     let id: ProviderID = .google
     var fails = false
 
-    func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
+    func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
         XCTAssertEqual(model, "gemini-3.6-flash")
         XCTAssertEqual(apiKey, "test-key")
         if fails { throw DictationError.rateLimited }
@@ -221,5 +221,37 @@ final class CorrectionLearnerTests: XCTestCase {
         }.value
         XCTAssertNil(result.term)
         XCTAssertEqual(result.route, .cancelled)
+    }
+}
+
+extension CorrectionLearnerTests {
+    func testTimeoutDefaultsPersistAndRejectBadValuesWithoutResettingProvider() throws {
+        for payload in [#"{"engine":"google"}"#, #"{"engine":"google","timeoutSeconds":999}"#,
+                        #"{"engine":"google","timeoutSeconds":"bad"}"#] {
+            let value = try JSONDecoder().decode(CorrectionSettings.self, from: Data(payload.utf8))
+            XCTAssertEqual(value.timeoutSeconds, 15)
+            XCTAssertEqual(value.engine, .google)
+        }
+        var settings = DictationSettings()
+        settings.followsProvider = true
+        for seconds in CorrectionSettings.timeoutOptions {
+            settings.correction.timeoutSeconds = seconds
+            settings.provider = .openAI
+            let copy = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
+            XCTAssertEqual(copy.correction.timeoutSeconds, seconds)
+        }
+        settings.correction.timeoutSeconds = -1
+        XCTAssertEqual(settings.correction.timeoutSeconds, 15)
+    }
+
+    func testRetryDiagnosticsExposeOnlyCodesAndRespectServerDelay() {
+        let secret = NSError(domain: "private-words", code: 987, userInfo: [NSLocalizedDescriptionKey: "secret"])
+        XCTAssertEqual(CorrectionRequestFailure(secret).diagnostic, "invalid_response")
+        XCTAssertEqual(CorrectionRequestFailure(URLError(.timedOut)).diagnostic, "network_-1001")
+        XCTAssertNil(CorrectionRequestFailure.http(429, .quotaExceeded, retryAfter: nil).retryDelay)
+        XCTAssertNil(CorrectionRequestFailure.http(429, .rateLimited, retryAfter: "60").retryDelay)
+        XCTAssertEqual(CorrectionRequestFailure.http(429, .rateLimited, retryAfter: "2").retryDelay, .seconds(2))
+        XCTAssertEqual(CorrectionRequestFailure.http(503, .providerUnavailable(status: 503), retryAfter: "private").diagnostic, "http_503_provider")
+        XCTAssertNil(CorrectionRequestFailure(URLError(.cancelled)).retryDelay)
     }
 }

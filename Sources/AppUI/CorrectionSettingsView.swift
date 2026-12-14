@@ -61,6 +61,16 @@ import SwiftUI
 
         DisclosureGroup(l.text("高级", "Advanced")) {
             VStack(alignment: .leading, spacing: 14) {
+                if model.settings.learnDictionaryCorrections && engine.provider != nil {
+                    Picker(l.text("纠错请求超时", "Correction timeout"), selection: $model.settings.correction.timeoutSeconds) {
+                        ForEach(CorrectionSettings.timeoutOptions, id: \.self) { seconds in
+                            Text(l.text("\(seconds) 秒", "\(seconds) seconds")).tag(seconds)
+                        }
+                    }
+                    Text(l.text("每次纠错请求的等待时间。超时或临时故障时，后台最多重试一次，可能产生额外费用。不会影响听写。",
+                                "Applies per correction request. A timeout or temporary failure may trigger one background retry and extra charges. Dictation is unaffected."))
+                        .font(.callout).foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
+                }
                 Picker(l.text("写回后观察时长", "Observe after insertion"), selection: $model.settings.observationSeconds) {
                     ForEach([45, 60], id: \.self) { seconds in
                         Text(l.text("\(seconds) 秒", "\(seconds) seconds")).tag(seconds)

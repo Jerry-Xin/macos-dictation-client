@@ -86,3 +86,18 @@ final class DictionaryCorrectionTests: XCTestCase {
         XCTAssertNil(DictionaryCorrection.learnedTerm(original: "café", edited: "cafe\u{301}"))
     }
 }
+
+extension DictionaryCorrectionTests {
+    func testRoleSubjectRecoversWholeNameThroughFillerAndDifferentTokenCounts() {
+        let predicate = "是本次演示的对接负责人。"
+        for original in ["看，周兮林", "邵西琳", "嗯，赵临"] {
+            let result = DictionaryCorrection.evaluate(original: original + predicate, edited: "邵熙琳" + predicate)
+            XCTAssertEqual(result.term, "邵熙琳")
+            XCTAssertEqual(result.decision, .name)
+        }
+        XCTAssertEqual(DictionaryCorrection.learnedTerm(original: "林晓琳是项目联系人，", edited: "林晓霖是项目联系人，"), "林晓霖")
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "看，周兮林是项目联系人。", edited: "邵熙琳是项目负责人。"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "看，周兮林是项目联系人。", edited: "邵熙琳是项目联系人！"))
+        XCTAssertNil(DictionaryCorrection.learnedTerm(original: "看，周兮林是项目联系人。", edited: "我们是项目联系人。"))
+    }
+}

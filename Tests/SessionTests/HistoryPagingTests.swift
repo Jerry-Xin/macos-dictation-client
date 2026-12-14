@@ -181,3 +181,139 @@ final class HistoryPagingTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("history.archive/\(old.id.uuidString).flac.enc").path))
     }
 }
+
+extension HistoryPagingTests {
+    @MainActor func testRetryLearningUsesSavedPairOnceAndPersistsAcrossAllLinkedRows() async throws {
+        var source = rows(205)
+        let ids = [source[0].id, source[204].id]
+        var pair = HistorySubmission(entryIDs: ids, text: "邵熙琳是本次演示的项目负责人。", action: "enter")
+        pair.original = "看，周兮林是本次演示的项目负责人。"
+        pair.learning = "requestFailed"
+        pair.correctionModel = "gemini-3.8-flash"
+        HistoryEvent.submission(pair).apply(to: &source)
+        try store.save(source, retention: .forever)
+        let model = PreferencesModel(settings: .init())
+        model.page = .history
+        model.settings.followsProvider = false
+        let history = HistoryController(model: model, store: store)
+        let learning = CorrectionController(model: model, history: history, learner: CorrectionLearner(providers: [])) { _ in
+            XCTFail("Local mode read a key")
+            return nil
+        }
+        history.enqueue()
+        await wait(history)
+        var additions = 0
+        learning.onAdded = { change, group in
+            XCTAssertEqual(change.term, "邵熙琳")
+            XCTAssertEqual(group, ids)
+            additions += 1
+        }
+        XCTAssertNil(learning.retry(source[1].id))
+        let job = try XCTUnwrap(learning.retry(ids[0]))
+        XCTAssertNil(learning.retry(ids[0]))
+        await job.value
+        XCTAssertEqual(additions, 1)
+        XCTAssertTrue(model.learningIDs.isEmpty)
+        XCTAssertTrue(model.settings.vocabulary.contains("邵熙琳"))
+        XCTAssertNil(learning.retry(ids[0]))
+        let updated = try store.records(ids: ids)
+        for row in updated {
+            XCTAssertEqual(row.submission?.learning, "added")
+            XCTAssertNil(row.submission?.correctionModel)
+            XCTAssertEqual(row.submission?.original, pair.original)
+            XCTAssertEqual(row.submission?.text, pair.text)
+            XCTAssertEqual(row.attempts.count, 0)
+        }
+    }
+
+    @MainActor func testRelearningRequiresSavedChangedTextAndCancelsOnDelete() async throws {
+        var source = rows(3)
+        let id = source[0].id
+        var record = HistorySubmission(entryIDs: [id], text: "Claude", action: "search")
+        record.original = "Cloud"
+        record.learning = "requestFailed"
+        source[0].submission = record
+        source[1].submission = HistorySubmission(entryIDs: [source[1].id], text: source[1].text, action: "enter")
+        XCTAssertNil(source[1].correctionPair())
+        XCTAssertNil(source[2].correctionPair())
+        try store.save(source, retention: .forever)
+        let model = PreferencesModel(settings: .init())
+        model.page = .history
+        let history = HistoryController(model: model, store: store)
+        let learning = CorrectionController(model: model, history: history, learner: CorrectionLearner(providers: [])) { _ in
+            XCTFail("Cancelled request loaded credentials")
+            return nil
+        }
+        history.enqueue()
+        await wait(history)
+        model.settings.learnDictionaryCorrections = false
+        XCTAssertNil(learning.retry(id))
+        model.settings.learnDictionaryCorrections = true
+        model.settings.saveFinalText = false
+        XCTAssertNil(learning.retry(id))
+        model.settings.saveFinalText = true
+        let job = try XCTUnwrap(learning.retry(id))
+        model.onDeleteHistory(id)
+        await job.value
+        await wait(history)
+        XCTAssertFalse(model.settings.vocabulary.contains("Claude"))
+        XCTAssertFalse(model.historyIndex.contains { $0.id == id })
+        XCTAssertTrue(model.learningIDs.isEmpty)
+    }
+
+    @MainActor func testMultipleFlushWaitersResumeAndUnchangedSubmissionsDoNotContactCloud() async throws {
+        let entry = rows(1)[0]
+        let model = PreferencesModel(settings: .init())
+        model.page = .history
+        model.settings.followsProvider = true
+        let history = HistoryController(model: model, store: store)
+        let learning = CorrectionController(model: model, history: history, learner: CorrectionLearner(providers: [])) { _ in
+            XCTFail("Unchanged submission read credentials")
+            return nil
+        }
+        history.enqueue(.begin(entry, nil))
+        learning.submitted(original: entry.text, edited: entry.text, ids: [entry.id], action: "enter")
+        var called = 0
+        history.flush { called += 1 }
+        history.flush { called += 1 }
+        await wait(history)
+        XCTAssertEqual(called, 2)
+        XCTAssertEqual(model.history.first?.submission?.learning, "unchanged")
+        XCTAssertTrue(model.learningIDs.isEmpty)
+        XCTAssertNil(learning.retry(entry.id))
+    }
+}
+
+private struct TimedOutCorrection: CorrectionProvider {
+    let id: ProviderID = .google
+    func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
+        throw URLError(.timedOut)
+    }
+}
+
+extension HistoryPagingTests {
+    @MainActor func testFailedCloudAndSuccessfulLocalAreDistinguishableAndNotRetriedAgain() async throws {
+        var entry = rows(1)[0]
+        var pair = HistorySubmission(entryIDs: [entry.id], text: "邵熙琳是我们的联系人。", action: "enter")
+        pair.original = "看，周兮林是我们的联系人。"
+        pair.learning = "requestFailed"
+        entry.submission = pair
+        try store.save([entry], retention: .forever)
+        let model = PreferencesModel(settings: .init())
+        model.page = .history
+        model.settings.provider = .google
+        model.settings.followsProvider = true
+        let history = HistoryController(model: model, store: store)
+        let learning = CorrectionController(model: model, history: history,
+            learner: CorrectionLearner(providers: [TimedOutCorrection()])) { _ in "fixture" }
+        history.enqueue()
+        await wait(history)
+        let task = try XCTUnwrap(learning.retry(entry.id))
+        await task.value
+        XCTAssertEqual(model.history.first?.submission?.learning, "addedFallback")
+        XCTAssertEqual(model.history.first?.submission?.correctionModel, model.settings.correction.model)
+        XCTAssertTrue(model.settings.vocabulary.contains("邵熙琳"))
+        XCTAssertNil(model.history.first?.correctionPair())
+        XCTAssertNil(learning.retry(entry.id))
+    }
+}

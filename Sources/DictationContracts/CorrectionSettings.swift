@@ -33,15 +33,24 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
     private var googleModel = CorrectionEngine.google.defaultModel
     private var openAIModel = CorrectionEngine.openAI.defaultModel
 
+    public static let timeoutOptions = [10, 15, 20, 30, 45, 60]
+    public static let defaultTimeout = 15
+    public var timeoutSeconds = defaultTimeout {
+        didSet { if !Self.timeoutOptions.contains(timeoutSeconds) { timeoutSeconds = Self.defaultTimeout } }
+    }
+
     private var modelDefaultsRevision = 2
 
     public init() {}
 
-    private enum CodingKeys: String, CodingKey { case engine, googleModel, openAIModel, modelDefaultsRevision }
+    private enum CodingKeys: String, CodingKey { case engine, googleModel, openAIModel, modelDefaultsRevision, timeoutSeconds }
 
     public init(from decoder: any Decoder) throws {
         self.init()
         let data = try decoder.container(keyedBy: CodingKeys.self)
+        if let seconds = try? data.decode(Int.self, forKey: .timeoutSeconds), Self.timeoutOptions.contains(seconds) {
+            timeoutSeconds = seconds
+        }
         engine = try data.decodeIfPresent(CorrectionEngine.self, forKey: .engine) ?? .local
         googleModel = try data.decodeIfPresent(String.self, forKey: .googleModel) ?? googleModel
         openAIModel = try data.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
@@ -81,7 +90,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
 
 public protocol CorrectionProvider: Sendable {
     var id: ProviderID { get }
-    func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String?
+    func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String?
 }
 
 /// Both endpoints receive only a small window around an actual substitution.

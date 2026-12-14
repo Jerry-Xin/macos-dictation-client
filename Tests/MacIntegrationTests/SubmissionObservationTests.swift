@@ -242,6 +242,10 @@ final class SubmissionObservationTests: XCTestCase {
             default: observer.stop()
             }
             observer.sample(at: 0.7)
+            if reason == "field" {
+                XCTAssertEqual(f.ended, 0)
+                observer.sample(at: 2)
+            }
             XCTAssertEqual(f.ended, 1, reason)
             let reads = f.reads
             f.trusted = true
@@ -251,5 +255,72 @@ final class SubmissionObservationTests: XCTestCase {
             XCTAssertEqual(f.reads, reads, reason)
             XCTAssertTrue(f.results.isEmpty, reason)
         }
+    }
+}
+
+extension SubmissionObservationTests {
+    @MainActor func testTransientFocusRestoresOnlyVerifiedDraftAndStillSubmitsOnce() throws {
+        for gap in [CorrectionEditorRead.Failure.temporaryFocus, .focusUnavailable, .differentField] {
+            let f = try SubmissionFixture()
+            let observer = f.make()
+            observer.sample(at: 0.5)
+            f.read = CorrectionEditorRead(failure: gap)
+            observer.sample(at: 1)
+            XCTAssertNil(observer.continuation(matching: "LEFT CloudRIGHT", at: 1.1))
+            f.set("Cloud")
+            observer.sample(at: 1.7)
+            f.set("Claude")
+            observer.sample(at: 2)
+            f.read = CorrectionEditorRead(text: "")
+            observer.handle(.enter, at: 2.1)
+            observer.sample(at: 2.2)
+            XCTAssertEqual(f.results.map(\.submitted), ["Claude"])
+            XCTAssertEqual(f.ended, 1)
+        }
+    }
+
+    @MainActor func testFocusGapRejectsStaleEmptyUnrelatedOrUnsafeReplacement() throws {
+        for reason in ["empty", "stale", "other", "window", "secure", "key", "different"] {
+            let f = try SubmissionFixture()
+            let observer = f.make()
+            observer.sample(at: 0.5)
+            XCTAssertTrue(observer.acceptsRebuiltDraft("LEFT CloudRIGHT"))
+            XCTAssertFalse(observer.acceptsRebuiltDraft("LEFT unrelatedRIGHT"))
+            f.read = CorrectionEditorRead(failure: .temporaryFocus)
+            f.sameWindow = reason != "window"
+            observer.sample(at: 0.55)
+            if reason == "key" { observer.handle(.enter, at: 0.56) }
+            f.set("Cloud")
+            if reason == "empty" { f.read = CorrectionEditorRead(text: "") }
+            if reason == "other" { f.set("new message") }
+            if reason == "secure" { f.read = CorrectionEditorRead(failure: .secure) }
+            if reason == "different" { f.read = CorrectionEditorRead(failure: .differentField) }
+            observer.sample(at: reason == "stale" ? 2 : 0.6)
+            if reason == "different" { observer.handle(.enter, at: 0.7) }
+            XCTAssertEqual(f.ended, 1, reason)
+            f.clear(observer, at: 2.1)
+            XCTAssertTrue(f.results.isEmpty)
+        }
+    }
+
+    func testRebuiltFieldNeedsMatchingGeometryAndIdentifierOrParent() {
+        func field(_ id: String?, _ x: CGFloat = 0, role: String = "AXTextArea") -> CorrectionEditorIdentity {
+            CorrectionEditorIdentity(role: role, identifier: id, parent: nil, frame: CGRect(x: x, y: 0, width: 150, height: 45))
+        }
+        XCTAssertTrue(field("composer").matches(field("composer", 1)))
+        XCTAssertFalse(field("composer").matches(field("other")))
+        XCTAssertFalse(field("composer").matches(field("composer", 10)))
+        XCTAssertFalse(field(nil).matches(field(nil)))
+        XCTAssertFalse(field("composer").matches(field("composer", role: "AXTextField")))
+    }
+}
+
+extension SubmissionObservationTests {
+    func testSubmissionDiagnosticsUseEventClockAndDetectMissingSnapshot() throws {
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: "Cloud", into: "", at: 0))
+        var state = CorrectionDraftState(span: span, awaitingPasteReadback: false)
+        XCTAssertEqual(state.snapshotAgeMS(at: 1), -1)
+        state.observe("Cloud", at: 1)
+        XCTAssertEqual(state.snapshotAgeMS(at: 1.125), 125)
     }
 }

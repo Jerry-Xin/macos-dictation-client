@@ -103,6 +103,10 @@ For example, if you change “Cloud Code” to “Claude Code” and submit the 
 - Local learning uses Apple’s Natural Language framework and rules. Case-only changes stay local. Cloud learning sends a before-and-after excerpt only for an eligible, confirmed edit. Each side is limited to 512 characters, with up to 60 characters of context on either side of the change.
 - The correction request contains text only. If the key is missing, the edit is too long, a credential pattern is detected, or the request fails, HeyType falls back to local analysis. An explicit “no correction” response ends the check. Each submission can add at most one term.
 
+- In **Personalization → Advanced**, set the per-request correction timeout to 10, 15 (default), 20, 30, 45, or 60 seconds. A temporary network or service failure can trigger one extra request and may incur additional charges. The dictation timeout is separate.
+- After a brief focus interruption, HeyType waits up to 1.2 seconds for a matching draft in the same editor and window. A rebuilt control needs matching identity, location and content. An unverified field cannot supply a draft.
+- To retry a missed correction, open **History → More → View details → Retry dictionary learning**. This compares the saved original and confirmed final text using your current learning settings. It never resends audio or inserts text. This action requires saved, differing drafts and enabled learning.
+
 ## Privacy and storage
 
 ### What leaves your Mac

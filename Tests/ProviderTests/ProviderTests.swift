@@ -1127,3 +1127,44 @@ extension ProviderTests {
         XCTAssertEqual(StubURLProtocol.requestCount, 1)
     }
 }
+
+extension ProviderTests {
+    func testCorrectionTimeoutAndTransientRetryForBothProviders() async throws {
+        for id in ProviderID.allCases {
+            var settings = DictationSettings()
+            settings.provider = id
+            settings.followsProvider = true
+            if id == .openAI { settings.correction.timeoutSeconds = 30 }
+            let session = makeSession { request in
+                XCTAssertEqual(request.timeoutInterval, id == .google ? 15 : 30)
+                if StubURLProtocol.requestCount == 1 {
+                    if id == .google { throw URLError(.timedOut) }
+                    return (503, "{}")
+                }
+                return id == .google ? (200, Self.interactionText(#"{\"old\":\"Cloud\",\"new\":\"Claude\"}"#)) :
+                    (200, try Self.completionText(#"{"old":"Cloud","new":"Claude"}"#))
+            }
+            let result = await CorrectionLearner(providers: [GoogleSpeechProvider(session: session), OpenAISpeechProvider(session: session)])
+                .identify(original: "Cloud", edited: "Claude", settings: settings.correction) { _ in "fixture" }
+            XCTAssertEqual(StubURLProtocol.requestCount, 2)
+            XCTAssertEqual(result.term, "Claude")
+            XCTAssertEqual(result.route, .model)
+        }
+    }
+
+    func testCorrectionStopsAfterSecondTimeoutAndDoesNotRetryPermanentErrors() async {
+        var settings = CorrectionSettings()
+        settings.engine = .google
+        for status in [0, 400, 401, 402, 403, 200] {
+            let session = makeSession { _ in
+                if status == 0 { throw URLError(.timedOut) }
+                return (status, "{}")
+            }
+            let result = await CorrectionLearner(providers: [GoogleSpeechProvider(session: session)])
+                .identify(original: "看，周兮林是项目负责人。", edited: "邵熙琳是项目负责人。", settings: settings) { _ in "fixture" }
+            XCTAssertEqual(StubURLProtocol.requestCount, status == 0 ? 2 : 1)
+            XCTAssertEqual(result.route, .requestFailed)
+            XCTAssertEqual(result.term, "邵熙琳")
+        }
+    }
+}

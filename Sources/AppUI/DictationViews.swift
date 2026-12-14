@@ -23,6 +23,9 @@ import SwiftUI
     @Published public var configuredProviders = Set<ProviderID>()
     @Published public var credentialMessage: String?
     @Published public var correctionStatus: String?
+    @Published var learningIDs = Set<UUID>()
+    var onRelearn: (UUID) -> Void = { _ in }
+    var cancelHistoryLearning: (UUID?) -> Void = { _ in }
 
     @Published public var availableMicrophones: [MicrophoneDevice] = []
     @Published public var inputLevel: Double = 0

@@ -402,6 +402,9 @@ public final class MacTextTargeting: TextTargeting {
         if target.prior != nil {
             logger.notice("correction continuation anchor=\(target.id.uuidString, privacy: .public) segments=\(group.anchorIDs.count, privacy: .public)")
         }
+        // Only the observer follows an AX replacement. Never retarget a write.
+        var observed = target
+        let identity = editorIdentity(target.focus.field)
         let observer = MacCorrectionObservation(
             group: group, observationSeconds: observationSeconds,
             delayedInsertion: needsReadback ? insertion.observationBounds() : nil,
@@ -409,15 +412,36 @@ public final class MacTextTargeting: TextTargeting {
                 AXIsProcessTrusted() && !IsSecureEventInputEnabled()
                     && NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid
             },
-            readDraft: { [weak self] in
-                self?.correctionDraft(at: target, allowingFocusOn: $0) ?? CorrectionEditorRead(failure: .ownerUnavailable)
+            readDraft: { [weak self] button in
+                guard let self else { return CorrectionEditorRead(failure: .ownerUnavailable) }
+                let read = correctionDraft(at: observed, allowingFocusOn: button)
+                guard read.status == CorrectionEditorRead.Failure.differentField.rawValue,
+                      let identity, let app = NSWorkspace.shared.frontmostApplication,
+                      app.processIdentifier == target.focus.pid,
+                      let current = focusedField(in: app), CFEqual(current.window, target.focus.window),
+                      current.pid == target.focus.pid, !isSecureField(current.field),
+                      let replacement = editorIdentity(current.field),
+                      identity.matches(replacement) else { return read }
+                // Never follow another live editor, even if it has the same label.
+                var oldRole: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(observed.focus.field, kAXRoleAttribute as CFString, &oldRole) == .invalidUIElement
+                else { return CorrectionEditorRead(failure: .temporaryFocus) }
+                var candidate = observed
+                candidate.focus = current
+                let updated = correctionDraft(at: candidate)
+                guard let contents = updated.text,
+                      correction?.observer.acceptsRebuiltDraft(contents) == true else { return read }
+                observed = candidate
+                correction?.focus = current
+                logger.notice("correction rebound verified anchor=\(target.id.uuidString, privacy: .public)")
+                return updated
             },
             readSubmittedDraft: { [weak self] in
-                self?.correctionDraft(at: target, afterSubmission: true) ?? CorrectionEditorRead(failure: .ownerUnavailable)
+                self?.correctionDraft(at: observed, afterSubmission: true) ?? CorrectionEditorRead(failure: .ownerUnavailable)
             },
-            submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: target) },
+            submitButtonAtPoint: { [weak self] in self?.correctionSubmitButton(at: $0, in: observed) },
             keyboardSearch: target.web && attribute(kAXSubroleAttribute, in: target.focus.field) as? String == "AXSearchField",
-            readPageState: { [weak self] in self?.correctionPageState(in: target, includeURL: $0) ?? (false, nil) },
+            readPageState: { [weak self] in self?.correctionPageState(in: observed, includeURL: $0) ?? (false, nil) },
             onSubmission: { [weak self] in self?.onSubmission?($0, $1, $2, $3) },
             onEnd: { [weak self] observer in
                 if self?.correction?.observer === observer { self?.correction = nil }
@@ -488,8 +512,9 @@ public final class MacTextTargeting: TextTargeting {
         } else {
             guard let current = focusedField(in: application) else { return CorrectionEditorRead(failure: .focusUnavailable) }
             guard CFEqual(current.window, target.focus.window) else { return CorrectionEditorRead(failure: .differentWindow) }
+            guard !isSecureField(current.field) else { return CorrectionEditorRead(failure: .secure) }
             guard CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true else {
-                return CorrectionEditorRead(failure: .differentField)
+                return CorrectionEditorRead(failure: looksLikeEditor(current.field) ? .differentField : .temporaryFocus)
             }
             guard writebackCapability(of: target.focus.field, web: target.web) != .denied else {
                 return CorrectionEditorRead(failure: .editorIneligible)
@@ -586,9 +611,16 @@ public final class MacTextTargeting: TextTargeting {
         return CFEqual(fieldArea, buttonArea)
     }
 
+    private func editorIdentity(_ field: AXUIElement) -> CorrectionEditorIdentity? {
+        guard let role = attribute(kAXRoleAttribute, in: field) as? String,
+              let frame = correctionButtonFrame(field) else { return nil }
+        return CorrectionEditorIdentity(role: role, identifier: attribute(kAXIdentifierAttribute, in: field) as? String,
+                                        parent: element(kAXParentAttribute, in: field), frame: frame)
+    }
+
     private struct Snapshot {
         let id: UUID
-        let focus: Focus
+        var focus: Focus
         let state: FieldState
         let web: Bool
         let menuOnly: Bool
@@ -1576,5 +1608,22 @@ private struct ClipboardSnapshot {
         guard pasteboard.changeCount == ownedCount else { return }
         pasteboard.clearContents()
         if !items.isEmpty { pasteboard.writeObjects(items) }
+    }
+}
+
+struct CorrectionEditorIdentity {
+    let role: String
+    let identifier: String?
+    let parent: AXUIElement?
+    let frame: CGRect
+
+    func matches(_ other: Self) -> Bool {
+        guard role == other.role, identifier == other.identifier,
+              abs(frame.minX - other.frame.minX) <= 3, abs(frame.minY - other.frame.minY) <= 3,
+              abs(frame.width - other.frame.width) <= 3, abs(frame.height - other.frame.height) <= 3
+        else { return false }
+        if let identifier, !identifier.isEmpty { return true }
+        guard let parent, let next = other.parent else { return false }
+        return CFEqual(parent, next)
     }
 }

@@ -3,12 +3,21 @@
 import AppKit
 import AppUI
 import Combine
+@testable import MacIntegration
 import CryptoKit
 import DictationContracts
 import Foundation
 import SessionCore
 import SwiftUI
 @testable import LocalData
+
+private struct OfflineCorrection: CorrectionProvider {
+    let id: ProviderID
+    func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
+        // Exercise the production retry and local fallback without a real key or connection.
+        throw DictationError.requestTimedOut
+    }
+}
 
 private struct FixtureProvider: SpeechProvider {
     let id: ProviderID
@@ -117,6 +126,11 @@ private struct Fixtures {
         append(2 * 86_400, "两天前的模拟输入", b)
         append(8 * 86_400, "八天前的模拟输入", b)
         append(31 * 86_400, "三十一天前的模拟输入", a)
+        let missed = append(40, "看，周兮林是本次演示的负责人。", nil)
+        var pair = HistorySubmission(entryIDs: [missed], text: "邵熙琳是本次演示的负责人。", action: "enter")
+        pair.learning = "requestFailed"
+        pair.correctionModel = "gemini-3.8-flash"
+        rows[rows.count - 1].submission = pair
         for i in 1...401 {
             append(3 * 86_400 + Double(i), String(format: "分页样本 %03d", i), nil)
         }
@@ -152,6 +166,9 @@ private struct Fixtures {
 private final class QAHost: NSObject, NSApplicationDelegate {
     private let model: PreferencesModel
     private let history: HistoryController
+    private lazy var learning = CorrectionController(model: model, history: history,
+        learner: CorrectionLearner(providers: ProviderID.allCases.map { OfflineCorrection(id: $0) }),
+        loadKey: { _ in "fixture" })
     private let settingsURL: URL
     private var window: NSWindow?
     private var pageObservation: AnyCancellable?
@@ -167,6 +184,7 @@ private final class QAHost: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = learning
         model.microphonePermission = .allowed
         model.accessibilityPermission = .allowed
         model.availableMicrophones = [.init(id: "qa1", name: "QA 麦克风 A"), .init(id: "qa2", name: "QA 麦克风 B")]
@@ -187,7 +205,7 @@ private final class QAHost: NSObject, NSApplicationDelegate {
         model.onRemoveKey = { [weak self] id in self?.model.configuredProviders.remove(id) }
         model.onSetLoginEnabled = { [weak self] in self?.model.loginEnabled = $0 }
         model.onStartMode = { [weak self] _ in self?.model.page = .history }
-        model.onTestWriteback = { [weak self] in self?.model.writebackTestMessage = "QA · 未启用跨应用写回" }
+        model.onTestWriteback = { [weak self] in self?.exerciseFocusGap() }
         model.onRetryHistory = { [weak self] id, provider, mode in
             guard let self, let row = model.history.first(where: { $0.id == id }) else { return }
             let text = row.text.contains("Cloud") ? "请查询 Cloud Code" : "周五下午开会"
@@ -226,6 +244,35 @@ private final class QAHost: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    // An in-memory editor exercises focus recovery and submission with the same
+    // observer and learning controller as the signed app, without global input.
+    private func exerciseFocusGap() {
+        let text = "林晓琳是本次演示的联系人。"
+        let row = HistoryEntry(mode: .dictate, provider: .google, appName: "QA Editor", text: text, audioDuration: 2)
+        guard let span = DictatedCorrectionSpan(inserting: text, into: "", at: 0) else { return }
+        history.enqueue(.begin(row, nil))
+        var sample = CorrectionEditorRead(text: text)
+        model.writebackTestMessage = "QA · 未确认提交"
+        let observer = MacCorrectionObservation(group: ObservedDictation(insertion: span, id: row.id),
+            observationSeconds: 60, delayedInsertion: nil, canRead: { true },
+            readDraft: { _ in sample }, readSubmittedDraft: { sample }, submitButtonAtPoint: { _ in nil },
+            keyboardSearch: false, readPageState: { _ in (true, nil) },
+            onSubmission: { [weak self] before, after, ids, action in
+                self?.model.writebackTestMessage = "QA · 已恢复焦点并确认提交"
+                self?.learning.submitted(original: before, edited: after, ids: ids, action: action)
+            }, onEnd: { _ in }, startedAt: 0)
+        observer.sample(at: 0)
+        sample = CorrectionEditorRead(failure: .differentField)
+        observer.sample(at: 0.2)
+        sample = CorrectionEditorRead(text: text)
+        observer.sample(at: 0.6)
+        sample = CorrectionEditorRead(text: "林晓霖是本次演示的联系人。")
+        observer.sample(at: 1)
+        sample = CorrectionEditorRead(text: "")
+        observer.handle(.enter, at: 1.1)
+        observer.sample(at: 1.2)
+    }
+
     @objc private func settings() { model.settingsPage = .general }
 
     private func apply(_ value: DictationSettings) {
@@ -257,10 +304,10 @@ private enum Runner {
         let settings = try files.loadOrSeed()
         if CommandLine.arguments.contains("--verify-fixtures") {
             let rows = try files.store.load(retention: settings.historyRetention)
-            guard settings.vocabulary.count == 24, rows.count == 417, rows.filter(\.hasAudio).count == 15,
+            guard settings.vocabulary.count == 24, rows.count == 418, rows.filter(\.hasAudio).count == 15,
                   rows.filter({ $0.submission?.entryIDs.count == 3 }).count == 3,
                   Set(rows.map(\.mode)).count == 5 else { throw CocoaError(.fileReadCorruptFile) }
-            print("Verified QA fixtures: 24 terms, 417 entries, 15 audio files, 5 modes. Data: " + files.folder.path)
+            print("Verified QA fixtures: 24 terms, 418 entries, 15 audio files, 5 modes. Data: " + files.folder.path)
             return
         }
         let app = NSApplication.shared

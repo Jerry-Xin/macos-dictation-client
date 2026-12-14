@@ -12,41 +12,68 @@ public enum DictionaryCorrection {
     )
     private static let boldWord = try! NSRegularExpression(pattern: #"(?<!\*)\*\*([\p{L}\p{M}]{1,96})\*\*(?!\*)"#)
 
+    // A name in subject position often has no word boundary before 是. Require
+    // a person-specific role, an identical predicate and no other sentence edits.
+    private static let roleSubject = try! NSRegularExpression(
+        pattern: #"\A(?:(?:看|嗯|呃|那个)[，,、])?\s*([\p{Unified_Ideograph}]{2,4})(是[^，。！？\r\n]{0,48}?(?:负责人|联系人|对接人|项目经理|工程师|同事|同学|老师|朋友|主管|经理|总监|代表)(?:[，。！？,.！?\s].*)?)\z"#
+    )
+
+    private static func subjectName(_ original: String, _ edited: String) -> String? {
+        func parts(_ value: String) -> (name: String, predicate: String)? {
+            guard let match = roleSubject.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
+                  let name = Range(match.range(at: 1), in: value), let predicate = Range(match.range(at: 2), in: value)
+            else { return nil }
+            return (String(value[name]), String(value[predicate]))
+        }
+        guard let old = parts(original), let new = parts(edited), old.predicate == new.predicate,
+              old.name != new.name, !["我们", "你们", "他们", "她们", "这个", "那个", "今天", "明天", "自己", "大家", "公司", "客户"].contains(new.name)
+        else { return nil }
+        return new.name
+    }
+
+    public enum Decision: String, Sendable {
+        case unchanged, name, word, tokenCount, punctuation, multipleOrPartial, noSubstitution
+    }
+
     /// Returns the new term when the edit corrects one word or a short Chinese name.
     public static func learnedTerm(original rawOriginal: String, edited rawEdited: String) -> String? {
+        evaluate(original: rawOriginal, edited: rawEdited).term
+    }
+
+    public static func evaluate(original rawOriginal: String, edited rawEdited: String) -> (term: String?, decision: Decision) {
         let original = stripWordBold(rawOriginal)
         let edited = stripWordBold(rawEdited)
-        guard !original.isEmpty, !edited.isEmpty, original != edited else { return nil }
-        if let name = chineseNameCorrection(original: original, edited: edited) { return name }
+        guard !original.isEmpty, !edited.isEmpty, original != edited else { return (nil, .unchanged) }
+        if let name = subjectName(original, edited) ?? chineseNameCorrection(original: original, edited: edited) { return (name, .name) }
         let withoutRetry = repeatedName.stringByReplacingMatches(
             in: original, range: NSRange(original.startIndex..., in: original), withTemplate: ""
         )
         if withoutRetry != original, let name = chineseNameCorrection(original: withoutRetry, edited: edited) {
-            return name
+            return (name, .name)
         }
         let originalWords = wordRanges(in: original)
         let editedWords = wordRanges(in: edited)
-        guard originalWords.count == editedWords.count else { return nil }
+        guard originalWords.count == editedWords.count else { return (nil, .tokenCount) }
 
         var originalEnd = original.startIndex
         var editedEnd = edited.startIndex
         var correction: String?
         for (oldWord, newWord) in zip(originalWords, editedWords) {
             guard original[originalEnd..<oldWord.lowerBound] == edited[editedEnd..<newWord.lowerBound] else {
-                return nil
+                return (nil, .punctuation)
             }
             if original[oldWord] != edited[newWord] {
                 guard correction == nil,
                       isStandaloneTerm(oldWord, in: original),
-                      isStandaloneTerm(newWord, in: edited) else { return nil }
+                      isStandaloneTerm(newWord, in: edited) else { return (nil, .multipleOrPartial) }
                 correction = String(edited[newWord])
             }
             originalEnd = oldWord.upperBound
             editedEnd = newWord.upperBound
         }
 
-        guard original[originalEnd...] == edited[editedEnd...] else { return nil }
-        return correction
+        guard original[originalEnd...] == edited[editedEnd...] else { return (nil, .punctuation) }
+        return (correction, correction == nil ? .noSubstitution : .word)
     }
 
     private static func stripWordBold(_ value: String) -> String {

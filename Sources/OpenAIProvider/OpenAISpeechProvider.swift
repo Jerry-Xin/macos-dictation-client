@@ -224,8 +224,8 @@ public struct OpenAISpeechProvider: SpeechProvider {
         return try Self.validText(output)
     }
 
-    private func post(to url: URL, body: Data, contentType: String, key: String, timeout: TimeInterval = 45) async throws -> Data {
-        let interval: TimeInterval = body.count > 4 * 1_024 * 1_024 ? 180 : timeout
+    private func post(to url: URL, body: Data, contentType: String, key: String, correctionTimeout: Int? = nil) async throws -> Data {
+        let interval: TimeInterval = body.count > 4 * 1_024 * 1_024 ? 180 : TimeInterval(correctionTimeout ?? 45)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: interval)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
@@ -238,6 +238,9 @@ public struct OpenAISpeechProvider: SpeechProvider {
             (data, response) = try await session.data(for: request, delegate: RefuseRedirects())
         } catch {
             try Task.checkCancellation()
+            if correctionTimeout != nil, let network = error as? URLError, network.code != .cancelled {
+                throw CorrectionRequestFailure.transport(network.errorCode)
+            }
             switch (error as? URLError)?.code {
             case .cancelled: throw CancellationError()
             case .timedOut: throw DictationError.requestTimedOut
@@ -246,8 +249,13 @@ public struct OpenAISpeechProvider: SpeechProvider {
         }
 
         guard let http = response as? HTTPURLResponse else { throw DictationError.invalidResponse }
+        if correctionTimeout != nil { Self.logger.notice("correction http_status=\(http.statusCode, privacy: .public)") }
         guard (200..<300).contains(http.statusCode) else {
-            throw Self.responseError(status: http.statusCode, body: data)
+            let failure = Self.responseError(status: http.statusCode, body: data)
+            if correctionTimeout != nil {
+                throw CorrectionRequestFailure.http(http.statusCode, failure, retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+            }
+            throw failure
         }
         return data
     }
@@ -359,7 +367,8 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 }
 
 extension OpenAISpeechProvider: CorrectionProvider {
-    public func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
+    public func identify(_ edit: CorrectionEdit, model: String, apiKey: String,
+                         timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> String? {
         var body: [String: Any] = [
             "model": model, "store": false, "max_completion_tokens": 256,
             "messages": [["role": "system", "content": CorrectionEdit.instruction],
@@ -370,7 +379,7 @@ extension OpenAISpeechProvider: CorrectionProvider {
         ]
         if model.hasPrefix("gpt-6") || model.hasPrefix("gpt-5.4") { body["reasoning_effort"] = "none" }
         let data = try await post(to: Self.completionURL, body: JSONSerialization.data(withJSONObject: body),
-                                  contentType: "application/json", key: apiKey, timeout: 8)
+                                  contentType: "application/json", key: apiKey, correctionTimeout: timeoutSeconds)
         guard let first = try? JSONDecoder().decode(CompletionResponse.self, from: data).choices.first,
               first.finishReason == "stop", first.message.refusal == nil, let text = first.message.content else {
             throw DictationError.invalidResponse

@@ -114,7 +114,7 @@ private actor HistoryWorker {
     private var limit: Int
     private var revision = 0
     private var pending = 0
-    private var termination: (() -> Void)?
+    private var completions: [() -> Void] = []
     private var expiryTask: Task<Void, Never>?
     public var busy: Bool { pending != 0 }
 
@@ -127,10 +127,12 @@ private actor HistoryWorker {
         model.historyRecords = { [worker] in try await worker.records($0) }
         model.matchHistory = { [worker] in try await worker.matchingIDs($0, query: $1) }
         model.onDeleteHistory = { [weak self] id in
+            self?.model.cancelHistoryLearning(id)
             self?.retries[id]?.cancel()
             self?.enqueue(.remove(id))
         }
         model.onClearHistory = { [weak self] in
+            self?.model.cancelHistoryLearning(nil)
             self?.retries.values.forEach { $0.cancel() }
             self?.enqueue(.clear)
         }
@@ -141,7 +143,7 @@ private actor HistoryWorker {
     }
 
     public func flush(_ completion: @escaping () -> Void) {
-        if busy { termination = completion } else { completion() }
+        if busy { completions.append(completion) } else { completion() }
     }
 
     private func browse(_ value: HistoryQuery?) {
@@ -188,8 +190,9 @@ private actor HistoryWorker {
                 if pending == 0 {
                     model.loadingHistory = false
                     last = nil
-                    termination?()
-                    termination = nil
+                    let waiting = completions
+                    completions.removeAll()
+                    waiting.forEach { $0() }
                 }
             }
             do {

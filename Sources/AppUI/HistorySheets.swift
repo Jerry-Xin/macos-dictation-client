@@ -41,6 +41,7 @@ private func vocabularySummary(total: Int, used: Int, note: String?, language l:
 struct HistoryDetails: View {
     let id: UUID
     @State private var combinedOriginal: String?
+    @State private var confirmingLearning = false
     @ObservedObject var model: PreferencesModel
     @ObservedObject var player: HistoryPlayer
     @Environment(\.dismiss) private var dismiss
@@ -118,10 +119,31 @@ struct HistoryDetails: View {
                 block(l.text("最终使用", "Final text") + " · " + action + suffix,
                       l.text("与原始识别相同", "Unchanged"), copy: false)
             }
-            if let route = value.learning {
+            if model.learningIDs.contains(entry.id) {
+                HStack { ProgressView().controlSize(.small); Text(l.text("正在学习纠正…", "Learning correction…")) }
+            } else if let route = value.learning {
                 field(l.text("词典学习", "Learning"), learningTitle(route))
             }
             if let model = value.correctionModel { field(l.text("纠错模型", "Correction model"), model) }
+            if entry.correctionPair(combined: combinedOriginal) != nil,
+               model.settings.learnDictionaryCorrections, model.settings.saveFinalText,
+               model.settings.historyRetention != .disabled {
+                Button(l.text("重新学习纠正", "Retry dictionary learning")) { confirmingLearning = true }
+                    .buttonStyle(HTButtonStyle())
+                    .disabled(model.learningIDs.contains(entry.id))
+                    .alert(l.text("重新学习纠正？", "Retry dictionary learning?"), isPresented: $confirmingLearning) {
+                        Button(l.text("取消", "Cancel"), role: .cancel) {}
+                        Button(l.text("重新学习", "Retry")) { model.onRelearn(entry.id) }
+                    } message: {
+                        if let provider = model.settings.correction.engine.provider {
+                            Text(l.text("使用 \(provider.title) 的 \(model.settings.correction.model) 对比原稿和终稿片段（各最多 512 字）。可能产生费用，不会发送录音或写回输入框。",
+                                        "Compare original and final excerpts (up to 512 characters each) with \(model.settings.correction.model) from \(provider.title). API charges may apply. No audio or text insertion."))
+                        } else {
+                            Text(l.text("仅在这台 Mac 上对比原稿和终稿，不会写回输入框。",
+                                        "Compare both drafts on this Mac without inserting any text."))
+                        }
+                    }
+            }
         } else {
             Text(l.text("未确认最终内容", "Final text not confirmed")).foregroundStyle(HTTheme.muted)
         }
@@ -129,10 +151,15 @@ struct HistoryDetails: View {
 
     private func learningTitle(_ route: String) -> String {
         switch route {
+        case "addedFallback": return l.text("云端请求失败，本地已添加词条", "Cloud request failed. Added on this Mac.")
         case "added": return l.text("已添加词条", "Added to dictionary")
         case "undone": return l.text("已撤销", "Undone")
         case "off": return l.text("未开启", "Off")
         case "unchanged": return l.text("无修改", "No edits")
+        case "requestFailed": return l.text("云端请求失败，本地未识别出词条", "Cloud request failed. No local match.")
+        case "missingKey": return l.text("缺少密钥，本地未识别出词条", "Missing API key. No local match.")
+        case "duplicate": return l.text("词典中已有此词", "Already in dictionary")
+        case "full": return l.text("词典已满", "Dictionary full")
         case "model": return l.text("未新增词条", "No new term")
         default: return l.text("本地处理，未新增词条", "Processed locally, no new term")
         }
