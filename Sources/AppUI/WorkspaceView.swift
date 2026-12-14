@@ -229,9 +229,24 @@ struct HomeActivity: Equatable {
     }
 }
 
+struct HomeAction {
+    let mode: DictationMode
+    let icon: String
+    let subtitle: String
+
+    static func rows(in l: InterfaceLanguage) -> [Self] {
+        [
+            Self(mode: .dictate, icon: "waveform", subtitle: l.text("把口述整理成清晰文字", "Turn your thoughts into polished text")),
+            Self(mode: .translate, icon: "globe", subtitle: l.text("说出想法，直接得到译文", "Speak in one language, write in another")),
+            Self(mode: .ask, icon: "bubble.left", subtitle: l.text("用语音提问、构思和编辑", "Ask, brainstorm, and edit with your voice")),
+            Self(mode: .verbatim, icon: "text.quote", subtitle: l.text("保留口述原貌", "Keep the words as spoken")),
+            Self(mode: .rewrite, icon: "pencil", subtitle: l.text("按口述指令修改选中的文字", "Revise selected text by voice")),
+        ]
+    }
+}
+
 @MainActor private struct HomePage: View {
     @ObservedObject var model: PreferencesModel
-    @State private var expanded = false
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
 
     var body: some View {
@@ -254,19 +269,12 @@ struct HomeActivity: Equatable {
                     .buttonStyle(.plain)
                 }
                 VStack(spacing: 0) {
-                    action(.dictate, "waveform", l.text("把口述整理成清晰文字", "Turn your thoughts into polished text"))
-                    Divider().padding(.leading, 67)
-                    action(.translate, "globe", l.text("说出想法，直接得到译文", "Speak in one language, write in another"))
-                    Divider().padding(.leading, 67)
-                    action(.ask, "bubble.left", l.text("用语音提问、构思和编辑", "Ask, brainstorm, and edit with your voice"))
+                    ForEach(HomeAction.rows(in: l), id: \.mode) { row in
+                        if row.mode != .dictate { Divider().padding(.leading, 67) }
+                        action(row.mode, row.icon, row.subtitle)
+                    }
                 }
                 .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(HTTheme.line).allowsHitTesting(false) }
-                DisclosureGroup(l.text("更多功能", "More tools"), isExpanded: $expanded) {
-                    action(.verbatim, "text.quote", l.text("保留口述原貌", "Keep the words as spoken"))
-                    action(.rewrite, "pencil", l.text("按口述指令修改选中的文字", "Revise selected text by voice"))
-                }
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(HTTheme.muted)
 
                 if let data = HomeActivity(history: model.history, retention: model.settings.historyRetention) {
                     statistics(data)

@@ -76,6 +76,18 @@ final class WorkspaceRedesignTests: XCTestCase {
         XCTAssertEqual(try DictionaryCSV.decode(DictionaryCSV.encode(settings.vocabulary)), settings.vocabulary)
     }
 
+    func testHT14AHomeShowsEveryModeOnceInShortcutOrder() {
+        let expected: [DictationMode] = [.dictate, .translate, .ask, .verbatim, .rewrite]
+        for language in [InterfaceLanguage.chinese, .english] {
+            let rows = HomeAction.rows(in: language)
+            XCTAssertEqual(rows.map(\.mode), expected)
+            XCTAssertEqual(Set(rows.map(\.mode)), Set(DictationMode.allCases))
+            XCTAssertEqual(rows.compactMap { DictationSettings.defaultShortcuts[$0.mode]?.first?.label },
+                           ["Fn", "Fn + Left Shift", "Fn + Space", "Fn + V", "Fn + R"])
+            XCTAssertTrue(rows.allSatisfy { !$0.icon.isEmpty && !$0.subtitle.isEmpty })
+        }
+    }
+
     func testHT14BNavigationAndLocalizedSettingsCoverAllSectionsOnce() {
         XCTAssertEqual(WorkspacePage.mainPages, [.home, .history, .dictionary])
         XCTAssertEqual(WorkspacePage.settingsPages, [.general, .shortcuts, .languages, .audio,
