@@ -14,7 +14,7 @@ public enum CorrectionEngine: String, CaseIterable, Codable, Sendable {
     public var defaultModel: String {
         switch self {
         case .local: ""
-        case .google: "gemini-3.5-flash-lite"
+        case .google: GoogleFlashModel.flash38.modelID
         case .openAI: "gpt-6-luna"
         }
     }
@@ -25,7 +25,23 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
     private var googleModel = CorrectionEngine.google.defaultModel
     private var openAIModel = CorrectionEngine.openAI.defaultModel
 
+    private var modelDefaultsRevision = 2
+
     public init() {}
+
+    private enum CodingKeys: String, CodingKey { case engine, googleModel, openAIModel, modelDefaultsRevision }
+
+    public init(from decoder: any Decoder) throws {
+        self.init()
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try data.decodeIfPresent(CorrectionEngine.self, forKey: .engine) ?? .local
+        googleModel = try data.decodeIfPresent(String.self, forKey: .googleModel) ?? googleModel
+        openAIModel = try data.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
+        let revision = try data.decodeIfPresent(Int.self, forKey: .modelDefaultsRevision) ?? 1
+        if revision < 2, googleModel == "gemini-3.5-flash-lite" {
+            googleModel = CorrectionEngine.google.defaultModel
+        }
+    }
 
     public var model: String {
         get {

@@ -54,10 +54,13 @@ struct DictionaryImport {
 
     /// Called synchronously against the latest main-actor settings, with no await
     /// between checking the snapshot and publishing the result.
-    func apply(to settings: inout DictationSettings, allowPartial: Bool = false) -> Bool {
+    func apply(to settings: inout DictationSettings, allowPartial: Bool = false, now: Date = Date()) -> Bool {
         guard snapshot == settings.vocabulary, overflow == 0 || allowPartial else { return false }
         settings.vocabulary.append(contentsOf: additions)
-        for term in additions { settings.termSources[term] = WordFilter.manual.rawValue }
+        for term in additions {
+            settings.termSources[term] = WordFilter.manual.rawValue
+            settings.recordTermSave(term, at: now)
+        }
         return true
     }
 

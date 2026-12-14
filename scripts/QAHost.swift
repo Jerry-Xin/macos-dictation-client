@@ -17,11 +17,7 @@ private struct FixtureProvider: SpeechProvider {
         guard apiKey == "fixture", request.selectedText == nil else { throw DictationError.invalidRequest }
         try await Task.sleep(for: .milliseconds(800))
         if id == .google {
-            let route = SpeechRoute(provider: id, mode: request.mode, googleModel: request.googleModel, googleAskModel: request.googleAskModel)
-            request.trace.record(route.modelID)
-            if request.mode == .translate || request.mode == .rewrite {
-                request.trace.record("gemini-3.5-flash-lite", transcript: "周五下午开会")
-            }
+            request.trace.record(request.route(for: id).modelID)
         } else {
             request.trace.record(request.mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5")
         }
@@ -80,6 +76,7 @@ private struct Fixtures {
             var row = HistoryEntry(date: start, mode: mode, provider: provider, appName: "QA Editor",
                                    text: text, audioDuration: seconds, status: status, requiresSelection: mode == .rewrite)
             if let data {
+                // Simulate saved history from a pre-upgrade installation.
                 let models = provider == .openAI
                     ? [mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5"]
                     : (transcript == nil ? ["gemini-transcribe-1"] : ["gemini-transcribe-1", "gemini-3.5-flash-lite"])

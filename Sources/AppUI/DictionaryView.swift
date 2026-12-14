@@ -48,6 +48,7 @@ enum TermEditor {
     struct Removal {
         let term: String
         let origin: String?
+        let dates: TermTimestamps?
         let index: Int
 
         func restore(_ settings: inout DictationSettings) throws {
@@ -55,10 +56,12 @@ enum TermEditor {
             settings.vocabulary.removeLast()
             settings.vocabulary.insert(term, at: min(index, settings.vocabulary.count))
             settings.termSources[term] = origin
+            settings.termTimestamps[term] = dates
         }
     }
 
-    static func save(_ raw: String, replacing old: String? = nil, in settings: inout DictationSettings) throws {
+    static func save(_ raw: String, replacing old: String? = nil, in settings: inout DictationSettings,
+                     now: Date = Date()) throws {
         guard let term = DictionaryVocabulary.term(raw) else { throw Issue.invalid }
         let key = DictionaryVocabulary.matchKey(term)
         guard !settings.vocabulary.contains(where: {
@@ -75,12 +78,14 @@ enum TermEditor {
             settings.vocabulary.append(term)
             settings.termSources[term] = WordFilter.manual.rawValue
         }
+        settings.recordTermSave(term, replacing: old, at: now)
     }
 
     static func remove(_ term: String, in settings: inout DictationSettings) -> Removal? {
         guard let index = settings.vocabulary.firstIndex(of: term) else { return nil }
         settings.vocabulary.remove(at: index)
-        return Removal(term: term, origin: settings.termSources.removeValue(forKey: term), index: index)
+        return Removal(term: term, origin: settings.termSources.removeValue(forKey: term),
+                       dates: settings.termTimestamps.removeValue(forKey: term), index: index)
     }
 }
 
@@ -365,6 +370,15 @@ private struct TermCell: View {
                       onCompletion: importTerms)
     }
 
+    private func dateRow(_ label: String, _ date: Date?) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(date?.formatted(date: .numeric, time: .standard) ?? l.text("未知", "Unknown"))
+                .monospacedDigit().textSelection(.enabled)
+        }
+    }
+
     @ViewBuilder private var editor: some View {
         Text(original == nil ? l.text("添加到词典", "Add to dictionary") : l.text("编辑词条", "Edit word"))
             .font(.system(size: 21, weight: .semibold))
@@ -378,6 +392,15 @@ private struct TermCell: View {
             }
             .onChange(of: draft) { issue = nil }
             .onSubmit(save)
+        if let original {
+            let dates = model.settings.termTimestamps[original]
+            VStack(spacing: 6) {
+                dateRow(l.text("创建时间", "Created"), dates?.createdAt)
+                dateRow(l.text("最后修改时间", "Last modified"), dates?.updatedAt)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(HTTheme.muted)
+        }
         if let issue { Text(issue).foregroundStyle(.red) }
         HStack {
             if original == nil {

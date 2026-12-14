@@ -22,8 +22,8 @@ public enum GoogleDictationModel: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Ask uses its own setting. Both supported models run at low reasoning effort.
-public enum GoogleAskModel: String, Codable, CaseIterable, Sendable {
+/// Ask, translation and rewriting independently select a low-reasoning Flash model.
+public enum GoogleFlashModel: String, Codable, CaseIterable, Sendable {
     case flash38 = "gemini-3.8-flash"
     case flash36 = "gemini-3.6-flash"
 
@@ -36,29 +36,39 @@ public struct SpeechRoute: Sendable {
     public let provider: ProviderID
     public let mode: DictationMode
     public let googleModel: GoogleDictationModel
-    public let googleAskModel: GoogleAskModel
+    public let googleAskModel: GoogleFlashModel
+    public let googleTranslationModel: GoogleFlashModel
+    public let googleRewriteModel: GoogleFlashModel
     public let languageHint: String?
 
     public init(provider: ProviderID, mode: DictationMode, googleModel: GoogleDictationModel,
-                googleAskModel: GoogleAskModel = .flash38, languageHint: String? = nil) {
+                googleAskModel: GoogleFlashModel = .flash38, googleTranslationModel: GoogleFlashModel = .flash38,
+                googleRewriteModel: GoogleFlashModel = .flash38, languageHint: String? = nil) {
         self.provider = provider
         self.mode = mode
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
+        self.googleTranslationModel = googleTranslationModel
+        self.googleRewriteModel = googleRewriteModel
         self.languageHint = languageHint
     }
 
     public var usesGoogleTranscribe: Bool {
-        provider == .google && mode != .ask && (mode != .dictate || googleModel == .transcribe)
+        provider == .google && (mode == .verbatim || (mode == .dictate && googleModel == .transcribe))
     }
     public var modelID: String {
         if provider == .openAI { return mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5" }
-        if mode == .ask { return googleAskModel.modelID }
-        return usesGoogleTranscribe ? GoogleDictationModel.transcribe.modelID : googleModel.modelID
+        switch mode {
+        case .ask: return googleAskModel.modelID
+        case .translate: return googleTranslationModel.modelID
+        case .rewrite: return googleRewriteModel.modelID
+        case .dictate: return googleModel.modelID
+        case .verbatim: return GoogleDictationModel.transcribe.modelID
+        }
     }
     public var thinkingLevel: String? {
         guard provider == .google, !usesGoogleTranscribe else { return nil }
-        return mode == .ask ? "low" : googleModel.thinkingLevel
+        return mode == .dictate ? googleModel.thinkingLevel : "low"
     }
 
     public func terms(_ source: [String]) -> [String] { selection(source).words }

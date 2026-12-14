@@ -22,7 +22,7 @@ final class CorrectionLearnerTests: XCTestCase {
         XCTAssertEqual(prefs.correction.engine, .local)
         prefs.followsProvider = true
         prefs.provider = .google
-        XCTAssertEqual(prefs.correction.model, "gemini-3.5-flash-lite")
+        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
         prefs.correction.model = "demo-model"
         prefs.provider = .openAI
         XCTAssertEqual(prefs.correction.model, "gpt-6-luna")
@@ -33,7 +33,7 @@ final class CorrectionLearnerTests: XCTestCase {
         prefs.provider = .google
         XCTAssertEqual(prefs.correction.model, "demo-model")
         prefs.correction.model = prefs.correction.engine.defaultModel
-        XCTAssertEqual(prefs.correction.model, "gemini-3.5-flash-lite")
+        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
         XCTAssertEqual(prefs.provider, .google)
         XCTAssertEqual(prefs.vocabulary, ["NEXO"])
     }
@@ -42,7 +42,7 @@ final class CorrectionLearnerTests: XCTestCase {
         var prefs = DictationSettings()
         prefs.followsProvider = true
         XCTAssertEqual(prefs.correction.engine.provider, .google)
-        XCTAssertEqual(prefs.correction.model, "gemini-3.5-flash-lite")
+        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
         prefs.provider = .openAI
         XCTAssertEqual(prefs.correction.engine.provider, .openAI)
         XCTAssertEqual(prefs.correction.model, "gpt-6-luna")
@@ -51,7 +51,7 @@ final class CorrectionLearnerTests: XCTestCase {
         XCTAssertNil(prefs.correction.engine.provider)
         XCTAssertEqual(prefs.correction.model, "")
         prefs.followsProvider = true
-        XCTAssertEqual(prefs.correction.model, "gemini-3.5-flash-lite")
+        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
         var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(prefs)) as? [String: Any])
         saved["provider"] = "openai"
         let restored = try JSONDecoder().decode(DictationSettings.self, from: JSONSerialization.data(withJSONObject:saved))
@@ -69,7 +69,7 @@ final class CorrectionLearnerTests: XCTestCase {
             settings.model = model
             XCTAssertEqual(settings.model, "")
         }
-        settings.model = " gemini-3.5-flash-lite "
+        settings.model = " gemini-3.8-flash "
         XCTAssertTrue(settings.isValid)
     }
 

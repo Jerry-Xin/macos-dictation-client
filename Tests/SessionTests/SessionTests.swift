@@ -243,6 +243,40 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(target.deliveries.isEmpty)
     }
 
+    @MainActor func testDirectTranslationAndRewriteKeepTheirOwnStartSnapshot() async {
+        for mode in [DictationMode.translate, .rewrite] {
+            let target = TargetDouble()
+            target.anchor = FocusAnchor(appName: "Editor", bundleIdentifier: "fixture",
+                                        isEditable: true, selectedText: "original selection")
+            let session = makeSession(RecorderDouble(), target, ProviderDouble { request in
+                XCTAssertEqual(request.mode, mode)
+                XCTAssertEqual(request.selectedText, mode == .rewrite ? "original selection" : nil)
+                XCTAssertEqual(request.targetLanguage, "French")
+                XCTAssertEqual(request.route(for: .google).modelID, "gemini-3.6-flash")
+                request.trace.record(request.route(for: .google).modelID)
+                return "Bonjour"
+            })
+            let archive = ArchiveProbe()
+            session.onArchive = archive.receive
+            var settings = DictationSettings()
+            settings.autoPaste = false
+            settings.mode = mode
+            settings.googleModel = .transcribe
+            settings.targetLanguage = "French"
+            if mode == .translate { settings.googleTranslationModel = .flash36 }
+            else { settings.googleRewriteModel = .flash36 }
+            session.toggle(settings: settings)
+            settings.googleTranslationModel = .flash38
+            settings.googleRewriteModel = .flash38
+            settings.targetLanguage = "German"
+            session.toggle(settings: settings)
+            await waitUntil { session.snapshot.phase == .preview }
+            XCTAssertEqual(archive.entries.first?.original?.models, ["gemini-3.6-flash"])
+            XCTAssertEqual(archive.entries.first?.original?.thinkingLevel, "low")
+            XCTAssertTrue(target.deliveries.isEmpty)
+        }
+    }
+
     @MainActor func testAskUsesStartSnapshotAndOnlyAllowedSelection() async {
         for allowed in [true, false] {
             let target = TargetDouble()

@@ -197,7 +197,9 @@ struct RetryView: View {
         let chosen: DictationMode = verbatim ? .verbatim : entry.mode
         let settings = model.settings
         let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
-                                googleAskModel: settings.googleAskModel, languageHint: entry.attempts.first?.language)
+                                googleAskModel: settings.googleAskModel,
+                                googleTranslationModel: settings.googleTranslationModel,
+                                googleRewriteModel: settings.googleRewriteModel, languageHint: entry.attempts.first?.language)
         let planned = route.selection(settings.vocabulary)
         let name = [chosen.title(in: l), route.modelID, route.thinkingLevel].compactMap { $0 }.joined(separator: " · ")
         let count = vocabularySummary(total: settings.vocabulary.count, used: planned.words.count,

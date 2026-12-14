@@ -115,6 +115,14 @@ import SwiftUI
         }
     }
 
+    private func flashPicker(_ label: String, _ selection: Binding<GoogleFlashModel>) -> some View {
+        Picker(label, selection: selection) {
+            ForEach(GoogleFlashModel.allCases, id: \.self) { engine in
+                Text(engine.title).tag(engine)
+            }
+        }
+    }
+
     @ViewBuilder private var connection: some View {
         let configured = model.configuredProviders.contains(model.settings.provider)
         HTSettingsGroup(l.text("供应商", "Provider")) {
@@ -127,11 +135,9 @@ import SwiftUI
                         Text(engine.title).tag(engine)
                     }
                 }
-                Picker(l.text("随便问模型", "Ask by Voice"), selection: $model.settings.googleAskModel) {
-                    ForEach(GoogleAskModel.allCases, id: \.self) { engine in
-                        Text(engine.title).tag(engine)
-                    }
-                }
+                flashPicker(l.text("随便问模型", "Ask by Voice"), $model.settings.googleAskModel)
+                flashPicker(l.text("翻译模型", "Translation"), $model.settings.googleTranslationModel)
+                flashPicker(l.text("选区改写模型", "Rewrite selection"), $model.settings.googleRewriteModel)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(l.text("逐字稿固定使用 Gemini Transcribe，最多参考最近添加的 1,000 条。", "Verbatim uses Gemini Transcribe and the latest 1,000 additions."))
                     if model.settings.googleModel == .transcribe,
@@ -142,6 +148,7 @@ import SwiftUI
                 }.font(.callout).foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
             } else {
                 LabeledContent(l.text("智能听写与随便问", "Smart dictation and Ask"), value: "GPT Audio 1.5")
+                LabeledContent(l.text("翻译与选区改写", "Translation and rewrite"), value: "GPT Audio 1.5")
                 LabeledContent(l.text("逐字转写", "Verbatim"), value: "GPT Transcribe")
                 if model.settings.vocabulary.count > 997 {
                     Text(l.text("OpenAI 逐字稿最多参考最近 998 条，指定语言时为 997 条。", "OpenAI verbatim uses the latest 998 terms, or 997 with a language hint."))

@@ -7,7 +7,7 @@ import XCTest
 private struct ExampleNameProvider: CorrectionProvider {
     let id: ProviderID
     func identify(_ edit: CorrectionEdit, model: String, apiKey: String) async throws -> String? {
-        XCTAssertEqual(model, id == .google ? "gemini-3.5-flash-lite" : "gpt-6-luna")
+        XCTAssertEqual(model, id == .google ? "gemini-3.8-flash" : "gpt-6-luna")
         XCTAssertEqual(apiKey, "mock-" + id.rawValue)
         XCTAssertEqual(edit.original, "我有一个朋友，他的名字叫洛溪林。落西临。")
         XCTAssertEqual(edit.edited, "我有一个朋友，他的名字叫骆熙琳。")

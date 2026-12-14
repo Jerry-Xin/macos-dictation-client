@@ -85,11 +85,18 @@ public final class RequestTrace: @unchecked Sendable {
 public struct ProviderRequest: Sendable {
     public let trace = RequestTrace()
     public let googleModel: GoogleDictationModel
-    public let googleAskModel: GoogleAskModel
+    public let googleAskModel: GoogleFlashModel
 
-    public func terms(for provider: ProviderID) -> [String] {
-        SpeechRoute(provider: provider, mode: mode, googleModel: googleModel, googleAskModel: googleAskModel, languageHint: languageHint).terms(vocabulary)
+    public let googleTranslationModel: GoogleFlashModel
+    public let googleRewriteModel: GoogleFlashModel
+
+    public func route(for provider: ProviderID) -> SpeechRoute {
+        SpeechRoute(provider: provider, mode: mode, googleModel: googleModel, googleAskModel: googleAskModel,
+                    googleTranslationModel: googleTranslationModel, googleRewriteModel: googleRewriteModel,
+                    languageHint: languageHint)
     }
+
+    public func terms(for provider: ProviderID) -> [String] { route(for: provider).terms(vocabulary) }
     public let audio: AudioRecording
     public let mode: DictationMode
     public let vocabulary: [String]
@@ -103,10 +110,13 @@ public struct ProviderRequest: Sendable {
         audio: AudioRecording, mode: DictationMode, vocabulary: [String] = [],
         targetLanguage: String = "English", selectedText: String? = nil, style: String? = nil,
         languageHint: String? = nil, writingVariant: String? = nil,
-        googleModel: GoogleDictationModel = .flash38, googleAskModel: GoogleAskModel = .flash38
+        googleModel: GoogleDictationModel = .flash38, googleAskModel: GoogleFlashModel = .flash38,
+        googleTranslationModel: GoogleFlashModel = .flash38, googleRewriteModel: GoogleFlashModel = .flash38
     ) {
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
+        self.googleTranslationModel = googleTranslationModel
+        self.googleRewriteModel = googleRewriteModel
         self.audio = audio
         self.mode = mode
         self.vocabulary = vocabulary

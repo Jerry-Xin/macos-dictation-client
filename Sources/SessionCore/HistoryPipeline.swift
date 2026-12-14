@@ -69,7 +69,7 @@ public enum HistoryPipeline {
         var attempt = HistoryAttempt(provider: provider, mode: request.mode, language: request.languageHint,
                               target: request.targetLanguage, models: request.trace.models, text: clean,
                               transcript: request.trace.transcript, error: message, status: status)
-        let route = SpeechRoute(provider: provider, mode: request.mode, googleModel: request.googleModel, googleAskModel: request.googleAskModel, languageHint: request.languageHint)
+        let route = request.route(for: provider)
         attempt.vocabularyTotal = request.vocabulary.count
         if attempt.models.isEmpty {
             attempt.vocabularySent = 0
@@ -91,7 +91,8 @@ public enum HistoryPipeline {
         return ProviderRequest(audio: try SpeechAudio.inspect(wav),
             mode: mode, vocabulary: settings.vocabulary, targetLanguage: entry.attempts.first?.target ?? "",
             selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
-            writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel)
+            writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
+            googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel)
     }
 }
 

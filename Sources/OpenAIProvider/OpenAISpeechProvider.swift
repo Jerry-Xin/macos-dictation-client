@@ -28,7 +28,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
         }
 
         let vocabulary = request.terms(for: id)
-        let model = SpeechRoute(provider: id, mode: request.mode, googleModel: request.googleModel).modelID
+        let model = request.route(for: id).modelID
         if request.mode == .verbatim {
             request.trace.record(model)
             return try await transcribe(

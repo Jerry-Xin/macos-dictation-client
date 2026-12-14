@@ -24,7 +24,6 @@ import SwiftUI
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let storage = LocalSettings()
     private lazy var history = HistoryController(model: preferences)
-    private var learnedSource: String?
     private var learnedIDs = [UUID]()
     private var lastSettingsPage: WorkspacePage = .general
     private let recorder = MacAudioRecorder()
@@ -34,7 +33,7 @@ import SwiftUI
     private let dictionaryLogger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
     private let learner = CorrectionLearner(providers: [GoogleSpeechProvider(), OpenAISpeechProvider()])
     private var learningTasks: [UUID: Task<Void, Never>] = [:]
-    private var learnedChange: VocabularyChange?
+    private var learnedChange: LearnedTermChange?
     private var learnedTerm: String? { learnedChange?.term }
     private var dismissLearnedTermTask: Task<Void, Never>?
     private var hotkeyStarted = false
@@ -259,20 +258,15 @@ import SwiftUI
     }
 
     private func addLearnedTerm(_ term: String, id: String, ids: [UUID]) -> Bool {
-        var vocabulary = preferences.settings.vocabulary
-        guard let change = VocabularyChange.apply(term, to: &vocabulary) else {
+        var settings = preferences.settings
+        guard let change = LearnedTermChange.apply(term, to: &settings) else {
             dictionaryLogger.notice("correction skipped: duplicate or full anchor=\(id, privacy: .public)")
             return false
         }
-        var settings = preferences.settings
-        let oldSource = change.previous.flatMap { settings.termSources.removeValue(forKey: $0) }
-        settings.termSources[term] = "auto"
-        settings.vocabulary = vocabulary
         preferences.settings = settings
-        dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(vocabulary.count, privacy: .public) replaced=\(change.previous != nil, privacy: .public)")
+        dictionaryLogger.notice("correction added anchor=\(id, privacy: .public) count=\(settings.vocabulary.count, privacy: .public) replaced=\(change.previous != nil, privacy: .public)")
         guard coordinator.snapshot.phase == .idle else { return true }
         dismissLearnedTerm()
-        learnedSource = oldSource
         learnedIDs = ids
         learnedChange = change
         showPanel(coordinator.snapshot)
@@ -287,9 +281,7 @@ import SwiftUI
         guard let change = learnedChange, change.term == term else { return }
         dismissLearnedTerm()
         var settings = preferences.settings
-        change.undo(in: &settings.vocabulary)
-        settings.termSources.removeValue(forKey: term)
-        if let previous = change.previous { settings.termSources[previous] = learnedSource }
+        guard change.undo(in: &settings) else { return }
         preferences.settings = settings
         if settings.savesSubmission { history.enqueue(.learning(learnedIDs, "undone", nil)) }
         dictionaryLogger.notice("learned correction undone")

@@ -276,7 +276,8 @@ import OSLog
             targetLanguage: settings.targetLanguage, selectedText: session.selectedText,
             style: style.isEmpty ? nil : style,
             languageHint: settings.languageHint, writingVariant: settings.writingVariant,
-            googleModel: settings.googleModel, googleAskModel: settings.googleAskModel
+            googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
+            googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel
         )
         snapshot = SessionSnapshot(phase: .processing, message: language.text("\(settings.provider.title) 正在处理…", "\(settings.provider.title) is processing…"))
         task = Task { [weak self] in

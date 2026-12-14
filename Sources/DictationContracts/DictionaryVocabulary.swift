@@ -46,3 +46,52 @@ public struct VocabularyChange: Sendable {
         else { terms.remove(at: index) }
     }
 }
+
+public struct TermTimestamps: Codable, Equatable, Sendable {
+    public let createdAt: Date?
+    public let updatedAt: Date
+}
+
+extension DictationSettings {
+    /// Called only after a validated insertion or rename. A legacy rename has no known creation date.
+    public mutating func recordTermSave(_ term: String, replacing old: String? = nil, at now: Date) {
+        guard old != term else { return }
+        let createdAt: Date?
+        if let old { createdAt = termTimestamps.removeValue(forKey: old)?.createdAt }
+        else { createdAt = now }
+        termTimestamps[term] = TermTimestamps(createdAt: createdAt, updatedAt: now)
+    }
+}
+
+public struct LearnedTermChange: Sendable {
+    private let change: VocabularyChange
+    private let previousSource: String?
+    private let previousDates: TermTimestamps?
+    private let savedAt: Date
+
+    public var term: String { change.term }
+    public var previous: String? { change.previous }
+
+    public static func apply(_ candidate: String, to settings: inout DictationSettings, now: Date = Date()) -> Self? {
+        guard let change = VocabularyChange.apply(candidate, to: &settings.vocabulary) else { return nil }
+        let source = change.previous.flatMap { settings.termSources.removeValue(forKey: $0) }
+        let dates = change.previous.flatMap { settings.termTimestamps[$0] }
+        settings.termSources[change.term] = "auto"
+        settings.recordTermSave(change.term, replacing: change.previous, at: now)
+        return Self(change: change, previousSource: source, previousDates: dates, savedAt: now)
+    }
+
+    public func undo(in settings: inout DictationSettings) -> Bool {
+        // An edit or re-add while the toast is visible supersedes this undo.
+        guard settings.termSources[term] == "auto", settings.termTimestamps[term]?.updatedAt == savedAt,
+              settings.vocabulary.contains(term) else { return false }
+        change.undo(in: &settings.vocabulary)
+        settings.termSources[term] = nil
+        settings.termTimestamps[term] = nil
+        if let previous {
+            settings.termSources[previous] = previousSource
+            settings.termTimestamps[previous] = previousDates
+        }
+        return true
+    }
+}
