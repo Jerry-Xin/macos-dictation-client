@@ -36,7 +36,7 @@ import SwiftUI
                             }
                         }
                     } else {
-                        LabeledContent(l.text("词典学习模型", "Dictionary model"), value: "GPT-6 Luna")
+                        LabeledContent(l.text("词典学习模型", "Dictionary model"), value: provider == .qwen ? "Qwen3.8 Flash" : "GPT-6 Luna")
                     }
                     if !model.configuredProviders.contains(provider) {
                         Button(l.text("前往模型服务配置密钥", "Add a key in Providers")) {

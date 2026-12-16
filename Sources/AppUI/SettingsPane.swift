@@ -247,6 +247,17 @@ import SwiftUI
             if !model.accessibilityAllowed {
                 Text(l.text("允许 HeyType 使用辅助功能，才能使用全局快捷键并写回其他应用。", "Allow HeyType in Accessibility to use global shortcuts and insert text in other apps."))
                     .font(.callout).foregroundStyle(.secondary)
+                if model.accessibilityPermission == .requestAndOpenSettings {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(l.text("列表里找不到 HeyType？把当前应用从访达拖入辅助功能列表。",
+                                    "If HeyType is missing, drag this app from Finder into the Accessibility list."))
+                            .font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(l.text("在访达中显示", "Show in Finder")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                        }.fixedSize()
+                    }
+                }
             } else {
                 DisclosureGroup(l.text("高级", "Advanced")) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -349,7 +360,7 @@ import SwiftUI
             switch step {
             case .allowed: Label(l.text("已授权", "Allowed"), systemImage: "checkmark.circle")
             case .request: Button(l.text("开启权限", "Grant Access"), action: action)
-            case .openSettings: Button(l.text("打开系统设置", "Open System Settings"), action: action)
+            case .openSettings, .requestAndOpenSettings: Button(l.text("打开系统设置", "Open System Settings"), action: action)
             }
         }
     }

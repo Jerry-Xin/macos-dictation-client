@@ -11,15 +11,16 @@ let package = Package(
         .target(name: "MacIntegration", dependencies: ["DictationContracts"]),
         .target(name: "GoogleProvider", dependencies: ["DictationContracts"]),
         .target(name: "OpenAIProvider", dependencies: ["DictationContracts"]),
+        .target(name: "QwenProvider", dependencies: ["DictationContracts"]),
         .target(name: "SessionCore", dependencies: ["DictationContracts"]),
         .target(name: "LocalData", dependencies: ["DictationContracts"]),
         .target(name: "AppUI", dependencies: ["DictationContracts", "MacIntegration", "SessionCore", "LocalData"]),
         .executableTarget(name: "DictationApp", dependencies: [
             "DictationContracts", "AudioCapture", "MacIntegration", "GoogleProvider",
-            "OpenAIProvider", "SessionCore", "LocalData", "AppUI",
+            "OpenAIProvider", "QwenProvider", "SessionCore", "LocalData", "AppUI",
         ]),
         .testTarget(name: "SessionTests", dependencies: ["DictationContracts", "AudioCapture", "SessionCore", "LocalData", "AppUI"]),
-        .testTarget(name: "ProviderTests", dependencies: ["DictationContracts", "GoogleProvider", "OpenAIProvider", "SessionCore"]),
+        .testTarget(name: "ProviderTests", dependencies: ["DictationContracts", "GoogleProvider", "OpenAIProvider", "QwenProvider", "SessionCore"]),
         .testTarget(name: "MacIntegrationTests", dependencies: ["DictationContracts", "MacIntegration", "SessionCore"]),
     ]
 )

@@ -234,7 +234,8 @@ struct RetryView: View {
         let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
                                 googleAskModel: settings.googleAskModel,
                                 googleTranslationModel: settings.googleTranslationModel,
-                                googleRewriteModel: settings.googleRewriteModel, languageHint: entry.attempts.first?.language)
+                                googleRewriteModel: settings.googleRewriteModel, languageHint: entry.attempts.first?.language,
+                                qwenEndpoint: settings.qwenEndpoint)
         let planned = route.selection(settings.vocabulary)
         let name = [chosen.title(in: l), route.displayName].joined(separator: " · ")
         let count = vocabularySummary(total: settings.vocabulary.count, used: planned.words.count,

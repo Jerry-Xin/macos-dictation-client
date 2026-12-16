@@ -177,3 +177,33 @@ final class SpeechRouteTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(HistoryAttempt.self, from: JSONEncoder().encode(attempt)), attempt)
     }
 }
+
+extension SpeechRouteTests {
+    func testQwenURLValidationAndPersistence() throws {
+        var settings = try JSONDecoder().decode(DictationSettings.self, from: Data(#"{"provider":"google"}"#.utf8))
+        XCTAssertNil(settings.qwenEndpoint)
+        let url = "https://llm-demo.cn-beijing.maas.aliyuncs.com"
+        for bad in [QwenEndpoint.template, "", url + ".evil", url + "?key=value", url + "/other",
+                    url + "@example.org", url + ":444", url + "#suffix", "https://sk-secret.cn-beijing.maas.aliyuncs.com",
+                    "http://llm-demo.cn-beijing.maas.aliyuncs.com", "https://user@ws-demo.us-east-1.maas.aliyuncs.com"] {
+            XCTAssertNil(QwenEndpoint(bad))
+        }
+        for path in ["", "/", "/compatible-mode/v1", "/api/v1/", QwenEndpoint.chatPath, QwenEndpoint.asrPath] {
+            XCTAssertEqual(QwenEndpoint(url + path)?.baseURL, url)
+        }
+        settings.followsProvider = true
+        settings.provider = .qwen
+        settings.qwenBaseURL = url
+        let saved = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(saved.qwenEndpoint?.baseURL, url)
+        XCTAssertEqual(saved.correction.engine.provider, .qwen)
+        XCTAssertEqual(saved.correction.model, "qwen3.8-flash")
+    }
+
+    func testQwenHotwordLimits() {
+        let route = SpeechRoute(provider: .qwen, mode: .verbatim, googleModel: .flash38)
+        let terms = (0...2000).map { "Term\($0)" }
+        XCTAssertEqual(route.terms(terms), Array(terms.suffix(2000)))
+        XCTAssertEqual(route.terms(["a b c d e f g h", "a b", String(repeating: "汉", count: 16)]), ["a b"])
+    }
+}

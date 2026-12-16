@@ -1,13 +1,14 @@
 import Foundation
 
 public enum CorrectionEngine: String, CaseIterable, Codable, Sendable {
-    case local, google, openAI
+    case local, google, openAI, qwen
 
     public var provider: ProviderID? {
         switch self {
         case .local: nil
         case .google: .google
         case .openAI: .openAI
+        case .qwen: .qwen
         }
     }
 
@@ -15,7 +16,7 @@ public enum CorrectionEngine: String, CaseIterable, Codable, Sendable {
         switch self {
         case .local: []
         case .google: GoogleFlashModel.allCases.map(\.modelID)
-        case .openAI: [defaultModel]
+        case .openAI, .qwen: [defaultModel]
         }
     }
 
@@ -24,6 +25,7 @@ public enum CorrectionEngine: String, CaseIterable, Codable, Sendable {
         case .local: ""
         case .google: GoogleFlashModel.flash38.modelID
         case .openAI: "gpt-6-luna"
+        case .qwen: "qwen3.8-flash"
         }
     }
 }
@@ -70,6 +72,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
             case .local: ""
             case .google: googleModel
             case .openAI: openAIModel
+            case .qwen: engine.defaultModel
             }
         }
         set {
@@ -79,6 +82,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
             case .local: break
             case .google: googleModel = safe
             case .openAI: openAIModel = safe
+            case .qwen: break
             }
         }
     }

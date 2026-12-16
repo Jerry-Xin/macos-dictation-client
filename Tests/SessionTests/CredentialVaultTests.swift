@@ -60,17 +60,21 @@ final class CredentialVaultTests: XCTestCase {
         XCTAssertEqual(try vault.load(.google), maximum)
     }
 
-    @MainActor func testSettingsPersistBothProvidersIndependentlyOutsideDefaults() throws {
+    @MainActor func testSettingsPersistProvidersIndependentlyOutsideDefaults() throws {
         let domain = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
         let store = LocalSettings(defaults: defaults, credentialsDirectory: directory, device: device)
         try store.saveKey("  \(fixture)\n", for: .google)
         try store.saveKey("other-fixture", for: .openAI)
+        try store.saveKey("qwen-fixture", for: .qwen)
         XCTAssertTrue(defaults.persistentDomain(forName: domain)?.isEmpty ?? true)
         let reopened = LocalSettings(defaults: defaults, credentialsDirectory: directory, device: device)
         XCTAssertEqual(try reopened.loadKey(.google), fixture)
         XCTAssertEqual(try reopened.loadKey(.openAI), "other-fixture")
+        XCTAssertEqual(try reopened.loadKey(.qwen), "qwen-fixture")
+        try reopened.removeKey(.qwen)
+        XCTAssertNil(try store.loadKey(.qwen))
         try reopened.removeKey(.google)
         try reopened.removeKey(.google)
         XCTAssertFalse(store.hasKey(.google))

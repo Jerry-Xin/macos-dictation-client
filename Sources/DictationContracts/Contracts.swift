@@ -3,6 +3,7 @@ import Foundation
 public enum ProviderID: String, CaseIterable, Codable, Identifiable, Sendable {
     case google
     case openAI = "openai"
+    case qwen
 
     public var id: Self { self }
 
@@ -10,6 +11,7 @@ public enum ProviderID: String, CaseIterable, Codable, Identifiable, Sendable {
         switch self {
         case .google: "Google"
         case .openAI: "OpenAI"
+        case .qwen: "Qwen"
         }
     }
 }
@@ -84,6 +86,7 @@ public final class RequestTrace: @unchecked Sendable {
 
 public struct ProviderRequest: Sendable {
     public let trace = RequestTrace()
+    public let qwenEndpoint: QwenEndpoint?
     public let googleModel: GoogleDictationModel
     public let googleAskModel: GoogleFlashModel
     public let googlePolishModel: GoogleFlashModel
@@ -93,7 +96,7 @@ public struct ProviderRequest: Sendable {
     public func route(for provider: ProviderID) -> SpeechRoute {
         SpeechRoute(provider: provider, mode: mode, googleModel: googleModel, googleAskModel: googleAskModel,
                     googleTranslationModel: googleTranslationModel, googleRewriteModel: googleRewriteModel,
-                    languageHint: languageHint)
+                    languageHint: languageHint, qwenEndpoint: qwenEndpoint)
     }
 
     public func terms(for provider: ProviderID) -> [String] { route(for: provider).terms(vocabulary) }
@@ -112,8 +115,9 @@ public struct ProviderRequest: Sendable {
         languageHint: String? = nil, writingVariant: String? = nil,
         googleModel: GoogleDictationModel = .flash38, googleAskModel: GoogleFlashModel = .flash38,
         googleTranslationModel: GoogleFlashModel = .flash38, googleRewriteModel: GoogleFlashModel = .flash38,
-        googlePolishModel: GoogleFlashModel = .flash38
+        googlePolishModel: GoogleFlashModel = .flash38, qwenEndpoint: QwenEndpoint? = nil
     ) {
+        self.qwenEndpoint = qwenEndpoint
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
         self.googlePolishModel = googlePolishModel

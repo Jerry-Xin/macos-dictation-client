@@ -6,7 +6,7 @@
 
 HeyType is a menu bar app for Apple silicon Macs. Put the cursor in a text field, tap **Fn**, speak, then tap **Fn** again. HeyType turns your recording into text and tries to insert it at the original cursor. You can also translate speech, rewrite a selection, or ask a question without leaving the app you’re working in.
 
-HeyType connects directly to Google Gemini or OpenAI using your own API key. Speech processing requires an internet connection and may incur API charges. There’s no HeyType server to deploy.
+HeyType connects directly to Google Gemini, OpenAI, or Qwen using your own API key. Speech processing requires an internet connection and may incur API charges. There’s no HeyType server to deploy.
 
 [Build and launch](#build-and-launch) · [First dictation](#first-dictation) · [Shortcuts](#shortcuts) · [Models](#models) · [Privacy and storage](#privacy-and-storage) · [Development](#development)
 
@@ -60,7 +60,7 @@ Use `--prepare-only` to stop before submission. Use `--notarize` to submit that 
 ## First dictation
 
 1. Click the waveform icon in the menu bar and choose **Settings…**. If the interface opens in Chinese, choose **设置 → 语言 → 界面语言 → English**.
-2. In **Providers**, select **Google** or **OpenAI**. Paste that provider’s API key with **⌘V** and press **Return** or click **Save**. **Encrypted** means the key is stored on this Mac. HeyType checks the key with the provider when you make a request.
+2. In **Providers**, select **Google**, **OpenAI**, or **Qwen**. Paste that provider’s API key with **⌘V** and press **Return** or click **Save**. **Encrypted** means the key is stored on this Mac. HeyType checks the key with the provider when you make a request.
 3. In **Audio**, grant microphone access. In **General**, grant Accessibility access for global shortcuts and text insertion. If macOS still needs your approval, click **Open System Settings** and enable HeyType.
 4. Open a blank TextEdit document, click where the text should go, and tap **Fn**. Say a sentence and tap **Fn** again. Keep the cursor in the same field while HeyType processes the recording.
 
@@ -82,15 +82,19 @@ Change bindings in **Settings → Shortcuts** or start a recording from **Home**
 
 Switch providers in **Settings → Providers**. The model list and key status follow your selection. Google lets you choose models independently for dictation, translation, rewriting, and questions.
 
-| Task | Google default | Other Google options | OpenAI |
-|---|---|---|---|
-| Smart dictation | Gemini 3.8 Flash | Gemini 3.6 Flash, Transcribe 1 SMART | GPT Audio 1.5 |
-| Ask by Voice | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 |
-| Rewrite Selection | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 |
-| Translation | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT Audio 1.5 |
-| Style polishing for Transcribe SMART | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | — |
-| Verbatim | Gemini Transcribe 1 VERBATIM | — | GPT Transcribe |
-| Cloud dictionary learning | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT-6 Luna |
+| Task | Google default | Other Google options | OpenAI | Qwen |
+|---|---|---|---|---|
+| Smart dictation | Gemini 3.8 Flash | Gemini 3.6 Flash, Transcribe 1 SMART | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Ask by Voice | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Rewrite Selection | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Translation | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Style polishing for Transcribe SMART | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | — | — |
+| Verbatim | Gemini Transcribe 1 VERBATIM | — | GPT Transcribe | Audio 3.1 ASR Flash (Qwen3 ASR Flash in the US) |
+| Cloud dictionary learning | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT-6 Luna | Qwen3.8 Flash |
+
+**Qwen setup** — In **Settings → Providers → Qwen**, enter the API URL and a Bailian API key from the same region, then save. Replace `{workspaceId}` including the braces in `https://{workspaceId}.cn-beijing.maas.aliyuncs.com` with your [workspace ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id). For Singapore, change `cn-beijing` to `ap-southeast-1`. For Virginia, use `us-east-1`. HeyType builds the Omni and ASR paths. New requests and history retries use the saved URL without automatic region changes.
+
+Omni reasoning is off. For long recordings that exceed an endpoint’s Base64 limit, HeyType resamples the upload copy in memory and keeps the original in history.
 
 Google handles translation, rewriting, and voice questions in one audio request each. Translation includes the target language and optional writing style. Rewriting includes the selected text. **Style polishing** appears only when you choose **Transcribe 1 SMART**. If you set a writing style or variant, HeyType sends the transcript to the polishing model in a second, text-only request.
 
@@ -108,6 +112,7 @@ The number of terms included in a request depends on the model. **History → �
 |---|---|
 | Google Transcribe, both SMART and VERBATIM | Up to the 1,000 most recently added terms |
 | OpenAI verbatim | Up to 998 terms with automatic language detection or 997 with a language hint |
+| Qwen verbatim | Up to 2,000 recent eligible hotwords in Beijing and Singapore, a short vocabulary context in Virginia |
 | Other speech models | Up to 5,000 eligible terms, subject to the request size limit |
 
 Larger dictionaries can increase latency and cost. Selection follows insertion order. Renaming a term or changing its capitalization updates its modification time without moving it to the end. Click a term to see both dates. Missing dates on older entries appear as **Unknown**. CSV exports contain only words, so newly imported entries get the import date. Older dictionaries over the limit remain exportable in full.
@@ -188,7 +193,7 @@ The build script tries SwiftPM first and falls back to the Swift compiler if nee
 | `DictationContracts` | Shared types, model routing, prompts, and provider interfaces |
 | `AudioCapture` | Microphone recording and audio preparation |
 | `MacIntegration` | Global shortcuts, focus tracking, and text insertion |
-| `GoogleProvider` and `OpenAIProvider` | Direct requests to each provider |
+| `GoogleProvider`, `OpenAIProvider`, and `QwenProvider` | Direct requests to each provider |
 | `SessionCore` | Recording lifecycle, cancellation, result delivery, and learning |
 | `LocalData` | Settings, encrypted credentials, and history |
 | `AppUI` and `DictationApp` | Windows, settings, menu bar, and app startup |

@@ -17,9 +17,9 @@ public enum SpeechAudio {
                               hasSpeech: wav.withUnsafeBytes(containsVoice))
     }
 
-    public static func wav(pcm: [Int16]) -> Data {
-        guard !pcm.isEmpty, pcm.count <= maximumSamples else { return Data() }
-        var result = header(pcmBytes: pcm.count * bytesPerSample)
+    public static func wav(pcm: [Int16], sampleRate: Int = SpeechAudio.sampleRate) -> Data {
+        guard [12_000, Self.sampleRate].contains(sampleRate), !pcm.isEmpty, pcm.count <= maximumSamples else { return Data() }
+        var result = header(pcmBytes: pcm.count * bytesPerSample, sampleRate: sampleRate)
         result.reserveCapacity(headerBytes + pcm.count * bytesPerSample)
         // Supported Apple Silicon machines are little-endian.
         pcm.withUnsafeBytes { result.append(contentsOf: $0) }
@@ -47,7 +47,7 @@ public enum SpeechAudio {
             payload.isMultiple(of: bytesPerSample) && wav.prefix(headerBytes) == header(pcmBytes: payload)
     }
 
-    private static func header(pcmBytes: Int) -> Data {
+    private static func header(pcmBytes: Int, sampleRate: Int = SpeechAudio.sampleRate) -> Data {
         var data = Data("RIFF".utf8)
         func append<T: FixedWidthInteger>(_ n: T) {
             withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) }

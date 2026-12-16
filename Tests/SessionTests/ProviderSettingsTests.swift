@@ -121,3 +121,33 @@ final class ProviderSettingsTests: XCTestCase {
         XCTAssertEqual(model.configuredProviders, [.google])
     }
 }
+
+extension ProviderSettingsTests {
+    @MainActor func testQwenURLAndKeyAreSavedTogetherAndFailedChangeKeepsBoth() {
+        var editor = ProviderKeyEditor()
+        let model = PreferencesModel(settings: .init())
+        model.settings.provider = .qwen
+        let url = "https://ws-demo.ap-southeast-1.maas.aliyuncs.com"
+        var writes = 0
+        model.onSaveKey = { [weak model] _, provider in
+            XCTAssertEqual(provider, .qwen)
+            writes += 1
+            model?.configuredProviders.insert(.qwen)
+            return writes == 1
+        }
+        editor.update("fixture", for: .qwen, in: model)
+        editor.urlDraft = QwenEndpoint.template
+        editor.save(.qwen, in: model)
+        XCTAssertEqual(writes, 0)
+        editor.urlDraft = url + "/compatible-mode/v1"
+        editor.save(.qwen, in: model)
+        XCTAssertEqual(model.settings.qwenBaseURL, url)
+        XCTAssertNil(editor.urlDraft)
+        editor.replace(.qwen)
+        editor.urlDraft = "https://ws-demo.us-east-1.maas.aliyuncs.com"
+        editor.update("replacement", for: .qwen, in: model)
+        editor.save(.qwen, in: model)
+        XCTAssertEqual(writes, 2)
+        XCTAssertEqual(model.settings.qwenBaseURL, url)
+    }
+}

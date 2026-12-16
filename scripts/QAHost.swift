@@ -26,11 +26,7 @@ private struct FixtureProvider: SpeechProvider {
     func process(_ request: ProviderRequest, apiKey: String) async throws -> String {
         guard apiKey == "fixture", request.selectedText == nil else { throw DictationError.invalidRequest }
         try await Task.sleep(for: .milliseconds(800))
-        if id == .google {
-            request.trace.record(request.route(for: id).modelID)
-        } else {
-            request.trace.record(request.mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5")
-        }
+        request.trace.record(request.route(for: id).modelID)
         if !request.audio.wav.dropFirst(44).contains(where: { $0 != 0 }) { throw DictationError.noTranscript }
         return response
     }
@@ -186,9 +182,21 @@ private final class QAHost: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = learning
         model.microphonePermission = .allowed
-        model.accessibilityPermission = .allowed
+        if CommandLine.arguments.contains("--qa-accessibility") {
+            // Simulate a removed entry without changing the Mac's actual permissions.
+            model.settingsPage = .general
+            model.accessibilityPermission = .request
+            model.onRequestAccessibility = { [weak model] in
+                guard let model else { return }
+                model.accessibilityPermission.perform(request: {
+                    model.accessibilityPermission = .accessibility(trusted: false, requested: true)
+                }, openSettings: {})
+            }
+        } else {
+            model.accessibilityPermission = .allowed
+        }
         model.availableMicrophones = [.init(id: "qa1", name: "QA 麦克风 A"), .init(id: "qa2", name: "QA 麦克风 B")]
-        model.configuredProviders = Set(ProviderID.allCases)
+        model.configuredProviders = Set(ProviderID.allCases.filter { $0 != .qwen })
         model.inputLevel = 0.45
         model.onCheckUpdates = { [weak self] in self?.model.updateMessage = "QA · 已模拟离线状态" }
         // Simulate only presence in memory. Never use a vault or send a credential.

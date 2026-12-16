@@ -58,11 +58,14 @@ public struct SpeechRoute: Sendable {
     public let googleAskModel: GoogleFlashModel
     public let googleTranslationModel: GoogleFlashModel
     public let googleRewriteModel: GoogleFlashModel
+    private let usesUSASR: Bool
     public let languageHint: String?
 
     public init(provider: ProviderID, mode: DictationMode, googleModel: GoogleDictationModel,
                 googleAskModel: GoogleFlashModel = .flash38, googleTranslationModel: GoogleFlashModel = .flash38,
-                googleRewriteModel: GoogleFlashModel = .flash38, languageHint: String? = nil) {
+                googleRewriteModel: GoogleFlashModel = .flash38, languageHint: String? = nil,
+                qwenEndpoint: QwenEndpoint? = nil) {
+        usesUSASR = provider == .qwen && mode == .verbatim && qwenEndpoint?.isUS == true
         self.provider = provider
         self.mode = mode
         self.googleModel = googleModel
@@ -76,6 +79,10 @@ public struct SpeechRoute: Sendable {
         provider == .google && (mode == .verbatim || (mode == .dictate && googleModel == .transcribe))
     }
     public var modelID: String {
+        if provider == .qwen {
+            if mode == .verbatim { return usesUSASR ? "qwen3-asr-flash" : "qwen-audio-3.1-asr-flash" }
+            return "qwen3.8-omni-flash"
+        }
         if provider == .openAI { return mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5" }
         switch mode {
         case .ask: return googleAskModel.modelID
@@ -86,6 +93,7 @@ public struct SpeechRoute: Sendable {
         }
     }
     public var thinkingLevel: String? {
+        if provider == .qwen && mode != .verbatim { return "none" }
         guard provider == .google, !usesGoogleTranscribe else { return nil }
         return mode == .dictate ? googleModel.thinkingLevel : "low"
     }
@@ -94,13 +102,21 @@ public struct SpeechRoute: Sendable {
         GoogleFlashModel(rawValue: modelID)?.title ?? modelID
     }
 
+    private static func validHotword(_ term: String) -> Bool {
+        if term.utf8.allSatisfy({ $0 < 128 }) { return term.split(separator: " ").count <= 7 }
+        return term.unicodeScalars.count <= 15
+    }
+
     public func terms(_ source: [String]) -> [String] { selection(source).words }
 
     public func selection(_ source: [String]) -> (words: [String], reason: String?) {
         // A multipart transcription with model, file and 999 keywords was rejected.
         // Keep the complete form within 1,000 parts, including any language hint.
         let limit: Int
-        if provider == .openAI && mode == .verbatim {
+        let hotwords = provider == .qwen && !usesUSASR && mode == .verbatim
+        if hotwords {
+            limit = 2_000
+        } else if provider == .openAI && mode == .verbatim {
             limit = languageHint == nil ? 998 : 997
         } else {
             limit = usesGoogleTranscribe ? DictionaryVocabulary.transcribeLimit : DictionaryVocabulary.capacity
@@ -108,11 +124,13 @@ public struct SpeechRoute: Sendable {
         // Cap the escaped JSON reference in bytes, reserving room for instructions, audio and result.
         // One UTF-8 byte per token is a conservative bound, not a token estimator.
         let keywords = provider == .openAI && mode == .verbatim
-        let budget = provider == .openAI && !keywords ? 80_000 : 800_000
+        let budget = usesUSASR ? 400 :
+            (provider == .openAI && !keywords ? 80_000 : 800_000)
         var seen = Set<String>(), chosen = [String]()
         var bytes = 0, reason: String?
         for word in source.reversed() {
             guard let term = DictionaryVocabulary.term(word),
+                  !hotwords || Self.validHotword(term),
                   !keywords || !term.contains(where: { "<>".contains($0) }) else {
                 reason = reason ?? "format"
                 continue

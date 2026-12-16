@@ -7,6 +7,8 @@ import SwiftUI
 
     private var owner: ProviderID?
     private var draft = ""
+    var urlDraft: String?
+
     private var replacing = false
     private(set) var removing: ProviderID?
 
@@ -32,15 +34,20 @@ import SwiftUI
         model.credentialMessage = nil
     }
 
-    func canSave(_ provider: ProviderID) -> Bool {
-        removing == nil && !text(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    func canSave(_ provider: ProviderID, url: String = "") -> Bool {
+        if provider == .qwen && QwenEndpoint(urlDraft ?? url) == nil { return false }
+        return removing == nil && !text(for: provider).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     mutating func save(_ provider: ProviderID, in model: PreferencesModel) {
-        guard model.settings.provider == provider, canSave(provider),
+        guard model.settings.provider == provider, canSave(provider, url: model.settings.qwenBaseURL),
               replacing == model.configuredProviders.contains(provider) else { return }
         let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if model.onSaveKey(value, provider) { self = Self() }
+        let endpoint = QwenEndpoint(urlDraft ?? model.settings.qwenBaseURL)
+        if model.onSaveKey(value, provider) {
+            if provider == .qwen, let endpoint { model.settings.qwenBaseURL = endpoint.baseURL }
+            self = Self()
+        }
     }
 
     mutating func requestRemoval(_ provider: ProviderID) {
@@ -70,12 +77,20 @@ import SwiftUI
                 }
                 .labelsHidden().pickerStyle(.segmented)
             }
+            if provider == .qwen { qwenURLRow }
             keyRow(for: provider)
                 .id(provider)
         }
         HTSettingsGroup(l.text("模型", "Models")) {
             if provider == .google {
                 googleModels
+            } else if provider == .qwen {
+                fixedModel(l.text("智能听写与随便问", "Dictation & Ask"), "Qwen3.8 Omni Flash")
+                fixedModel(l.text("翻译与选区改写", "Translate & rewrite"), "Qwen3.8 Omni Flash")
+                fixedModel(l.text("逐字转写", "Verbatim"), qwenUS ? "Qwen3 ASR Flash" : "Qwen Audio 3.1 ASR Flash")
+                note(qwenUS
+                     ? l.text("逐字转写会将最近的词条作为上下文。", "Verbatim uses recent terms as context.")
+                     : l.text("逐字转写最多使用最近 2,000 个有效热词。", "Verbatim uses up to 2,000 recent eligible terms."))
             } else {
                 fixedModel(l.text("智能听写与随便问", "Dictation & Ask"), "GPT Audio 1.5")
                 fixedModel(l.text("翻译与选区改写", "Translate & rewrite"), "GPT Audio 1.5")
@@ -104,6 +119,35 @@ import SwiftUI
         }
     }
 
+    private var qwenURL: String {
+        editor.urlDraft ?? (model.settings.qwenBaseURL.isEmpty ? QwenEndpoint.template : model.settings.qwenBaseURL)
+    }
+
+    private var qwenUS: Bool { QwenEndpoint(qwenURL)?.isUS == true }
+
+    private var qwenURLRow: some View {
+        let saved = editor.presentation(for: .qwen, configured: model.configuredProviders.contains(.qwen)) == .saved
+        return VStack(alignment: .leading, spacing: 6) {
+            row("API URL") {
+                if saved {
+                    Text(qwenURL).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    TextField("API URL", text: Binding(get: { qwenURL }, set: { editor.urlDraft = $0 }))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
+            }
+            if !saved {
+                note(l.text("将 {workspaceId} 换成真实业务空间 ID。北京用 cn-beijing，新加坡改为 ap-southeast-1，美国改为 us-east-1。请使用同地域的 API Key。",
+                            "Replace {workspaceId} with your workspace ID. Use cn-beijing for Beijing, ap-southeast-1 for Singapore or us-east-1 for Virginia, with a key from the same region."))
+                if qwenURL != QwenEndpoint.template && QwenEndpoint(qwenURL) == nil {
+                    Text(l.text("请输入有效的百炼业务空间 HTTPS 地址。", "Enter a valid HTTPS URL for a Bailian workspace."))
+                        .foregroundStyle(.red).font(.callout)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func keyRow(for id: ProviderID) -> some View {
         let state = editor.presentation(for: id, configured: model.configuredProviders.contains(id))
         VStack(alignment: .leading, spacing: 6) {
@@ -113,7 +157,7 @@ import SwiftUI
                         Label(l.text("已加密保存", "Encrypted"), systemImage: "checkmark.circle.fill")
                             .foregroundStyle(HTTheme.accent)
                         Spacer(minLength: 0)
-                        Button(l.text("修改密钥", "Change key")) {
+                        Button(id == .qwen ? l.text("修改配置", "Edit") : l.text("修改密钥", "Change key")) {
                             model.credentialMessage = nil
                             editor.replace(id)
                         }
@@ -145,7 +189,7 @@ import SwiftUI
                         }
                         Button(l.text("保存", "Save")) { editor.save(id, in: model) }
                             .buttonStyle(HTButtonStyle(primary: true))
-                            .disabled(!editor.canSave(id))
+                            .disabled(!editor.canSave(id, url: model.settings.qwenBaseURL))
                     }
                 }
             }

@@ -6,6 +6,7 @@ import GoogleProvider
 import LocalData
 import MacIntegration
 import OpenAIProvider
+import QwenProvider
 import OSLog
 import SessionCore
 import ServiceManagement
@@ -31,8 +32,13 @@ import SwiftUI
     private let textTarget = MacTextTargeting()
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "app")
     private let dictionaryLogger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
+    private lazy var services: [any SpeechProvider & CorrectionProvider] = {
+        [GoogleSpeechProvider(), OpenAISpeechProvider(), QwenSpeechProvider { [weak preferences] in
+            preferences?.settings.qwenEndpoint
+        }]
+    }()
     private lazy var learning = CorrectionController(model: preferences, history: history,
-        learner: CorrectionLearner(providers: [GoogleSpeechProvider(), OpenAISpeechProvider()]),
+        learner: CorrectionLearner(providers: services),
         loadKey: { [storage] in try storage.loadKey($0) })
     private var learnedChange: LearnedTermChange?
     private var learnedTerm: String? { learnedChange?.term }
@@ -59,7 +65,7 @@ import SwiftUI
     private lazy var coordinator = SessionCoordinator(
         recorder: recorder,
         target: textTarget,
-        providers: [GoogleSpeechProvider(), OpenAISpeechProvider()],
+        providers: services,
         maximumDuration: MacAudioRecorder.maximumDuration,
         accessibilityAllowed: { MacHotkeyMonitor.isTrusted },
         keyForProvider: { [storage] provider in try storage.loadKey(provider) }
@@ -167,7 +173,7 @@ import SwiftUI
         preferences.onRetryHistory = { [weak self] id, provider, mode in
             guard let self else { return }
             guard coordinator.prepareHistoryRetry(for: id) else { return }
-            let service: any SpeechProvider = provider == .google ? GoogleSpeechProvider() : OpenAISpeechProvider()
+            guard let service = services.first(where: { $0.id == provider }) else { return }
             history.retry(id, using: service, mode: mode) { [storage] in try storage.loadKey(provider) }
         }
     }

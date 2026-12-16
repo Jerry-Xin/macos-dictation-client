@@ -4,7 +4,7 @@
 
 [English](README.md) · **简体中文**
 
-HeyType 是一个面向 Apple Silicon Mac 的菜单栏语音输入客户端。它使用用户自己的 API Key 直连 Google Gemini 或 OpenAI，处理完成后尝试把文字写回原输入框。
+HeyType 是一个面向 Apple Silicon Mac 的菜单栏语音输入客户端。它使用用户自己的 API Key 直连 Google Gemini、OpenAI 或 Qwen，处理完成后尝试把文字写回原输入框。
 
 从 0.4.3 起，Voice Draft 更名为 HeyType。升级时退出旧版，再打开 HeyType.app。应用标识沿用 `com.jerryxin.voicedraft`，已有的设置、词典和加密密钥继续使用原路径。0.5.0 会在首次打开时迁移旧历史，校验成功后移除旧 JSON。为保持兼容，签名配置和日志子系统也沿用旧标识。
 
@@ -41,7 +41,7 @@ python3 -m venv .build/dmg-tools
 
 「开启权限」只触发系统权限请求。仍需操作时，可点「打开系统设置」手动前往对应页面。
 
-在菜单栏找到波形图标并选择「打开 HeyType 主页」。在「设置 → 模型服务 → 供应商」选择 Google 或 OpenAI，输入或粘贴 API Key，点击「保存」，在「音频」和「常规」开启麦克风和辅助功能。HeyType 的辅助功能权限用于全局快捷键和跨应用写回。若 macOS 在重新打包后撤销了权限，可在系统设置中为当前应用包重新授权。回到 TextEdit 或其他编辑器，把光标放在输入处，按 **Fn** 开始，松开后再按一次结束。默认 **Fn + 左 Shift** 翻译，**Fn + 空格** 语音提问。 屏幕底部的小状态条显示录音电平和 Thinking。没有识别到文字时，状态条会自动收起。处理时可按 **Esc** 取消。也可以从首页用鼠标开始录音。
+在菜单栏找到波形图标并选择「打开 HeyType 主页」。在「设置 → 模型服务 → 供应商」选择 Google、OpenAI 或 Qwen，输入或粘贴 API Key，点击「保存」，在「音频」和「常规」开启麦克风和辅助功能。HeyType 的辅助功能权限用于全局快捷键和跨应用写回。若 macOS 在重新打包后撤销了权限，可在系统设置中为当前应用包重新授权。回到 TextEdit 或其他编辑器，把光标放在输入处，按 **Fn** 开始，松开后再按一次结束。默认 **Fn + 左 Shift** 翻译，**Fn + 空格** 语音提问。 屏幕底部的小状态条显示录音电平和 Thinking。没有识别到文字时，状态条会自动收起。处理时可按 **Esc** 取消。也可以从首页用鼠标开始录音。
 
 可在「设置 → 常规 → 高级」点「测试写回」，再把光标放到测试输入框中。此操作使用固定测试文字，从同一个写回模块插入。可用浏览器打开 [写回测试页](Tests/Fixtures/writeback.html)，依次测试自动加前缀、拒绝粘贴和普通输入。每次测试只应收到一个粘贴事件。
 
@@ -51,13 +51,17 @@ python3 -m venv .build/dmg-tools
 
 ## 模型和数据
 
-| 功能 | Google 默认 | Google 其他选项 | OpenAI |
-|---|---|---|---|
-| 智能听写 | Gemini 3.8 Flash | 3.6 Flash、Transcribe 1 SMART | GPT Audio 1.5 |
-| 随便问、选区改写 | Gemini 3.8 Flash | 3.6 Flash | GPT Audio 1.5 |
-| 翻译 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | GPT Audio 1.5 |
-| Transcribe SMART 文风润色 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | 不适用 |
-| 逐字转写 | Gemini Transcribe 1 VERBATIM | 无 | GPT Transcribe |
+| 功能 | Google 默认 | Google 其他选项 | OpenAI | Qwen |
+|---|---|---|---|---|
+| 智能听写 | Gemini 3.8 Flash | 3.6 Flash、Transcribe 1 SMART | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| 随便问、选区改写 | Gemini 3.8 Flash | 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| 翻译 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Transcribe SMART 文风润色 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | 不适用 | — |
+| 逐字转写 | Gemini Transcribe 1 VERBATIM | 无 | GPT Transcribe | Audio 3.1 ASR Flash（美国使用 Qwen3 ASR Flash） |
+
+**Qwen 配置**　在「设置 → 模型服务 → Qwen」填写 API URL 和同地域的百炼 API Key，点击「保存」。将默认地址 `https://{workspaceId}.cn-beijing.maas.aliyuncs.com` 中的 `{workspaceId}`（含花括号）替换为[真实业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)。新加坡将 `cn-beijing` 改为 `ap-southeast-1`，美国弗吉尼亚改为 `us-east-1`。应用自动拼接 Omni 和 ASR 请求路径。修改配置后，后续请求和历史重试使用新地址，不会自动切换地域。
+
+北京和新加坡的逐字转写最多使用最近 2,000 个有效热词，美国使用较短的词典上下文。Omni 关闭深度思考。超出接口 Base64 限制的长录音仅在内存中对上传副本降采样，历史记录保留原音。
 
 在「设置 → 模型服务」里选择 Google，可以分别指定智能听写、随便问、翻译和选区改写的模型。按 Fn + 空格发起随便问，回答直接来自一条音频请求，只在面板预览。启用选区引用后，当前选区可作为问答参考。从 0.6.1 构建 34 起，Google 翻译与选区改写都用单次音频请求。翻译带目标语言和可选文风，改写带选区原文，替换前仍需确认。历史重试翻译沿用原目标语言，采用当前翻译模型。旧记录的模型和转写原文保留。选择 Transcribe SMART 后可单独选择文风润色模型。只有配置了个人文风或书写变体时，才会额外调用一次文字模型。详见 [0.6.2 模型对比与测试](docs/HeyType-0.6.2-QA.md)。
 
@@ -75,7 +79,7 @@ python3 -m venv .build/dmg-tools
 
 点「移除…」并确认后，只删除所选供应商在本机的密钥，不会撤销供应商端的 API Key。从 0.4.1 或更早版本升级后需重新输入密钥。HeyType 不会读取、迁移或删除旧钥匙串条目。
 
-Google 和 OpenAI 的密钥分别保存在 `~/Library/Application Support/com.jerryxin.voicedraft/Credentials/`。应用通过 Secure Enclave 中的 P-256 密钥进行 ECDH 密钥协商，用 HKDF 派生对称密钥，再用 AES-256-GCM 加密并校验数据。保存和读取 API Key 无需输入本机密码。硬件不可用时操作会失败，不会改用明文存储。
+Google、OpenAI 和 Qwen 的密钥分别保存在 `~/Library/Application Support/com.jerryxin.voicedraft/Credentials/`。应用通过 Secure Enclave 中的 P-256 密钥进行 ECDH 密钥协商，用 HKDF 派生对称密钥，再用 AES-256-GCM 加密并校验数据。保存和读取 API Key 无需输入本机密码。硬件不可用时操作会失败，不会改用明文存储。
 
 密钥受这台 Mac 的硬件保护。换机后需要重新填写 API Key。同一台 Mac 上以同一用户身份运行的其他程序，如果能读到完整凭据文件，也可能解密它。请勿共享该目录或将其提交到仓库。
 
@@ -87,6 +91,7 @@ Google 和 OpenAI 的密钥分别保存在 `~/Library/Application Support/com.je
 |---|---|---|
 | Google | Gemini 3.8 Flash | Gemini 3.6 Flash、Gemini 3.5 Flash-Lite |
 | OpenAI | GPT-6 Luna | 暂无，界面只展示模型名称 |
+| Qwen | Qwen3.8 Flash | 暂无，界面只展示模型名称 |
 
 在支持的输入框中，默认每次写回后观察 60 秒，可在「设置 → 个性化 → 高级」切换为 45 秒。观察不延迟提交确认。同一个窗口、同一个输入框中连续听写，已确认且相邻的片段会合并。可以修正前一段人名并删除后一次重念。按回车或点击发送、搜索后，程序检查原输入框是否已清空，或搜索页是否跳转到对应查询。若无法确认提交，跳过学习。切换输入框、超时、原有前后文变化、控件读数不可靠时不会跨范围合并。
 

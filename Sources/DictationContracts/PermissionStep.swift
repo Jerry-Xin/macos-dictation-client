@@ -1,11 +1,12 @@
-/// One explicit action per gesture. An asynchronous prompt cannot tell us
-/// whether the user chose to visit System Settings.
+/// Only run these actions on an explicit user gesture. Checking trust during
+/// a refresh must never prompt the user or navigate to System Settings.
 public enum PermissionStep: Equatable, Sendable {
-    case allowed, request, openSettings
+    case allowed, request, openSettings, requestAndOpenSettings
 
     public static func accessibility(trusted: Bool, requested: Bool) -> Self {
         if trusted { return .allowed }
-        return requested ? .openSettings : .request
+        // A prior request does not imply HeyType is still listed in Accessibility.
+        return requested ? .requestAndOpenSettings : .request
     }
 
     public static func microphone(authorized: Bool, undetermined: Bool) -> Self {
@@ -18,6 +19,9 @@ public enum PermissionStep: Equatable, Sendable {
         case .allowed: break
         case .request: request()
         case .openSettings: openSettings()
+        case .requestAndOpenSettings:
+            request()
+            openSettings()
         }
     }
 }

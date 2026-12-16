@@ -93,7 +93,7 @@ public enum HistoryPipeline {
             selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
             writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
             googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel,
-            googlePolishModel: settings.googlePolishModel)
+            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint)
     }
 }
 

@@ -73,6 +73,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var provider: ProviderID = .google {
         didSet { syncCorrectionProvider() }
     }
+    public var qwenBaseURL = ""
+    public var qwenEndpoint: QwenEndpoint? { QwenEndpoint(qwenBaseURL) }
 
     /// Use the same provider and encrypted API key for both stages.
     public var followsProvider: Bool {
@@ -80,7 +82,13 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         set { correction.engine = newValue ? providerEngine : .local }
     }
 
-    private var providerEngine: CorrectionEngine { provider == .google ? .google : .openAI }
+    private var providerEngine: CorrectionEngine {
+        switch provider {
+        case .google: .google
+        case .openAI: .openAI
+        case .qwen: .qwen
+        }
+    }
 
     private mutating func syncCorrectionProvider() {
         if followsProvider { correction.engine = providerEngine }
@@ -119,6 +127,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case observationSeconds, saveFinalText, termSources, termTimestamps
         case googleTranslationModel, googleRewriteModel, googlePolishModel
+        case qwenBaseURL
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
     }
@@ -127,6 +136,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         self.init()
         let data = try decoder.container(keyedBy: CodingKeys.self)
         provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
+        qwenBaseURL = try data.decodeIfPresent(String.self, forKey: .qwenBaseURL) ?? ""
         googlePolishModel = (try? data.decode(GoogleFlashModel.self, forKey: .googlePolishModel)) ?? .flash38
         googleTranslationModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleTranslationModel)) ?? .flash38
         googleRewriteModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleRewriteModel)) ?? .flash38

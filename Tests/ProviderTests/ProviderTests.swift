@@ -2,6 +2,7 @@ import DictationContracts
 import Foundation
 import GoogleProvider
 import OpenAIProvider
+@testable import QwenProvider
 import SessionCore
 import XCTest
 
@@ -959,10 +960,14 @@ extension ProviderTests {
                     if status == -1 { throw URLError(.notConnectedToInternet) }
                     return (status, #"{"error":{"message":"secret"}}"#)
                 }
-                let provider: any SpeechProvider = id == .google
-                    ? GoogleSpeechProvider(session: session) : OpenAISpeechProvider(session: session)
+                let provider: any SpeechProvider
+                switch id {
+                case .google: provider = GoogleSpeechProvider(session: session)
+                case .openAI: provider = OpenAISpeechProvider(session: session)
+                case .qwen: provider = QwenSpeechProvider(session: session) { Self.beijing }
+                }
                 await assertError(failure) {
-                    try await provider.process(ProviderRequest(audio: self.audio, mode: .dictate), apiKey: "fixture")
+                    try await provider.process(ProviderRequest(audio: self.audio, mode: .dictate, qwenEndpoint: Self.beijing), apiKey: "fixture")
                 }
                 XCTAssertEqual(StubURLProtocol.requestCount, 1)
             }
@@ -1129,12 +1134,12 @@ extension ProviderTests {
 }
 
 extension ProviderTests {
-    func testCorrectionTimeoutAndTransientRetryForBothProviders() async throws {
+    func testCorrectionTimeoutAndTransientRetryForAllProviders() async throws {
         for id in ProviderID.allCases {
             var settings = DictationSettings()
             settings.provider = id
             settings.followsProvider = true
-            if id == .openAI { settings.correction.timeoutSeconds = 30 }
+            if id != .google { settings.correction.timeoutSeconds = 30 }
             let session = makeSession { request in
                 XCTAssertEqual(request.timeoutInterval, id == .google ? 15 : 30)
                 if StubURLProtocol.requestCount == 1 {
@@ -1144,7 +1149,9 @@ extension ProviderTests {
                 return id == .google ? (200, Self.interactionText(#"{\"old\":\"Cloud\",\"new\":\"Claude\"}"#)) :
                     (200, try Self.completionText(#"{"old":"Cloud","new":"Claude"}"#))
             }
-            let result = await CorrectionLearner(providers: [GoogleSpeechProvider(session: session), OpenAISpeechProvider(session: session)])
+            var adapters: [any CorrectionProvider] = [GoogleSpeechProvider(session: session), OpenAISpeechProvider(session: session)]
+            if id == .qwen { adapters.append(QwenSpeechProvider(session: session) { Self.beijing }) }
+            let result = await CorrectionLearner(providers: adapters)
                 .identify(original: "Cloud", edited: "Claude", settings: settings.correction) { _ in "fixture" }
             XCTAssertEqual(StubURLProtocol.requestCount, 2)
             XCTAssertEqual(result.term, "Claude")
@@ -1165,6 +1172,195 @@ extension ProviderTests {
             XCTAssertEqual(StubURLProtocol.requestCount, status == 0 ? 2 : 1)
             XCTAssertEqual(result.route, .requestFailed)
             XCTAssertEqual(result.term, "邵熙琳")
+        }
+    }
+}
+
+extension ProviderTests {
+    private static let regions = ["cn-beijing", "ap-southeast-1", "us-east-1"]
+    private static let beijing = QwenEndpoint("https://ws-demo.cn-beijing.maas.aliyuncs.com")!
+
+    func testQwenOmniRoutesAndTaskContext() async throws {
+        for region in Self.regions {
+            let endpoint = try XCTUnwrap(QwenEndpoint("https://ws-demo.\(region).maas.aliyuncs.com"))
+            for mode in [DictationMode.dictate, .ask, .translate, .rewrite] {
+                let session = makeSession { wire in
+                    XCTAssertEqual(wire.url?.absoluteString, "https://ws-demo.\(region).maas.aliyuncs.com/compatible-mode/v1/chat/completions")
+                    XCTAssertEqual(wire.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+                    let body = try Self.jsonBody(wire)
+                    XCTAssertEqual(body["model"] as? String, "qwen3.8-omni-flash")
+                    XCTAssertEqual(body["stream"] as? Bool, true)
+                    XCTAssertEqual(wire.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+                    XCTAssertEqual(body["reasoning_effort"] as? String, "none")
+                    let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+                    let parts = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
+                    let prompt = try XCTUnwrap(parts.first?["text"] as? String)
+                    XCTAssertEqual(prompt.contains("ExampleSelection"), mode == .ask || mode == .rewrite)
+                    XCTAssertEqual(prompt.contains("Korean"), mode == .translate)
+                    XCTAssertTrue(prompt.contains("DemoWord"))
+                    let audio = try XCTUnwrap(parts.last?["input_audio"] as? [String: String])
+                    XCTAssertEqual(audio["data"], "data:audio/wav;base64,UklGRg==")
+                    return (200, try Self.omniStream(Self.envelope("Done")))
+                }
+                let req = ProviderRequest(audio: audio, mode: mode, vocabulary: ["DemoWord"],
+                                          targetLanguage: "Korean", selectedText: "ExampleSelection", qwenEndpoint: endpoint)
+                let provider = QwenSpeechProvider(session: session) { endpoint }
+                let result = try await provider.process(req, apiKey: "fixture")
+                XCTAssertEqual(result, "Done")
+                XCTAssertEqual(req.trace.models, ["qwen3.8-omni-flash"])
+            }
+        }
+    }
+
+    func testQwenNativeASRAndRetryUseCompleteTextAndRegionalVocabulary() async throws {
+        for region in Self.regions {
+            let id = ProviderID.qwen
+            let endpoint = try XCTUnwrap(QwenEndpoint("https://ws-demo.\(region).maas.aliyuncs.com"))
+            let session = makeSession { wire in
+                XCTAssertEqual(wire.url?.host, "ws-demo.\(region).maas.aliyuncs.com")
+                XCTAssertEqual(wire.url?.path, "/api/v1/services/aigc/multimodal-generation/generation")
+                let body = try Self.jsonBody(wire)
+                XCTAssertNil(body["stream"])
+                XCTAssertEqual(wire.value(forHTTPHeaderField: "X-DashScope-SSE"), "disable")
+                let params = try XCTUnwrap(body["parameters"] as? [String: Any])
+                let input = try XCTUnwrap(body["input"] as? [String: Any])
+                let messages = try XCTUnwrap(input["messages"] as? [[String: Any]])
+                if region == "us-east-1" {
+                    XCTAssertEqual(body["model"] as? String, "qwen3-asr-flash")
+                    XCTAssertEqual(messages.first?["role"] as? String, "system")
+                    XCTAssertTrue((messages.last?["content"] as? [[String: String]])?.first?["audio"]?.hasPrefix("data:audio/wav;base64,") == true)
+                    XCTAssertNil(params["vocabulary"])
+                    return (200, #"{"output":{"choices":[{"finish_reason":"stop","message":{"content":[{"text":"早。"},{"text":"好。"}]}}]}}"#)
+                }
+                XCTAssertEqual(body["model"] as? String, "qwen-audio-3.1-asr-flash")
+                XCTAssertEqual(params["vocabulary"] as? [String: Int], ["测试词": 4])
+                XCTAssertEqual(params["keep_dialect"] as? Bool, true)
+                XCTAssertEqual(params["sample_rate"] as? String, "16000")
+                XCTAssertEqual(messages.count, 1)
+                return (200, #"{"output":{"text":"早。好。","sentence":{"text":"好。"}}}"#)
+            }
+            var settings = DictationSettings()
+            settings.qwenBaseURL = endpoint.baseURL
+            settings.vocabulary = ["测试词", "测试词", String(repeating: "长", count: 16)]
+            let entry = HistoryEntry(mode: .dictate, provider: .google, appName: nil, text: "Orig", audioDuration: 1, hasAudio: true)
+            let req = try HistoryPipeline.retryRequest(for: entry, wav: Self.spokenFixture().wav, mode: .verbatim, settings: settings)
+            let text = try await QwenSpeechProvider(session: session) { endpoint }.process(req, apiKey: "fixture")
+            XCTAssertEqual(text, "早。好。")
+            let attempt = HistoryPipeline.attempt(req, provider: id, text: text, language: .english)
+            XCTAssertEqual(attempt.provider, id)
+            XCTAssertEqual(attempt.vocabularySent, region == "us-east-1" ? 2 : 1)
+            XCTAssertEqual(attempt.models, [req.route(for: id).modelID])
+        }
+    }
+
+    func testQwenFiveMinuteInlineWavFitsWithoutTruncation() async throws {
+        let recording = Self.spokenFixture(seconds: 300)
+        let session = makeSession { wire in
+            let messages = try XCTUnwrap(Self.jsonBody(wire)["messages"] as? [[String: Any]])
+            let parts = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
+            let uri = try XCTUnwrap((parts.last?["input_audio"] as? [String: String])?["data"])
+            XCTAssertTrue(uri.utf8.count < 10_000_000)
+            let wav = try XCTUnwrap(Data(base64Encoded: String(uri.dropFirst("data:audio/wav;base64,".count))))
+            XCTAssertEqual(Array(wav[24..<28]), [224, 46, 0, 0])
+            XCTAssertTrue(abs(wav.count - 44 - 300 * 12000 * 2) < 128)
+            XCTAssertTrue(wav.suffix(8000).contains(where: { $0 != 0 }))
+            return (200, try Self.omniStream(Self.envelope("Done")))
+        }
+        let req = ProviderRequest(audio: recording, mode: .dictate, qwenEndpoint: Self.beijing)
+        _ = try await QwenSpeechProvider(session: session) { Self.beijing }.process(req, apiKey: "fixture")
+        XCTAssertEqual(req.audio.wav.count, 9_600_044)
+    }
+
+    func testQwenRejectsInvalidWorkspaceAndUntrustedOutput() async throws {
+        let session = makeSession { _ in (200, try Self.omniStream("raw assistant reply")) }
+        let req = ProviderRequest(audio: audio, mode: .dictate, qwenEndpoint: Self.beijing)
+        await assertError(.invalidRequest) {
+            try await QwenSpeechProvider(session: session) { QwenEndpoint("https://ws-demo.us-east-1.maas.aliyuncs.com") }.process(req, apiKey: "fixture")
+        }
+        await assertError(.invalidCredential) {
+            try await QwenSpeechProvider(session: session) { Self.beijing }.process(req, apiKey: "foo\nbar")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 0)
+        await assertError(.invalidResponse) {
+            try await QwenSpeechProvider(session: session) { Self.beijing }.process(req, apiKey: "fixture")
+        }
+        XCTAssertEqual(StubURLProtocol.requestCount, 1)
+    }
+
+    func testQwenDictionaryIsTextOnlyAndValidatesTheEdit() async throws {
+        let session = makeSession { wire in
+            XCTAssertEqual(wire.url?.host, "llm-demo.ap-southeast-1.maas.aliyuncs.com")
+            let body = try Self.jsonBody(wire)
+            XCTAssertEqual(body["model"] as? String, "qwen3.8-flash")
+            XCTAssertNil(body["stream"])
+            XCTAssertEqual(body["enable_thinking"] as? Bool, false)
+            let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
+            XCTAssertEqual(messages.count, 2)
+            return (200, try Self.completionText(#"{"old":"Nexo","new":"Invented"}"#))
+        }
+        let adapter = QwenSpeechProvider(session: session) { QwenEndpoint("https://llm-demo.ap-southeast-1.maas.aliyuncs.com") }
+        let edit = try XCTUnwrap(CorrectionEdit(original: "Nexo", edited: "Nexa"))
+        let result = try await adapter.identify(edit, model: "qwen3.8-flash", apiKey: "fixture")
+        XCTAssertNil(result)
+    }
+}
+
+extension ProviderTests {
+    private static func omniDelta(_ text: String) throws -> String {
+        let encoded = try JSONEncoder().encode(text)
+        return #"data: {"choices":[{"index":0,"delta":{"content":\#(String(decoding: encoded, as: UTF8.self))},"finish_reason":null}]}"#
+    }
+
+    private static let omniStop = #"data: {"choices":[{"delta":{"content":""},"finish_reason":"stop"}]}"#
+
+    private static func omniStream(_ value: String) throws -> String {
+        let middle = value.count / 2
+        return try [": ping", #"data: {"choices":[{"delta":{"role":"assistant"}}]}"#,
+                    omniDelta(String(value.prefix(middle))), omniDelta(String(value.dropFirst(middle))),
+                    omniStop, #"data: {"choices":[],"usage":{"total_tokens":20}}"#, "data: [DONE]", ""]
+            .joined(separator: "\r\n\r\n")
+    }
+
+    func testQwenStreamMeasuresContentSeparatelyFromReasoningAndJSON() throws {
+        var stream = OmniStream()
+        _ = try stream.consume(#"data: {"choices":[{"delta":{"content":"","reasoning_content":"ignored"}}]}"#, elapsedMS: 50)
+        XCTAssertNil(stream.firstTokenMS)
+        _ = try stream.consume(Self.omniDelta(#"{"final_"#), elapsedMS: 80)
+        _ = try stream.consume(Self.omniDelta("text\":\""), elapsedMS: 100)
+        XCTAssertNil(stream.firstTextMS)
+        _ = try stream.consume(Self.omniDelta("明天"), elapsedMS: 200)
+        _ = try stream.consume(Self.omniDelta("开会。\"}"), elapsedMS: 300)
+        _ = try stream.consume(Self.omniStop, elapsedMS: 350)
+        XCTAssertEqual(stream.firstTokenMS, 80)
+        XCTAssertEqual(stream.firstTextMS, 200)
+        XCTAssertEqual(stream.chunks, 4)
+        XCTAssertEqual(String(decoding: try stream.finish(), as: UTF8.self), #"{"final_text":"明天开会。"}"#)
+    }
+
+    func testQwenStreamRejectsTruncationAndErrorsWithoutRetry() async throws {
+        let partial = try Self.omniDelta(Self.envelope("Do not paste")) + "\n\n"
+        for ending in ["", "data: [DONE]", "data: invalid",
+                       #"data: {"error":{"code":"bad"}}"#,
+                       #"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+                       #"data: {"choices":[{"delta":{"refusal":"blocked"},"finish_reason":"stop"}]}"#] {
+            let session = makeSession { _ in (200, partial + ending) }
+            let req = ProviderRequest(audio: audio, mode: .dictate, qwenEndpoint: Self.beijing)
+            await assertError(.invalidResponse) {
+                try await QwenSpeechProvider(session: session) { Self.beijing }.process(req, apiKey: "fixture")
+            }
+            XCTAssertEqual(StubURLProtocol.requestCount, 1)
+        }
+    }
+
+    func testQwenStreamUnicodeAndEmptyTranscript() async throws {
+        let sample = "测试中英混说 Hello，🧪。"
+        let req = ProviderRequest(audio: audio, mode: .dictate, qwenEndpoint: Self.beijing)
+        let session = makeSession { _ in (200, try Self.omniStream(Self.envelope(sample))) }
+        let result = try await QwenSpeechProvider(session: session) { Self.beijing }.process(req, apiKey: "fixture")
+        XCTAssertEqual(result, sample)
+        let empty = makeSession { _ in (200, try Self.omniStream(Self.envelope(""))) }
+        await assertError(.noTranscript) {
+            try await QwenSpeechProvider(session: empty) { Self.beijing }.process(req, apiKey: "fixture")
         }
     }
 }
