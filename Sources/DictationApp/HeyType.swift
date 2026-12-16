@@ -615,7 +615,6 @@ import SwiftUI
     private func updateSession(_ snapshot: SessionSnapshot) {
         dismissLearnedTerm()
         hotkey.cancellationEnabled = snapshot.phase != .idle && snapshot.phase != .delivering
-        hudModel.phase = snapshot.phase
         let recording = snapshot.phase == .recording
         if recording, !wasRecording { hudScreen = screenUnderPointer() }
         if recording != wasRecording, preferences.settings.interactionSounds {
@@ -627,11 +626,19 @@ import SwiftUI
             ? NSImage(systemSymbolName: "mic.fill", accessibilityDescription: AppVersion.productName)
             : HeyTypeStatusIcon.idle
         rebuildMenu()
-        if snapshot.phase == .idle {
-            statusPanel?.orderOut(nil)
-            hudScreen = nil
-        } else {
-            showPanel(snapshot)
+        let previousContent = statusPanel?.contentView
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        hudModel.transition(to: snapshot, reduceMotion: reduceMotion) { [weak self, weak previousContent] in
+            guard let self else { return }
+            if snapshot.phase == .idle {
+                // A learned term or a manually opened result may have replaced the HUD.
+                if statusPanel?.contentView === previousContent {
+                    statusPanel?.orderOut(nil)
+                }
+                hudScreen = nil
+            } else {
+                showPanel(snapshot)
+            }
         }
     }
 

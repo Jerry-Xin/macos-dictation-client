@@ -1,13 +1,57 @@
 import DictationContracts
 import SwiftUI
 
+// Elapsed time only drives the waiting animation. Only a result can fill the capsule.
+struct ThinkingSweep {
+    static let finishDuration: TimeInterval = 0.18
+    let start: TimeInterval
+    var finish: TimeInterval?
+
+    func fraction(at now: TimeInterval) -> Double {
+        let elapsed = max(0, min(now, finish ?? now) - start)
+        let waiting = 0.94 * elapsed / (elapsed + 1.1)
+        guard let finish else { return waiting }
+        let t = min(1, max(0, (now - finish) / Self.finishDuration))
+        return waiting + (1 - waiting) * t * (2 - t)
+    }
+}
+
 @MainActor
 public final class SessionHUDModel: ObservableObject {
-    @Published public var phase: SessionPhase = .idle
+    @Published public private(set) var phase: SessionPhase = .idle
+    @Published private(set) var sweep: ThinkingSweep?
+    private var completion: Task<Void, Never>?
     @Published public var countdown: Int?
     @Published public var level: Double = 0
 
     public init() {}
+
+    // Only defer the visual transition. Delivery and new recordings never wait for the HUD.
+    public func transition(to snapshot: SessionSnapshot, reduceMotion: Bool, present: @escaping () -> Void) {
+        completion?.cancel()
+        completion = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        let next = snapshot.phase
+        if next == .processing || next == .delivering {
+            if sweep == nil || sweep?.finish != nil { sweep = ThinkingSweep(start: now) }
+        } else if !reduceMotion, sweep != nil, snapshot.result != nil, next == .idle || next == .preview {
+            sweep?.finish = now
+            completion = Task { [weak self] in
+                // Keep the last frame visible briefly before replacing or hiding the panel.
+                do { try await Task.sleep(for: .seconds(ThinkingSweep.finishDuration + 0.04)) }
+                catch { return }
+                guard let self else { return }
+                self.sweep = nil
+                self.phase = next
+                present()
+            }
+            return
+        } else {
+            sweep = nil
+        }
+        phase = next
+        present()
+    }
 }
 
 @MainActor
@@ -37,25 +81,17 @@ public struct SessionHUDView: View {
     public var body: some View {
         Group {
             switch model.phase {
-            case .recording, .processing, .delivering:
-                activeHUD
+            case .recording:
+                recordingControls
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .modifier(HUDSurface())
+            case .processing, .delivering:
+                thinkingStatus
             case .idle, .preview, .failed:
                 Color.clear.accessibilityHidden(true)
             }
         }
         .frame(width: Self.size.width, height: Self.size.height)
-    }
-
-    private var activeHUD: some View {
-        Group {
-            if model.phase == .recording {
-                recordingControls
-            } else {
-                thinkingStatus
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(HUDSurface())
     }
 
     private var recordingControls: some View {
@@ -93,27 +129,23 @@ public struct SessionHUDView: View {
     }
 
     private var thinkingStatus: some View {
-        HStack(spacing: 8) {
-            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion)) { context in
-                let seconds = context.date.timeIntervalSinceReferenceDate
-                let pulse = reduceMotion ? 0.5 : 0.5 + 0.5 * sin(seconds * 2 * .pi / 2.25)
-                ZStack {
-                    Circle()
-                        .strokeBorder(HUDStyle.accent.opacity(0.20 + pulse * 0.25), lineWidth: 1)
-                        .frame(width: 11, height: 11)
-                    Circle()
-                        .fill(HUDStyle.accent.opacity(0.62 + pulse * 0.38))
-                        .frame(width: 5, height: 5)
+        Text("Thinking")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(HUDStyle.primaryText)
+            .frame(width: 96, height: 34)
+            .background {
+                if !reduceMotion, let sweep = model.sweep {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
+                        let fraction = sweep.fraction(at: ProcessInfo.processInfo.systemUptime)
+                        HUDStyle.accent.opacity(0.24)
+                            .scaleEffect(x: fraction, y: 1, anchor: .leading)
+                    }
                 }
             }
-            .frame(width: 12, height: 12)
-            .accessibilityHidden(true)
-
-            Text("Thinking")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(HUDStyle.primaryText)
-                .accessibilityLabel(language.text("处理中", "Thinking"))
-        }
+            .background(Color(red: 0.10, green: 0.12, blue: 0.15))
+            .clipShape(Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 1) }
+            .accessibilityLabel(language.text("处理中", "Thinking"))
     }
 
     private var clampedLevel: Double {
