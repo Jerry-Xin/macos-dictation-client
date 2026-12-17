@@ -103,7 +103,7 @@ extension ConsentKind {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         BorderedEntry(prompt: l.text("输入受邀邮箱地址", "Enter invited email address"),
-                                      text: $emailDraft, symbol: "envelope")
+                                      text: $emailDraft, symbol: "envelope", autofocus: true)
                             .onSubmit(requestCode)
                         Button(cloud.signInBusy ? l.text("发送中…", "Sending…") : l.text("获取验证码", "Send Code"),
                                action: requestCode)
@@ -132,7 +132,7 @@ extension ConsentKind {
                         }
                         HStack(spacing: 8) {
                             BorderedEntry(prompt: l.text("6 位验证码", "6-digit code"),
-                                          text: $codeDraft, symbol: "number")
+                                          text: $codeDraft, symbol: "number", autofocus: true)
                                 .frame(maxWidth: 200)
                                 .onSubmit { verifyCode(for: email) }
                             Button(cloud.signInBusy ? l.text("验证中…", "Verifying…") : l.text("登录", "Sign In")) {
@@ -504,7 +504,7 @@ extension ConsentKind {
         VStack(alignment: .leading, spacing: 14) {
             Text(language.text("修改设备名称", "Rename device"))
                 .font(.system(size: 19, weight: .semibold))
-            BorderedEntry(prompt: currentName, text: $draft, symbol: "laptopcomputer")
+            BorderedEntry(prompt: currentName, text: $draft, symbol: "laptopcomputer", autofocus: true)
                 .onSubmit { if !trimmed.isEmpty { onSave(trimmed) } }
             Text(language.text("最多 40 个字符，修改后会同步到其他设备。",
                                "Up to 40 characters. Synced across your account."))
@@ -551,7 +551,7 @@ extension ConsentKind {
             Text(language.text("请输入「\(keyword)」以确认操作：",
                                "Type “\(keyword)” to confirm:"))
                 .font(.system(size: 13, weight: .medium))
-            BorderedEntry(prompt: keyword, text: $confirmation)
+            BorderedEntry(prompt: keyword, text: $confirmation, autofocus: true)
             HStack {
                 Spacer()
                 Button(language.text("取消", "Cancel"), action: onCancel)

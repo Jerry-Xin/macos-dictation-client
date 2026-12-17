@@ -5,10 +5,20 @@ import HeyTypeCloud
 
 /// File locations of the HeyType account data on this Mac (Mac design 5–6).
 public enum CloudPaths {
+    /// Base `Application Support` directory. Debug builds honor `HEYTYPE_DATA_DIR` for isolated QA runs.
+    public static var applicationSupportRoot: URL? {
+        #if DEBUG
+        if let raw = ProcessInfo.processInfo.environment["HEYTYPE_DATA_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        #endif
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    }
+
     /// `~/Library/Application Support/com.jerryxin.voicedraft/`
     public static var support: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("com.jerryxin.voicedraft", isDirectory: true)
+        applicationSupportRoot?.appendingPathComponent("com.jerryxin.voicedraft", isDirectory: true)
     }
     public static var deviceFile: URL? { support?.appendingPathComponent("device.json") }
     public static var dictionaryFile: URL? {

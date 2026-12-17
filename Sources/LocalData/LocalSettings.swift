@@ -9,8 +9,8 @@ import OSLog
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "credentials")
 
     public convenience init(defaults: UserDefaults = .standard) {
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("com.jerryxin.voicedraft/Credentials", isDirectory: true)
+        let directory = CloudPaths.applicationSupportRoot?
+            .appendingPathComponent("com.jerryxin.voicedraft/Credentials", isDirectory: true)
         self.init(defaults: defaults, credentialsDirectory: directory)
     }
 

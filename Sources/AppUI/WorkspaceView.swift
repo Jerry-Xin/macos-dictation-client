@@ -458,6 +458,7 @@ struct BorderedEntry: View {
     let prompt: String
     @Binding var text: String
     var symbol: String?
+    var autofocus = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -472,6 +473,13 @@ struct BorderedEntry: View {
         .padding(.horizontal, 10)
         .frame(height: 34)
         .background(HTTheme.paper, in: RoundedRectangle(cornerRadius: 9))
+        .contentShape(RoundedRectangle(cornerRadius: 9))
+        .onTapGesture { focused = true }
+        .onAppear {
+            if autofocus {
+                DispatchQueue.main.async { focused = true }
+            }
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 9)
                 .strokeBorder(focused ? HTTheme.accent : HTTheme.muted.opacity(0.45), lineWidth: focused ? 2 : 1)

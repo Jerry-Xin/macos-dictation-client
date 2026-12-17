@@ -12,8 +12,8 @@ public final class LocalHistory: @unchecked Sendable {
     private let manager = FileManager.default
 
     public convenience init(fileURL: URL? = nil) {
-        let legacy = fileURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("Voice Draft", isDirectory: true).appendingPathComponent("history.json")
+        let legacy = fileURL ?? CloudPaths.applicationSupportRoot?
+            .appendingPathComponent("Voice Draft", isDirectory: true).appendingPathComponent("history.json")
         self.init(fileURL: legacy, device: .hardware)
     }
 
