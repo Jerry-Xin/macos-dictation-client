@@ -122,6 +122,9 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var appearance: AppAppearance = .system
     public var showInDock = false
     public var historyRetention: HistoryRetention = .days30
+    /// Device-level model service choice. Older versions ignore these keys and stay on their own key.
+    public var serviceRoute: ServiceRoute = .byok
+    public var routeChosenByUser = false
 
     public init() {}
 
@@ -131,6 +134,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         case qwenBaseURL
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
+        case serviceRoute, routeChosenByUser
     }
 
     public init(from decoder: any Decoder) throws {
@@ -195,6 +199,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         appearance = try data.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? appearance
         showInDock = try data.decodeIfPresent(Bool.self, forKey: .showInDock) ?? showInDock
         historyRetention = try data.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention) ?? historyRetention
+        serviceRoute = (try? data.decodeIfPresent(ServiceRoute.self, forKey: .serviceRoute)) ?? .byok
+        routeChosenByUser = (try? data.decodeIfPresent(Bool.self, forKey: .routeChosenByUser)) ?? false
     }
 
     private mutating func migratePreviousShortcutDefaults() {

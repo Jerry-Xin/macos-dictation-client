@@ -50,6 +50,8 @@ public struct HistoryAttempt: Codable, Equatable, Sendable, Identifiable {
     public var transcript: String?
     public var error: String?
     public var status: HistoryStatus
+    /// `nil` = the user's own key (records written before HeyType Cloud existed).
+    public var route: ServiceRoute?
 
     public init(provider: ProviderID, mode: DictationMode, language: String? = nil,
                 target: String? = nil, models: [String] = [], text: String = "",
@@ -81,6 +83,10 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public var attempts: [HistoryAttempt]
     public var submission: HistorySubmission?
     public var delivery: String?
+    /// The device that produced this record. `nil` = this device (records written before sync existed).
+    public var deviceID: UUID?
+    /// Last change of the record content, used by history sync. `nil` = unchanged since `date`.
+    public var updatedAt: Date?
     public var original: HistoryAttempt? { attempts.first { $0.status == .success } ?? attempts.first }
 
     public init(
@@ -100,6 +106,12 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.requiresSelection = requiresSelection
         flagged = false
         attempts = []
+    }
+
+    /// Whether this record is a read-only copy synced from another device.
+    public func isRemote(localDevice: UUID?) -> Bool {
+        guard let deviceID, let localDevice else { return false }
+        return deviceID != localDevice
     }
 
     public mutating func append(_ attempt: HistoryAttempt) {
@@ -125,6 +137,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         attempts = try c.decodeIfPresent([HistoryAttempt].self, forKey: .attempts) ?? []
         submission = try c.decodeIfPresent(HistorySubmission.self, forKey: .submission)
         delivery = try c.decodeIfPresent(String.self, forKey: .delivery)
+        deviceID = try c.decodeIfPresent(UUID.self, forKey: .deviceID)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 }
 
@@ -142,6 +156,8 @@ public struct HistorySummary: Codable, Identifiable, Equatable, Sendable {
     public let audioDuration: TimeInterval
     public let hasAudio: Bool
     public let group: [UUID]?
+    /// Source device for list filtering; `nil` = this device.
+    public let deviceID: UUID?
 
     public init(_ row: HistoryEntry) {
         id = row.id
@@ -153,6 +169,7 @@ public struct HistorySummary: Codable, Identifiable, Equatable, Sendable {
         audioDuration = row.audioDuration
         hasAudio = row.hasAudio
         group = row.submission?.entryIDs
+        deviceID = row.deviceID
     }
 
     public static func newestFirst(_ a: Self, _ b: Self) -> Bool {

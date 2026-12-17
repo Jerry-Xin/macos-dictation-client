@@ -14,6 +14,8 @@ let package = Package(
         .target(name: "QwenProvider", dependencies: ["DictationContracts"]),
         .target(name: "SessionCore", dependencies: ["DictationContracts"]),
         .target(name: "LocalData", dependencies: ["DictationContracts"]),
+        // HeyType account, cloud models and sync. Keep Sources/HeyTypeCloud identical to the iOS repository.
+        .target(name: "HeyTypeCloud", dependencies: ["DictationContracts"]),
         .target(name: "AppUI", dependencies: ["DictationContracts", "MacIntegration", "SessionCore", "LocalData"]),
         .executableTarget(name: "DictationApp", dependencies: [
             "DictationContracts", "AudioCapture", "MacIntegration", "GoogleProvider",
@@ -22,5 +24,8 @@ let package = Package(
         .testTarget(name: "SessionTests", dependencies: ["DictationContracts", "AudioCapture", "SessionCore", "LocalData", "AppUI"]),
         .testTarget(name: "ProviderTests", dependencies: ["DictationContracts", "GoogleProvider", "OpenAIProvider", "QwenProvider", "SessionCore"]),
         .testTarget(name: "MacIntegrationTests", dependencies: ["DictationContracts", "MacIntegration", "SessionCore"]),
+        .testTarget(name: "HeyTypeCloudTests", dependencies: ["HeyTypeCloud", "DictationContracts", "SessionCore"], exclude: ["Fixtures"]),
+        // Runs against a local heytype-api + heytype-admin; skipped unless HEYTYPE_IT_API is set.
+        .testTarget(name: "HeyTypeCloudIntegrationTests", dependencies: ["HeyTypeCloud", "DictationContracts", "SessionCore"]),
     ]
 )

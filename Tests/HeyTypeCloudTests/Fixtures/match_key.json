@@ -1,0 +1,31 @@
+{
+  "description": "Cross-platform cases for the dictionary match key: Unicode NFC, then lowercase (design doc 7.1). Must equal the client's DictionaryVocabulary.matchKey (Swift precomposedStringWithCanonicalMapping.lowercased()). Escapes are JSON \\u escapes.",
+  "notes": [
+    "Turkish İ (U+0130): Swift lowercased() applies the full Unicode lowercase mapping and yields \"i\\u0307\" (i + COMBINING DOT ABOVE); Go strings.ToLower applies the simple mapping and yields \"i\". The Go MatchKey special-cases U+0130 to mirror Swift; it is the only unconditional SpecialCasing lowercase difference.",
+    "German ß is not case-folded by lowercase: \"Straße\" and \"STRASSE\" have different keys on both platforms.",
+    "Greek final sigma is context-dependent and deliberately not covered."
+  ],
+  "cases": [
+    {"name": "ascii", "input": "Claude Code", "key": "claude code"},
+    {"name": "ascii mixed case brand", "input": "iPhone 15 Pro", "key": "iphone 15 pro"},
+    {"name": "chinese unchanged", "input": "你好世界", "key": "你好世界"},
+    {"name": "chinese with latin", "input": "GPT-4o 模型", "key": "gpt-4o 模型"},
+    {"name": "full-width latin", "input": "\uff21\uff22\uff23", "key": "\uff41\uff42\uff43"},
+    {"name": "full-width digits unchanged", "input": "\uff11\uff12\uff13", "key": "\uff11\uff12\uff13"},
+    {"name": "german sharp s stays", "input": "Straße", "key": "straße"},
+    {"name": "german SS not folded to sharp s", "input": "STRASSE", "key": "strasse"},
+    {"name": "capital sharp s", "input": "\u1e9e", "key": "\u00df"},
+    {"name": "turkish dotted capital I (mirrors Swift full mapping)", "input": "\u0130stanbul", "key": "i\u0307stanbul"},
+    {"name": "turkish decomposed I + dot above", "input": "I\u0307stanbul", "key": "i\u0307stanbul"},
+    {"name": "turkish dotless small i unchanged", "input": "\u0131", "key": "\u0131"},
+    {"name": "plain capital I", "input": "ISTANBUL", "key": "istanbul"},
+    {"name": "precomposed accent (NFC)", "input": "Caf\u00e9", "key": "caf\u00e9"},
+    {"name": "combining accent (NFD) composes", "input": "Cafe\u0301", "key": "caf\u00e9"},
+    {"name": "uppercase combining accent composes", "input": "E\u0301COLE", "key": "\u00e9cole"},
+    {"name": "vietnamese stacked marks", "input": "Vie\u0323\u0302t", "key": "vi\u1ec7t"},
+    {"name": "angstrom sign singleton", "input": "\u212bngstr\u00f6m", "key": "\u00e5ngstr\u00f6m"},
+    {"name": "kelvin sign singleton", "input": "\u212a", "key": "k"},
+    {"name": "titlecase digraph", "input": "\u01c5", "key": "\u01c6"},
+    {"name": "emoji unchanged", "input": "\ud83d\ude80 Launch", "key": "\ud83d\ude80 launch"}
+  ]
+}

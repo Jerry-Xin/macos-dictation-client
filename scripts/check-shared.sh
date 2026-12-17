@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Verifies that the code shared by the Mac and iOS clients is identical (iOS design 3; run before a release).
+# Usage: scripts/check-shared.sh <path-to-the-other-repository>
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+other=$(cd "${1:?usage: $0 <other-repo>}" && pwd)
+status=0
+digest() { (cd "$1" && find "$2" -type f ! -name Platform.swift 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 2>/dev/null || true); }
+for path in Sources/HeyTypeCloud Tests/HeyTypeCloudTests Tests/HeyTypeCloudIntegrationTests \
+            Sources/DictationContracts/History.swift Sources/DictationContracts/CloudContracts.swift; do
+  if [ "$(digest "$here" "$path")" != "$(digest "$other" "$path")" ]; then
+    echo "DIFFERS: $path"; status=1
+  else
+    echo "same:    $path"
+  fi
+done
+exit $status

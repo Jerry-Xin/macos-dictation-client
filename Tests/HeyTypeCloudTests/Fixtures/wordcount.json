@@ -1,0 +1,32 @@
+{
+  "description": "Word-count rule (design doc 9.7): each Han/Hiragana/Katakana/Hangul character = 1; a run of Latin letters or digits, optionally joined by ' or - between letters/digits, = 1 word; everything else is not counted.",
+  "cases": [
+    {"text": "", "words": 0},
+    {"text": "   \n\t", "words": 0},
+    {"text": "hello", "words": 1},
+    {"text": "Hello, world!", "words": 2},
+    {"text": "don't stop", "words": 2},
+    {"text": "rock'n'roll", "words": 1},
+    {"text": "e-mail me at 9-5", "words": 4},
+    {"text": "state-of-the-art", "words": 1},
+    {"text": "abc- -def", "words": 2},
+    {"text": "'quoted'", "words": 1},
+    {"text": "--", "words": 0},
+    {"text": "3.14", "words": 2},
+    {"text": "v2 release 2026", "words": 3},
+    {"text": "don’t", "words": 2, "note": "typographic apostrophe is not a joiner"},
+    {"text": "café naïve", "words": 2},
+    {"text": "你好世界", "words": 4},
+    {"text": "我用 Kubernetes 部署 gRPC 服务。", "words": 8},
+    {"text": "こんにちは", "words": 5},
+    {"text": "コーヒー", "words": 4},
+    {"text": "カタカナとひらがな", "words": 9},
+    {"text": "안녕하세요", "words": 5},
+    {"text": "한국어 text 123", "words": 5},
+    {"text": "Привет мир", "words": 0, "note": "Cyrillic letters are not Latin"},
+    {"text": "😀🎉 !!", "words": 0},
+    {"text": "ＡＢＣ", "words": 1, "note": "fullwidth Latin letters are Latin script"},
+    {"text": "iOS17和macOS15", "words": 3},
+    {"text": "一二三 four 五", "words": 5}
+  ]
+}

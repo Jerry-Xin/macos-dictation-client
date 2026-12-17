@@ -108,6 +108,8 @@ public struct ProviderRequest: Sendable {
     public let style: String?
     public let languageHint: String?
     public let writingVariant: String?
+    /// The history entry this request belongs to (HeyType Cloud links usage to it). BYOK providers ignore it.
+    public let entryID: UUID?
 
     public init(
         audio: AudioRecording, mode: DictationMode, vocabulary: [String] = [],
@@ -115,8 +117,10 @@ public struct ProviderRequest: Sendable {
         languageHint: String? = nil, writingVariant: String? = nil,
         googleModel: GoogleDictationModel = .hydrogen4, googleAskModel: GoogleFlashModel = .hydrogen4,
         googleTranslationModel: GoogleFlashModel = .hydrogen4, googleRewriteModel: GoogleFlashModel = .hydrogen4,
-        googlePolishModel: GoogleFlashModel = .hydrogen4, qwenEndpoint: QwenEndpoint? = nil
+        googlePolishModel: GoogleFlashModel = .hydrogen4, qwenEndpoint: QwenEndpoint? = nil,
+        entryID: UUID? = nil
     ) {
+        self.entryID = entryID
         self.qwenEndpoint = qwenEndpoint
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
@@ -173,6 +177,11 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
     case audioUnavailable, emptyAudio, noTranscript, recordingFailed
     case invalidCredential, quotaExceeded, rateLimited, providerUnavailable(status: Int)
     case invalidResponse, invalidRequest, unsupportedMode, networkUnavailable, requestTimedOut
+    // HeyType Cloud (account) failures. Own API keys keep working in every one of these states.
+    case signInRequired, accountDisabled, upgradeRequired
+    case cloudQuotaExceeded(resetsAt: Date?)
+    case cloudUnavailable(period: CloudPausePeriod, resumesAt: Date?)
+    case consentRequired(kind: String)
 
     public var errorDescription: String? { description(in: .chinese) }
 
@@ -206,6 +215,21 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
             language.text("请求超时，请检查网络后重试。", "The request timed out. Check your connection and retry.")
         case .networkUnavailable:
             language.text("无法连接 API。录音已保留，可重试。", "Could not reach the API. You can retry with this recording.")
+        case .signInRequired:
+            language.text("登录已失效，请重新登录 HeyType。", "Your HeyType sign-in has expired. Sign in again.")
+        case .accountDisabled:
+            language.text("你的 HeyType 账号已停用，如有疑问请联系管理员。自己的 API Key 仍可使用。",
+                          "Your HeyType account has been disabled. Contact the administrator. Your own API keys still work.")
+        case .upgradeRequired:
+            language.text("请升级 HeyType 后再使用 HeyType 云端。", "Update HeyType to keep using HeyType Cloud.")
+        case .cloudQuotaExceeded(let resetsAt):
+            resetsAt.map { language.text("本周 HeyType 云端额度已用完，将于 \(CloudDate.text($0, language)) 重置。",
+                                         "This week's HeyType Cloud quota is used up. It resets on \(CloudDate.text($0, language)).") }
+                ?? language.text("本周 HeyType 云端额度已用完。", "This week's HeyType Cloud quota is used up.")
+        case .cloudUnavailable(let period, let resumesAt):
+            CloudDate.pause(period, resumesAt, language)
+        case .consentRequired:
+            language.text("请先阅读并同意 HeyType 的说明后再试。", "Review and accept the HeyType notice, then try again.")
         }
     }
 }
