@@ -5,7 +5,7 @@ import OSLog
 @MainActor public final class LocalSettings {
     private let defaults: UserDefaults
     private let settingsKey = "dictation.settings.v1"
-    private let vault: CredentialVault
+    let vault: CredentialVault
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "credentials")
 
     public convenience init(defaults: UserDefaults = .standard) {

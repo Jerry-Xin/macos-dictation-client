@@ -66,10 +66,138 @@ import SwiftUI
 @MainActor struct ProviderSettings: View {
     @ObservedObject var model: PreferencesModel
     @Binding var editor: ProviderKeyEditor
+    @State private var showAdvanced = false
+    @State private var showUsageDetails = false
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
     private var provider: ProviderID { model.settings.provider }
+    private var cloud: CloudAccountModel { model.cloud }
 
     var body: some View {
+        if cloud.signedIn {
+            signedInServiceChoice
+            DisclosureGroup(l.text("高级：自己的 API Key", "Advanced: Own API Keys"), isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 22) {
+                    byokSections(signedIn: true)
+                }
+                .padding(.top, 14)
+            }
+            .onAppear {
+                showAdvanced = model.settings.serviceRoute == .byok
+            }
+            .onChange(of: model.settings.serviceRoute) { _, route in
+                if route == .byok { showAdvanced = true }
+            }
+        } else {
+            signedOutBanner
+            byokSections(signedIn: false)
+        }
+    }
+
+    private var signedOutBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cloud")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(HTTheme.accent)
+            Text(l.text("受邀账号可直接使用 HeyType 云端模型并同步多端词典。",
+                        "Invited accounts can use HeyType Cloud models directly and sync dictionaries."))
+                .font(.callout)
+                .foregroundStyle(HTTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(l.text("登录以使用 HeyType 云端", "Sign in to use HeyType Cloud")) {
+                model.settingsPage = .account
+            }
+            .buttonStyle(HTButtonStyle(primary: true))
+        }
+        .padding(12)
+        .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 11))
+    }
+
+    @ViewBuilder private var signedInServiceChoice: some View {
+        HTSettingsGroup(l.text("模型服务", "Model service")) {
+            VStack(alignment: .leading, spacing: 10) {
+                routeOption(
+                    selected: model.settings.serviceRoute == .cloud,
+                    title: l.text("HeyType 云端（推荐）", "HeyType Cloud (Recommended)"),
+                    subtitle: cloud.usageLine(l),
+                    action: { cloud.onChooseRoute(.cloud) }
+                )
+
+                if cloud.usage != nil {
+                    Button {
+                        showUsageDetails.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: showUsageDetails ? "chevron.down" : "chevron.right")
+                                .font(.caption2)
+                            Text(l.text("查看具体 Token 与音频用量", "Show exact token & audio usage"))
+                                .font(.caption)
+                        }
+                        .foregroundStyle(HTTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 26)
+
+                    if showUsageDetails {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(cloud.usageDetails(l), id: \.self) { detail in
+                                Text(detail).font(.caption).foregroundStyle(HTTheme.muted).monospacedDigit()
+                            }
+                        }
+                        .padding(.leading, 26)
+                    }
+                }
+
+                if cloud.upgradeRequired {
+                    Text(DictationError.upgradeRequired.description(in: l))
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .padding(.leading, 26)
+                }
+
+                Divider()
+
+                routeOption(
+                    selected: model.settings.serviceRoute == .byok,
+                    title: l.text("使用自己的 API Key（\(provider.title)）",
+                                  "Use my own API key (\(provider.title))"),
+                    subtitle: model.configuredProviders.contains(provider)
+                        ? l.text("已配置 \(provider.title) 密钥", "\(provider.title) key configured")
+                        : l.text("尚未保存 \(provider.title) 密钥", "No \(provider.title) key saved yet"),
+                    action: {
+                        showAdvanced = true
+                        cloud.onChooseRoute(.byok)
+                    }
+                )
+            }
+        }
+    }
+
+    private func routeOption(selected: Bool, title: String, subtitle: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? HTTheme.accent : HTTheme.muted)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(HTTheme.ink)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.callout)
+                            .foregroundStyle(HTTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func byokSections(signedIn: Bool) -> some View {
         HTSettingsGroup(l.text("供应商", "Provider")) {
             row(l.text("连接方式", "Connect to")) {
                 Picker(l.text("连接方式", "Connect to"), selection: $model.settings.provider) {
@@ -82,6 +210,9 @@ import SwiftUI
                 .id(provider)
         }
         HTSettingsGroup(l.text("模型", "Models")) {
+            if signedIn {
+                note(l.text("仅在使用自己的 Key 时生效。", "Applies only when using your own API key."))
+            }
             if provider == .google {
                 googleModels
             } else if provider == .qwen {
@@ -103,11 +234,17 @@ import SwiftUI
         }
         HTSettingsGroup(l.text("数据安全", "Data security")) {
             VStack(alignment: .leading, spacing: 8) {
-                securityNote("lock", l.text("各供应商的密钥分别加密保存在这台 Mac 上。",
-                                            "Keys for each provider are encrypted separately on this Mac."))
-                securityNote("arrow.up.right", l.text(
-                    "听写时，录音、适用的词条和允许引用的选区会直接发送给 \(provider.title)。",
-                    "During dictation, audio, relevant terms and permitted selections go directly to \(provider.title)."))
+                securityNote("lock", l.text("各供应商的密钥分别加密保存在这台 Mac 上，绝不上传。",
+                                            "Keys for each provider are encrypted separately on this Mac and never uploaded."))
+                if signedIn && model.settings.serviceRoute == .cloud {
+                    securityNote("cloud", l.text(
+                        "使用 HeyType 云端时，录音会发送到 HeyType 服务器和模型供应商处理，处理后不保存。",
+                        "With HeyType Cloud, audio is sent to HeyType and the model provider for processing and is never stored."))
+                } else {
+                    securityNote("arrow.up.right", l.text(
+                        "使用自己的 Key 听写时，录音、适用的词条和允许引用的选区会直接发送给 \(provider.title)。",
+                        "With your own key, audio, relevant terms and permitted selections go directly to \(provider.title)."))
+                }
             }
         }
     }

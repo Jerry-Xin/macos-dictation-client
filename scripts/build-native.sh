@@ -4,7 +4,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 configuration="${1:-debug}"
 case "$configuration" in
-  debug) optimization=(-Onone -g) ;;
+  debug) optimization=(-Onone -g -D DEBUG) ;;
   release) optimization=(-O) ;;
   *) printf 'Unknown build configuration: %s\n' "$configuration" >&2; exit 2 ;;
 esac

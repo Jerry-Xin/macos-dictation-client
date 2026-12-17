@@ -56,16 +56,23 @@ struct HistoryDetails: View {
                     .keyboardShortcut(.cancelAction).buttonStyle(.plain).accessibilityLabel(l.text("关闭", "Close"))
             }
             if let e = model.history.first(where: { $0.id == id }) {
+                let isRemote = e.isRemote(localDevice: model.cloud.localDevice)
+                let deviceName = model.cloud.deviceName(e.deviceID, l)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        if e.hasAudio {
+                        if !isRemote && e.hasAudio {
                             if player.current == e.id { PlaybackStrip(id: id, player: player, model: model) }
                             else {
                                 Button { player.toggle(id, model: model) } label: {
                                     Label(l.text("播放录音", "Play recording"), systemImage: "play.fill")
                                 }.buttonStyle(HTButtonStyle())
                             }
-                        } else { Text(l.text("无可用录音", "No recording available")).foregroundStyle(HTTheme.muted) }
+                        } else if isRemote {
+                            Text(l.text("录音保存在 \(deviceName) 上", "Recording is stored on \(deviceName)"))
+                                .foregroundStyle(HTTheme.muted)
+                        } else {
+                            Text(l.text("无可用录音", "No recording available")).foregroundStyle(HTTheme.muted)
+                        }
                         block(l.text("原始识别", "Original result"), e.line(l), copy: !e.text.isEmpty)
                         if let transcript = e.original?.transcript, transcript != e.text {
                             block(l.text("转录中间稿", "Transcription step"), transcript)
@@ -125,7 +132,8 @@ struct HistoryDetails: View {
                 field(l.text("词典学习", "Learning"), learningTitle(route))
             }
             if let model = value.correctionModel { field(l.text("纠错模型", "Correction model"), model) }
-            if entry.correctionPair(combined: combinedOriginal) != nil,
+            if !entry.isRemote(localDevice: model.cloud.localDevice),
+               entry.correctionPair(combined: combinedOriginal) != nil,
                model.settings.learnDictionaryCorrections, model.settings.saveFinalText,
                model.settings.historyRetention != .disabled {
                 Button(l.text("重新学习纠正", "Retry dictionary learning")) { confirmingLearning = true }
@@ -135,7 +143,10 @@ struct HistoryDetails: View {
                         Button(l.text("取消", "Cancel"), role: .cancel) {}
                         Button(l.text("重新学习", "Retry")) { model.onRelearn(entry.id) }
                     } message: {
-                        if let provider = model.settings.correction.engine.provider {
+                        if model.settings.serviceRoute == .cloud && model.cloud.signedIn && model.settings.followsProvider {
+                            Text(l.text("使用 HeyType 云端对比原稿和终稿片段（各最多 512 字），不计入每周额度，不会发送录音或写回输入框。",
+                                        "Compare original and final excerpts (up to 512 characters each) with HeyType Cloud. Does not count against weekly quota, send audio, or insert text."))
+                        } else if let provider = model.settings.correction.engine.provider {
                             Text(l.text("使用 \(provider.title) 的 \(model.settings.correction.model) 对比原稿和终稿片段（各最多 512 字）。可能产生费用，不会发送录音或写回输入框。",
                                         "Compare original and final excerpts (up to 512 characters each) with \(model.settings.correction.model) from \(provider.title). API charges may apply. No audio or text insertion."))
                         } else {
@@ -174,9 +185,16 @@ struct HistoryDetails: View {
     @ViewBuilder private func metadata(_ e: HistoryEntry) -> some View {
         let result = e.original
         field(l.text("录音时间", "Recorded"), e.date.formatted(.dateTime.year().month().day().hour().minute().second().locale(Locale(identifier: l.usesChinese ? "zh_CN" : "en_US"))) + String(format: " · %.1f s", e.audioDuration))
+        if e.deviceID != nil || model.cloud.signedIn {
+            field(l.text("来源设备", "Device"), model.cloud.deviceName(e.deviceID, l))
+        }
         if let app = e.appName { field(l.text("应用", "Application"), app) }
         field(l.text("听写模式", "Mode"), (result?.mode ?? e.mode).title(in: l))
-        field(l.text("模型服务", "Provider"), (result?.provider ?? e.provider).title)
+        let providerLabel = (result?.provider ?? e.provider).title
+        let serviceLabel = result?.route == .cloud
+            ? l.text("HeyType 云端（\(providerLabel)）", "HeyType Cloud (\(providerLabel))")
+            : providerLabel
+        field(l.text("模型服务", "Provider"), serviceLabel)
         if let result {
             field(l.text("输入语言", "Input language"), result.language ?? l.text("自动识别", "Automatic"))
             if let target = result.target { field(l.text("翻译目标", "Translate to"), target) }
@@ -218,6 +236,7 @@ struct RetryView: View {
     let entry: HistoryEntry
     @ObservedObject var model: PreferencesModel
     @Environment(\.dismiss) private var dismiss
+    @State private var routeChoice: ServiceRoute
     @State private var provider: ProviderID
     @State private var verbatim = false
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
@@ -226,34 +245,61 @@ struct RetryView: View {
         self.entry = entry
         self.model = model
         _provider = State(initialValue: entry.provider)
+        let defaultCloud = model.cloud.signedIn && model.onRetryHistoryCloud != nil
+            && (model.settings.serviceRoute == .cloud || entry.original?.route == .cloud)
+        _routeChoice = State(initialValue: defaultCloud ? .cloud : .byok)
+    }
+
+    private var canOfferCloud: Bool {
+        model.cloud.signedIn && model.onRetryHistoryCloud != nil
+    }
+
+    private var usingCloud: Bool {
+        canOfferCloud && routeChoice == .cloud
     }
 
     private var requestSummary: some View {
         let chosen: DictationMode = verbatim ? .verbatim : entry.mode
         let settings = model.settings
-        let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
-                                googleAskModel: settings.googleAskModel,
-                                googleTranslationModel: settings.googleTranslationModel,
-                                googleRewriteModel: settings.googleRewriteModel, languageHint: entry.attempts.first?.language,
-                                qwenEndpoint: settings.qwenEndpoint)
-        let planned = route.selection(settings.vocabulary)
-        let name = [chosen.title(in: l), route.displayName].joined(separator: " · ")
-        let count = vocabularySummary(total: settings.vocabulary.count, used: planned.words.count,
-                                      note: planned.reason, language: l)
         return VStack(alignment: .leading, spacing: 4) {
-            Text(name)
-            Text(l.text("预计参考 ", "Planned vocabulary · ") + count)
+            if usingCloud {
+                Text([chosen.title(in: l), l.text("HeyType 云端", "HeyType Cloud")].joined(separator: " · "))
+                Text(l.text("预计参考本机或云端词典（共 \(settings.vocabulary.count) 条启用词条）",
+                            "Uses your dictionary (\(settings.vocabulary.count) active terms)"))
+            } else {
+                let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
+                                        googleAskModel: settings.googleAskModel,
+                                        googleTranslationModel: settings.googleTranslationModel,
+                                        googleRewriteModel: settings.googleRewriteModel, languageHint: entry.attempts.first?.language,
+                                        qwenEndpoint: settings.qwenEndpoint)
+                let planned = route.selection(settings.vocabulary)
+                let name = [chosen.title(in: l), route.displayName].joined(separator: " · ")
+                let count = vocabularySummary(total: settings.vocabulary.count, used: planned.words.count,
+                                              note: planned.reason, language: l)
+                Text(name)
+                Text(l.text("预计参考 ", "Planned vocabulary · ") + count)
+            }
         }.font(.callout).foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
     }
 
     var body: some View {
+        let isRemote = entry.isRemote(localDevice: model.cloud.localDevice)
         let needsContext = entry.requiresSelection || entry.mode == .rewrite
-        let available = model.configuredProviders.contains(provider)
+        let available = !isRemote && (usingCloud ? !model.cloud.upgradeRequired : model.configuredProviders.contains(provider))
         VStack(alignment: .leading, spacing: 16) {
             Text(l.text("重新识别录音", "Retry recording")).font(.title2.bold())
-            Picker(l.text("模型服务", "Service"), selection: $provider) {
-                ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
-            }.pickerStyle(.segmented)
+            if canOfferCloud {
+                Picker(l.text("服务方式", "Service"), selection: $routeChoice) {
+                    Text(l.text("HeyType 云端", "HeyType Cloud")).tag(ServiceRoute.cloud)
+                    Text(l.text("自己的 API Key", "Own API Key")).tag(ServiceRoute.byok)
+                }
+                .pickerStyle(.segmented)
+            }
+            if !usingCloud {
+                Picker(l.text("模型服务", "Provider"), selection: $provider) {
+                    ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented)
+            }
             if needsContext {
                 Text(l.text("原选区未保存。重试仅使用录音，不会读取当前选区。", "Original selection unavailable. Retry only the recording."))
                 Toggle(l.text("仅逐字转写录音", "Transcribe audio only"), isOn: $verbatim)
@@ -261,21 +307,27 @@ struct RetryView: View {
                 Toggle(l.text("改用逐字转写", "Use verbatim mode"), isOn: $verbatim)
             }
             requestSummary
-            if !available {
+            if !usingCloud && !model.configuredProviders.contains(provider) {
                 Text(l.text("请先配置 \(provider.title) 的 API Key。", "Configure a \(provider.title) key first.")).foregroundStyle(.orange)
             }
-            Text(l.text("检测到人声后才会发送到 \(provider.title)，可能产生 API 费用。保留原稿，不会粘贴到输入框。",
-                        "Only audio with detected speech goes to \(provider.title). API fees may apply. Keeps the original and never pastes."))
+            let targetName = usingCloud ? l.text("HeyType 云端", "HeyType Cloud") : provider.title
+            Text(l.text("检测到人声后才会发送到 \(targetName)，可能消耗额度或产生费用。保留原稿，不会粘贴到输入框。",
+                        "Only audio with detected speech goes to \(targetName). Quota or API fees may apply. Keeps the original and never pastes."))
                 .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button(l.text("取消", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(HTButtonStyle())
                 Button(l.text("重试", "Retry")) {
-                    model.onRetryHistory(entry.id, provider, verbatim ? .verbatim : entry.mode)
+                    let chosen: DictationMode = verbatim ? .verbatim : entry.mode
+                    if usingCloud {
+                        model.onRetryHistoryCloud?(entry.id, chosen)
+                    } else {
+                        model.onRetryHistory(entry.id, provider, chosen)
+                    }
                     dismiss()
                 }.buttonStyle(HTButtonStyle(primary: true)).disabled(!available || (needsContext && !verbatim))
             }
-        }.padding(24).frame(width: 394).background(HTTheme.paper)
+        }.padding(24).frame(width: 405).background(HTTheme.paper)
     }
 }
 
@@ -342,8 +394,10 @@ struct HistoryExportView: View {
         }
         .disabled(working).padding(22).frame(width: 540, height: 482)
         .onAppear {
+            let localDevice = model.cloud.localDevice
             selected = Set(model.historyIndex.filter {
-                $0.status == .success && $0.group != nil && $0.hasAudio
+                ($0.deviceID == nil || $0.deviceID == localDevice)
+                    && $0.status == .success && $0.group != nil && $0.hasAudio
             }.map(\.id))
         }
         .task(id: Preview(query: query, versions: model.historyIndex.map(\.version))) {
@@ -353,7 +407,11 @@ struct HistoryExportView: View {
             matches = []
             entries = []
             error = nil
-            let ids = model.historyIndex.filter { $0.status != .processing }.map(\.id)
+            let localDevice = model.cloud.localDevice
+            // Dataset exports contain recordings and are strictly local to this Mac (design 7.2).
+            let ids = model.historyIndex.filter {
+                $0.status != .processing && ($0.deviceID == nil || $0.deviceID == localDevice)
+            }.map(\.id)
             selected.formIntersection(ids)
             defer { if token == generation { filtering = false } }
             do {

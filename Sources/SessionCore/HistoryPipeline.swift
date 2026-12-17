@@ -11,6 +11,23 @@ public enum HistoryEvent: Sendable {
     case submission(HistorySubmission)
     case learning([UUID], String, String?)
     case clear
+    /// History sync: insert or replace read-only copies of other devices' records (never local rows).
+    case remoteUpsert([HistoryEntry])
+    /// History sync: other devices' records deleted in the cloud.
+    case remoteRemove([UUID])
+    /// History sync turned off: remove every copy of other devices' records.
+    case removeRemoteCopies(localDevice: UUID?)
+
+    /// Rows a sync event may touch, resolved against the encrypted index.
+    public func syncTargets(_ index: [HistorySummary]) -> Set<UUID>? {
+        switch self {
+        case .remoteUpsert(let rows): return Set(rows.map(\.id))
+        case .remoteRemove(let ids): return Set(ids)
+        case .removeRemoteCopies(let device):
+            return Set(index.filter { $0.deviceID != nil && $0.deviceID != device }.map(\.id))
+        default: return nil
+        }
+    }
 
     /// Mutations always resolve IDs against the current retained set.
     @discardableResult
@@ -50,6 +67,29 @@ public enum HistoryEvent: Sendable {
             }
         case .clear:
             entries.removeAll()
+        case .remoteUpsert(let rows):
+            var changed = false
+            for var row in rows where row.deviceID != nil {
+                row.hasAudio = false
+                if let i = entries.firstIndex(where: { $0.id == row.id }) {
+                    // A local record (no device) is never overwritten by a copy.
+                    guard entries[i].deviceID == row.deviceID, entries[i] != row else { continue }
+                    entries[i] = row
+                } else {
+                    entries.append(row)
+                }
+                changed = true
+            }
+            return changed
+        case .remoteRemove(let ids):
+            let set = Set(ids)
+            let before = entries.count
+            entries.removeAll { set.contains($0.id) && $0.deviceID != nil }
+            return entries.count != before
+        case .removeRemoteCopies(let device):
+            let before = entries.count
+            entries.removeAll { $0.deviceID != nil && $0.deviceID != device }
+            return entries.count != before
         }
         return true
     }

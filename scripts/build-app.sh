@@ -37,6 +37,11 @@ staged_app="$stage/HeyType.app"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
 "$project_root/scripts/build-icon.sh" "$staged_app/Contents/Resources/HeyType.icns"
 install -m 644 "$project_root/packaging/Info.plist" "$staged_app/Contents/Info.plist"
+if [[ "$configuration" == debug ]]; then
+  # Debug builds may talk to a local heytype-api over http:// (Mac design 9.1). Never in release builds.
+  /usr/libexec/PlistBuddy -c 'Add :NSAppTransportSecurity dict' \
+    -c 'Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true' "$staged_app/Contents/Info.plist"
+fi
 install -m 755 "$executable" "$staged_app/Contents/MacOS/DictationApp"
 if [[ "$signing_identity" == "-" ]]; then
   /usr/bin/codesign --force --sign - --timestamp=none "$staged_app"

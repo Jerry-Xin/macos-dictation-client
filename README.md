@@ -6,7 +6,7 @@
 
 HeyType is a menu bar app for Apple silicon Macs. Put the cursor in a text field, tap **Fn**, speak, then tap **Fn** again. HeyType turns your recording into text and tries to insert it at the original cursor. You can also translate speech, rewrite a selection, or ask a question without leaving the app you’re working in.
 
-HeyType connects directly to Google Gemini, OpenAI, or Qwen using your own API key. Speech processing requires an internet connection and may incur API charges. There’s no HeyType server to deploy.
+HeyType works out of the box without an account by connecting directly to Google Gemini, OpenAI, or Qwen using your own API key. Optionally, invited users can sign in with an email verification code to use **HeyType Cloud** models and sync their personal dictionary and text history across Mac and iOS devices. Speech processing requires an internet connection.
 
 [Build and launch](#build-and-launch) · [First dictation](#first-dictation) · [Shortcuts](#shortcuts) · [Models](#models) · [Privacy and storage](#privacy-and-storage) · [Development](#development)
 
@@ -136,7 +136,12 @@ For example, if you change “Cloud Code” to “Claude Code” and submit the 
 
 ### What leaves your Mac
 
-When speech is detected, HeyType sends the recording, applicable dictionary terms, and any selection authorized for the task directly to your chosen provider. The same local speech check runs when you retry a recording. **Local only** applies to dictionary learning. Speech recognition still uses the selected cloud provider.
+- **Without an account (own API key)**: Signing in is completely optional. When speech is detected, HeyType sends the recording, applicable dictionary terms, and any selection authorized for the task directly to your chosen provider (Google, OpenAI, or Qwen). Your own API keys stay encrypted on this Mac and are never uploaded to HeyType.
+- **With HeyType Cloud**: When you sign in and select **HeyType Cloud** in **Settings → Providers** (after accepting the server-provided privacy and cloud audio notices), recordings with detected speech, authorized selections, and task options are sent to the HeyType application server (`heytype-api`) and its configured model provider for processing. Recordings are processed transiently and never stored on the server.
+- **Optional sync scope**:
+  - **Dictionary sync** merges terms, spellings, and source device metadata across devices signed in to your account.
+  - **History sync** is a separate per-device switch (off by default) requiring explicit consent. When enabled on a Mac, it syncs transcript text, timestamps, app name, source device, and model metadata—**never audio recordings**. Other devices' synced records appear read-only on your Mac; recordings remain exclusively on the device that captured them, and dataset exports include only local recordings. Turning history sync off deletes that Mac's uploaded history from the cloud.
+- **Local-only learning**: Choosing **Local only** in **Personalization** keeps correction analysis on your Mac regardless of whether dictation uses your own key or HeyType Cloud.
 
 ### API keys
 
@@ -175,7 +180,7 @@ To see recent diagnostics for permissions, recording, provider requests, inserti
 /usr/bin/log show --last 30m --info --predicate 'subsystem == "com.jerryxin.voicedraft"'
 ```
 
-The logs omit keys, audio, transcript text, and dictionary contents. Match `submit attempt`, `post-submit read`, and `submit result` using the `anchor` and `attempt` identifiers. `correction added` marks a learned term. `receipt=changed result=pasteRequested` means the field changed but full insertion could not be verified.
+The logs omit keys, tokens, verification codes, full email addresses, audio, transcript text, and dictionary contents. Match `submit attempt`, `post-submit read`, and `submit result` using the `anchor` and `attempt` identifiers. `correction added` marks a learned term. `receipt=changed result=pasteRequested` means the field changed but full insertion could not be verified.
 
 ## Development
 
@@ -195,7 +200,8 @@ The build script tries SwiftPM first and falls back to the Swift compiler if nee
 | `MacIntegration` | Global shortcuts, focus tracking, and text insertion |
 | `GoogleProvider`, `OpenAIProvider`, and `QwenProvider` | Direct requests to each provider |
 | `SessionCore` | Recording lifecycle, cancellation, result delivery, and learning |
-| `LocalData` | Settings, encrypted credentials, and history |
+| `HeyTypeCloud` | Optional account sign-in, HeyType Cloud model gateway client, and dictionary/history sync |
+| `LocalData` | Settings, encrypted credentials and session tokens, device identity, and history |
 | `AppUI` and `DictationApp` | Windows, settings, menu bar, and app startup |
 
 Read the [development guidelines](AGENTS.md) before making changes. The [design and acceptance plan](docs/HeyType-0.6.0-plan.md) and [UI test cases](docs/HeyType-0.5.0-test-cases.md) are in Chinese. [Issue #2](https://github.com/Jerry-Xin/macos-dictation-client/issues/2) tracks large-dictionary improvements.

@@ -28,7 +28,15 @@ import SwiftUI
                     Text(l.text("跟随听写供应商", "Follow dictation provider")).tag(true)
                     Text(l.text("仅本地", "Local only")).tag(false)
                 }
-                if let provider = engine.provider {
+                if model.settings.serviceRoute == .cloud && model.cloud.signedIn && model.settings.followsProvider {
+                    LabeledContent(l.text("词典学习模型", "Dictionary model"), value: l.text("HeyType 云端", "HeyType Cloud"))
+                    Text(l.text(
+                        "仅在修改并提交时将改动前后的听写片段（各最多 512 字）发送给 HeyType 云端，不计入每周额度。请求失败时改用本地识别。",
+                        "Only submitted edits send the before and after excerpts (up to 512 characters each) to HeyType Cloud, without counting against weekly quota. Requests that fail fall back to this Mac."
+                    ))
+                    .foregroundStyle(HTTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else if let provider = engine.provider {
                     if provider == .google {
                         Picker(l.text("词典学习模型", "Dictionary model"), selection: $model.settings.correction.model) {
                             ForEach(GoogleFlashModel.allCases, id: \.self) { option in

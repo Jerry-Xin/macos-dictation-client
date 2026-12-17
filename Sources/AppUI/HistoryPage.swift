@@ -14,12 +14,19 @@ struct HistoryRetentionPicker: View {
     static func removedCount(_ index: [HistorySummary], _ value: HistoryRetention, now: Date = Date()) -> Int {
         index.filter { value == .disabled || now.timeIntervalSince($0.date) > value.seconds }.count
     }
+    private func applyRetention(_ value: HistoryRetention) {
+        model.settings.historyRetention = value
+        if value == .disabled && model.cloud.signedIn && model.cloud.historySyncOn {
+            model.cloud.confirmRetentionOff = true
+        }
+    }
+
     var body: some View {
         Menu {
             ForEach([HistoryRetention.days30, .days7, .day1, .forever, .disabled], id: \.self) { value in
                 Button {
                     if Self.removedCount(model.historyIndex, value) > 0 { pending = value }
-                    else { model.settings.historyRetention = value }
+                    else { applyRetention(value) }
                 } label: {
                     if model.settings.historyRetention == value {
                         Label(value.title(l), systemImage: "checkmark")
@@ -40,7 +47,7 @@ struct HistoryRetentionPicker: View {
                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                presenting: pending) { value in
             Button(l.text("取消", "Cancel"), role: .cancel) {}
-            Button(l.text("确认删除", "Delete"), role: .destructive) { model.settings.historyRetention = value }
+            Button(l.text("确认删除", "Delete"), role: .destructive) { applyRetention(value) }
         } message: { value in
             let count = Self.removedCount(model.historyIndex, value)
             Text(l.text("将删除 \(count) 条历史及其录音和关联稿件。此操作无法撤销。",
@@ -49,7 +56,39 @@ struct HistoryRetentionPicker: View {
     }
 }
 
-enum HistoryFilter: CaseIterable, Sendable {
+public struct HistoryEntryPermissions: Equatable, Sendable {
+    public let isRemote: Bool
+    public let deviceName: String
+    public let canPlay: Bool
+    public let canDownload: Bool
+    public let canRetry: Bool
+    public let canDelete: Bool
+    public let audioHelp: String
+    public let deleteHelp: String
+
+    public init(entry: HistoryEntry, localDevice: UUID?, deviceName: String,
+                retrying: Bool = false, language l: InterfaceLanguage) {
+        let remote = entry.isRemote(localDevice: localDevice)
+        self.isRemote = remote
+        self.deviceName = deviceName
+        self.canPlay = !remote && entry.hasAudio
+        self.canDownload = !remote && entry.hasAudio
+        self.canRetry = !remote && entry.hasAudio && !retrying && entry.status != .processing
+        self.canDelete = !remote
+        if remote {
+            self.audioHelp = l.text("录音保存在 \(deviceName) 上", "Recording is stored on \(deviceName)")
+            self.deleteHelp = l.text("只能在 \(deviceName) 上删除这条记录", "This record can only be deleted on \(deviceName)")
+        } else if !entry.hasAudio {
+            self.audioHelp = l.text("无可用录音", "No recording available")
+            self.deleteHelp = l.text("删除转录", "Delete transcript")
+        } else {
+            self.audioHelp = l.text("播放音频", "Play audio")
+            self.deleteHelp = l.text("删除转录", "Delete transcript")
+        }
+    }
+}
+
+public enum HistoryFilter: CaseIterable, Sendable {
     case all, speech, translate, rewrite, ask, failures
     func title(_ l: InterfaceLanguage) -> String {
         switch self {
@@ -172,6 +211,7 @@ struct HistoryPage: View {
     @ObservedObject var model: PreferencesModel
     @StateObject private var player = HistoryPlayer()
     @State private var filter = HistoryFilter.all
+    @State private var deviceFilter = HistoryDeviceFilter.saved()
     @State private var query = ""
     @State private var showSearch = false
     @FocusState private var searching: Bool
@@ -179,6 +219,23 @@ struct HistoryPage: View {
     @State private var retry: HistoryEntry?
     @State private var removing: HistoryEntry?
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+
+    private var showDeviceFilter: Bool {
+        model.cloud.signedIn && model.cloud.historySyncOn && model.cloud.hasSeveralDevices
+    }
+
+    private var effectiveDeviceFilter: HistoryDeviceFilter {
+        guard showDeviceFilter else { return .local }
+        if case .device(let id) = deviceFilter,
+           !model.cloud.activeDevices.contains(where: { UUID(uuidString: $0.id) == id }) {
+            return .local
+        }
+        return deviceFilter
+    }
+
+    private var currentQuery: HistoryQuery {
+        HistoryQuery(filter: filter, text: query, device: effectiveDeviceFilter)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -200,7 +257,11 @@ struct HistoryPage: View {
                 HistoryRetentionPicker(model: model)
             }
             .padding(.top, 22)
-            Text(l.text("录音和文字仅保存在此 Mac，按所选期限自动清理。", "Recordings and text stay on this Mac until they expire."))
+            Text(model.cloud.historySyncOn
+                 ? l.text("录音仅保存在此 Mac；此 Mac 的历史文字同步已开启，按本机期限自动清理。",
+                          "Recordings stay on this Mac; text history sync is on for this Mac.")
+                 : l.text("录音和文字仅保存在此 Mac，按所选期限自动清理。",
+                          "Recordings and text stay on this Mac until they expire."))
                 .foregroundStyle(HTTheme.muted).font(.callout)
             HStack(spacing: 2) {
                 ForEach(HistoryFilter.allCases, id: \.self) { item in
@@ -212,6 +273,9 @@ struct HistoryPage: View {
                     }.buttonStyle(.plain).accessibilityAddTraits(item == filter ? .isSelected : [])
                 }
             }.padding(4).background(HTTheme.rail, in: Capsule())
+            if showDeviceFilter {
+                deviceFilterBar
+            }
             if let error = model.historyError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             records
         }
@@ -227,13 +291,22 @@ struct HistoryPage: View {
                presenting: removing) { item in
             Button(l.text("取消", "Cancel"), role: .cancel) {}
             Button(l.text("删除转录", "Delete"), role: .destructive) { model.onDeleteHistory(item.id) }
-        } message: { _ in Text(l.text("同时删除录音、重试版本与关联终稿。", "Also removes audio, retries and linked final text.")) }
-        .task(id: HistoryQuery(filter: filter, text: query)) {
+        } message: { _ in
+            Text(model.cloud.historySyncOn
+                 ? l.text("同时删除录音、重试版本、关联终稿及云端副本。",
+                          "Also removes audio, retries, linked final text and cloud copies.")
+                 : l.text("同时删除录音、重试版本与关联终稿。",
+                          "Also removes audio, retries and linked final text."))
+        }
+        .task(id: currentQuery) {
             if !query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            model.onBrowseHistory(HistoryQuery(filter: filter, text: query))
+            model.onBrowseHistory(currentQuery)
+        }
+        .onChange(of: model.cloud.signedIn) { _, signedIn in
+            if !signedIn { deviceFilter = .local }
         }
         .onDisappear {
             player.stop()
@@ -245,6 +318,40 @@ struct HistoryPage: View {
         .onChange(of: model.history.map(\.id)) {
             if let current = player.current, !model.history.contains(where: { $0.id == current }) { player.stop() }
         }
+    }
+
+    private var deviceFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                deviceButton(.local, l.text("本机", "This Mac"))
+                deviceButton(.all, l.text("全部设备", "All devices"))
+                ForEach(model.cloud.activeDevices.filter { !model.cloud.isCurrentDevice($0) }) { device in
+                    if let uuid = UUID(uuidString: device.id) {
+                        deviceButton(.device(uuid), device.name)
+                    }
+                }
+            }
+            .padding(3)
+            .background(HTTheme.rail, in: Capsule())
+        }
+    }
+
+    private func deviceButton(_ choice: HistoryDeviceFilter, _ title: String) -> some View {
+        let selected = effectiveDeviceFilter == choice
+        return Button {
+            deviceFilter = choice
+            choice.save()
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: selected ? .medium : .regular))
+                .foregroundStyle(selected ? HTTheme.ink : HTTheme.muted)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(HTTheme.paper.opacity(selected ? 1 : 0), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private var records: some View {
@@ -284,7 +391,7 @@ struct HistoryPage: View {
                     }
                 }.padding(.horizontal, 1).padding(.bottom, 24)
             }
-            .id(HistoryQuery(filter: filter, text: query))
+            .id(currentQuery)
         }
     }
     private func dayTitle(_ day: Date) -> String {
@@ -313,11 +420,31 @@ private struct HistoryLine: View {
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
     private var toolsVisible: Bool { hovering || focused != nil || voiceOver || player.current == entry.id || entry.status != .success }
 
+    private var permissions: HistoryEntryPermissions {
+        HistoryEntryPermissions(
+            entry: entry,
+            localDevice: model.cloud.localDevice,
+            deviceName: model.cloud.deviceName(entry.deviceID, l),
+            retrying: model.retrying.contains(entry.id),
+            language: l
+        )
+    }
+
     var body: some View {
+        let perms = permissions
         VStack(spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text(entry.date, format: .dateTime.hour().minute())
                     .font(.callout.monospacedDigit()).foregroundStyle(HTTheme.muted)
+                if perms.isRemote {
+                    Text(perms.deviceName)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HTTheme.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(HTTheme.rail, in: Capsule())
+                        .help(perms.audioHelp)
+                }
                 Button { expanded.toggle() } label: {
                     Text(entry.line(l)).font(.system(size: 14)).lineSpacing(4)
                         .foregroundStyle(entry.status == .success ? HTTheme.ink : HTTheme.muted)
@@ -327,10 +454,10 @@ private struct HistoryLine: View {
                 }.buttonStyle(.plain).focused($focused, equals: "line")
                 if model.retrying.contains(entry.id) {
                     ProgressView().controlSize(.small)
-                } else if entry.status != .success && entry.hasAudio && entry.status != .processing {
+                } else if entry.status != .success && perms.canRetry {
                     Button(l.text("重试", "Retry"), action: retry).buttonStyle(HTButtonStyle())
                 }
-                actions
+                actions(perms)
             }
             if player.current == entry.id { PlaybackStrip(id: entry.id, player: player, model: model) }
         }
@@ -340,23 +467,42 @@ private struct HistoryLine: View {
         .accessibilityAction(named: Text(l.text("查看全部内容", "View details")), details)
     }
 
-    private var actions: some View {
+    private func actions(_ perms: HistoryEntryPermissions) -> some View {
         HStack(spacing: 5) {
             if !entry.text.isEmpty { icon("square.on.square", l.text("复制", "Copy")) { copyHistoryText(entry.text) } }
-            icon(player.current == entry.id && player.playing ? "pause" : "play", l.text("播放音频", "Play audio")) {
-                player.toggle(entry.id, model: model)
-            }.disabled(!entry.hasAudio)
-            icon(entry.flagged ? "flag.fill" : "flag", l.text("标记或取消标记", "Toggle flag")) { model.onFlag(entry.id) }
-                .foregroundStyle(entry.flagged ? HTTheme.accent : HTTheme.muted)
+            ZStack {
+                icon(player.current == entry.id && player.playing ? "pause" : "play", perms.audioHelp) {
+                    player.toggle(entry.id, model: model)
+                }
+                .disabled(!perms.canPlay)
+            }
+            .help(perms.audioHelp)
+
+            if perms.isRemote {
+                ZStack {
+                    Image(systemName: "trash")
+                        .frame(width: 20, height: 22)
+                        .foregroundStyle(HTTheme.muted.opacity(0.4))
+                }
+                .help(perms.deleteHelp)
+                .accessibilityLabel(perms.deleteHelp)
+            } else {
+                icon(entry.flagged ? "flag.fill" : "flag", l.text("标记或取消标记", "Toggle flag")) { model.onFlag(entry.id) }
+                    .foregroundStyle(entry.flagged ? HTTheme.accent : HTTheme.muted)
+            }
+
             Menu {
                 Button(l.text("查看全部内容", "View details"), action: details)
                 Divider()
                 Button(l.text("重试", "Retry"), action: retry)
-                    .disabled(!entry.hasAudio || model.retrying.contains(entry.id) || entry.status == .processing)
-                Button(l.text("下载音频", "Download audio")) { download() }.disabled(!entry.hasAudio)
-                if !entry.hasAudio { Text(l.text("无可用录音", "No recording available")) }
+                    .disabled(!perms.canRetry)
+                Button(l.text("下载音频", "Download audio")) { download() }
+                    .disabled(!perms.canDownload)
+                if !perms.canPlay { Text(perms.audioHelp) }
                 Divider()
                 Button(l.text("删除转录", "Delete transcript"), role: .destructive, action: remove)
+                    .disabled(!perms.canDelete)
+                if perms.isRemote { Text(perms.deleteHelp) }
             } label: {
                 Image(systemName: "ellipsis").frame(width: 24, height: 24).contentShape(Rectangle())
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()

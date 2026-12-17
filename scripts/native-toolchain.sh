@@ -65,4 +65,4 @@ PYTHON
 fi
 
 targets=(DictationContracts AudioCapture MacIntegration GoogleProvider OpenAIProvider QwenProvider
-         SessionCore LocalData AppUI DictationApp)
+         SessionCore HeyTypeCloud LocalData AppUI DictationApp)

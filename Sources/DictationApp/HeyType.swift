@@ -3,6 +3,7 @@ import AppUI
 import AudioCapture
 import DictationContracts
 import GoogleProvider
+import HeyTypeCloud
 import LocalData
 import MacIntegration
 import OpenAIProvider
@@ -24,7 +25,41 @@ import SwiftUI
 
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let storage = LocalSettings()
-    private lazy var history = HistoryController(model: preferences)
+    private let deviceInfo = MacDeviceInfo()
+    private lazy var deviceIdentity: DeviceIdentity = {
+        if let url = CloudPaths.deviceFile,
+           let identity = try? FileDeviceIdentityStore(url: url).loadOrCreate() {
+            return identity
+        }
+        return DeviceIdentity()
+    }()
+    private lazy var dictionary: DictionaryStore = {
+        let url = CloudPaths.dictionaryFile
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("heytype-fallback-terms.json")
+        return DictionaryStore(url: url, deviceID: deviceIdentity.id)
+    }()
+    private lazy var history = HistoryController(model: preferences, localDevice: deviceIdentity.id)
+    private lazy var cloudClient: (client: CloudClient, serverDescription: String) = {
+        let resolved = MacCloudServer.resolve()
+        let identity = deviceIdentity
+        let info = deviceInfo
+        let transport = CloudTransport(baseURL: resolved.url, clientHeader: info.clientHeader)
+        let session = AccountSession(
+            transport: transport,
+            store: storage.sessionStore(),
+            deviceInfo: { info.cloudDevice(identity) }
+        )
+        return (CloudClient(transport: transport, account: session), resolved.description)
+    }()
+    private lazy var cloudCoordinator = CloudCoordinator(
+        model: preferences,
+        client: cloudClient.client,
+        history: history,
+        dictionary: dictionary,
+        syncRoot: CloudPaths.syncRoot,
+        serverDescription: cloudClient.serverDescription,
+        hasAnyKey: { [storage] in ProviderID.allCases.contains { storage.hasKey($0) } }
+    )
     private var learnedIDs = [UUID]()
     private var lastSettingsPage: WorkspacePage = .general
     private let recorder = MacAudioRecorder()
@@ -37,11 +72,15 @@ import SwiftUI
             preferences?.settings.qwenEndpoint
         }]
     }()
-    private lazy var learning = CorrectionController(model: preferences, history: history,
+    private lazy var learning = CorrectionController(
+        model: preferences,
+        history: history,
         learner: CorrectionLearner(providers: services),
-        loadKey: { [storage] in try storage.loadKey($0) })
-    private var learnedChange: LearnedTermChange?
-    private var learnedTerm: String? { learnedChange?.term }
+        cloud: { [weak self] in self?.cloudCoordinator.learnerCloud },
+        loadKey: { [storage] in try storage.loadKey($0) }
+    )
+    private var learnedAddition: DictionaryAddition?
+    private var learnedTerm: String? { learnedAddition?.term }
     private var dismissLearnedTermTask: Task<Void, Never>?
     private var hotkeyStarted = false
     private var hotkeyStartFailureReported = false
@@ -61,13 +100,21 @@ import SwiftUI
     private var writebackTestTask: Task<Void, Never>?
     private var writebackTestDelivering = false
 
-    private lazy var preferences = PreferencesModel(settings: storage.load())
+    private lazy var preferences: PreferencesModel = {
+        var loaded = storage.load()
+        if dictionary.migrate(from: loaded) {
+            dictionary.project(into: &loaded)
+            storage.save(loaded)
+        }
+        return PreferencesModel(settings: loaded, localDevice: deviceIdentity.id, dictionary: dictionary)
+    }()
     private lazy var coordinator = SessionCoordinator(
         recorder: recorder,
         target: textTarget,
         providers: services,
         maximumDuration: MacAudioRecorder.maximumDuration,
         accessibilityAllowed: { MacHotkeyMonitor.isTrusted },
+        cloud: cloudCoordinator.sessionService,
         keyForProvider: { [storage] provider in try storage.loadKey(provider) }
     )
 
@@ -83,15 +130,21 @@ import SwiftUI
         bindPreferences()
         coordinator.onChange = { [weak self] in self?.updateSession($0) }
         coordinator.onArchive = { [weak self] in self?.history.enqueue($0) }
+        coordinator.onFailure = { [weak self] in self?.cloudCoordinator.handleFailure($0) }
+        history.onFailure = { [weak self] in self?.cloudCoordinator.handleFailure($0) }
+        cloudCoordinator.onAccountChange = { [weak self] in self?.rebuildMenu() }
+        cloudCoordinator.onPresentPrompt = { [weak self] in self?.ensureWindowVisible() }
         applySettings(preferences.settings)
         history.enqueue()
         refreshPermissions()
         refreshCredentials()
+        cloudCoordinator.start()
         rebuildMenu()
         rebuildMainMenu()
         permissionTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refreshPermissions), userInfo: nil, repeats: true)
 
-        openPage(preferences.configuredProviders.isEmpty ? .connection : .home)
+        let hasCloudSession = (try? storage.sessionStore().load()) != nil
+        openPage((preferences.configuredProviders.isEmpty && !hasCloudSession) ? .connection : .home)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -105,6 +158,7 @@ import SwiftUI
         writebackTestTask?.cancel()
         dismissLearnedTermTask?.cancel()
         cancelLearning()
+        cloudCoordinator.stop()
         hotkey.stop()
         coordinator.cancel()
     }
@@ -127,7 +181,12 @@ import SwiftUI
             let languageChanged = previousSettings?.interfaceLanguage != settings.interfaceLanguage
             storage.save(settings)
             applySettings(settings)
-            if retentionChanged { history.enqueue() }
+            if retentionChanged {
+                history.enqueue()
+                if settings.historyRetention == .disabled {
+                    cloudCoordinator.noteRetentionDisabledIfSynced()
+                }
+            }
             if languageChanged { rebuildMainMenu() }
             rebuildMenu()
         }
@@ -152,6 +211,7 @@ import SwiftUI
                 if preferences.settings.correction.engine.provider == provider { cancelLearning() }
                 coordinator.invalidatePreparedCredential(for: provider)
                 refreshCredentials()
+                cloudCoordinator.keyRemoved(provider)
                 preferences.credentialMessage = nil
             } catch {
                 preferences.credentialMessage = error.localizedDescription
@@ -175,6 +235,21 @@ import SwiftUI
             guard coordinator.prepareHistoryRetry(for: id) else { return }
             guard let service = services.first(where: { $0.id == provider }) else { return }
             history.retry(id, using: service, mode: mode) { [storage] in try storage.loadKey(provider) }
+        }
+        preferences.onRetryHistoryCloud = { [weak self] id, mode in
+            guard let self else { return }
+            guard coordinator.prepareHistoryRetry(for: id) else { return }
+            let cloud = cloudCoordinator.sessionService
+            let resolver = ServiceResolution.resolver(
+                providers: services,
+                keyForProvider: { [storage] in try storage.loadKey($0) },
+                cloud: cloud
+            )
+            history.retry(id, mode: mode, resolver: { settings in
+                var cloudSettings = settings
+                cloudSettings.serviceRoute = .cloud
+                return try await resolver(cloudSettings)
+            }, cloudService: cloud)
         }
     }
 
@@ -212,11 +287,15 @@ import SwiftUI
         learning.cancel()
     }
 
-    private func showLearnedTerm(_ change: LearnedTermChange, ids: [UUID]) {
-        guard coordinator.snapshot.phase == .idle else { return }
+    private func showLearnedTerm(_ addition: DictionaryAddition, ids: [UUID]) {
+        guard coordinator.snapshot.phase == .idle else {
+            dictionary.releaseHold(addition.localID)
+            cloudCoordinator.scheduleSync()
+            return
+        }
         dismissLearnedTerm()
         learnedIDs = ids
-        learnedChange = change
+        learnedAddition = addition
         showPanel(coordinator.snapshot)
         dismissLearnedTermTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
@@ -225,21 +304,24 @@ import SwiftUI
     }
 
     private func undoLearnedTerm(_ term: String) {
-        guard let change = learnedChange, change.term == term else { return }
-        dismissLearnedTerm()
-        var settings = preferences.settings
-        guard change.undo(in: &settings) else { return }
-        preferences.settings = settings
-        if settings.savesSubmission { history.enqueue(.learning(learnedIDs, "undone", nil)) }
+        guard let addition = learnedAddition, addition.term == term else { return }
+        dismissLearnedTerm(releasingHold: false)
+        dictionary.undo(addition)
+        preferences.syncDictionaryFromStore()
+        if preferences.settings.savesSubmission { history.enqueue(.learning(learnedIDs, "undone", nil)) }
         dictionaryLogger.notice("learned correction undone")
     }
 
-    private func dismissLearnedTerm() {
+    private func dismissLearnedTerm(releasingHold: Bool = true) {
         dismissLearnedTermTask?.cancel()
         dismissLearnedTermTask = nil
-        guard learnedTerm != nil else { return }
-        learnedChange = nil
+        guard let addition = learnedAddition else { return }
+        learnedAddition = nil
         statusPanel?.orderOut(nil)
+        if releasingHold {
+            dictionary.releaseHold(addition.localID)
+            cloudCoordinator.scheduleSync()
+        }
     }
 
     private func setLoginEnabled(_ enabled: Bool) {
@@ -455,9 +537,19 @@ import SwiftUI
     }
 
     @objc private func showSettings() { openPage(lastSettingsPage) }
+    @objc private func showAccount() { openPage(.account) }
     @objc private func showHome() { openPage(.home) }
     @objc private func showHistory() { openPage(.history) }
     @objc private func showDictionary() { openPage(.dictionary); preferences.addingTerm = true }
+
+    private func ensureWindowVisible() {
+        if settingsWindow?.isVisible == true {
+            NSApp.activate(ignoringOtherApps: true)
+            settingsWindow?.makeKeyAndOrderFront(nil)
+        } else {
+            openPage(preferences.cloud.signedIn ? .home : .account)
+        }
+    }
 
     private func openPage(_ page: WorkspacePage) {
         preferences.addingTerm = false
@@ -537,6 +629,9 @@ import SwiftUI
         menu.addItem(menuItem(language.text("显示历史记录", "Show History"), #selector(showHistory)))
         menu.addItem(menuItem(language.text("将词汇添加到词典", "Add a Word…"), #selector(showDictionary)))
         menu.addItem(.separator())
+        let accountLabel = preferences.cloud.account.map { language.text("账号：\($0.email)", "Account: \($0.email)") }
+            ?? language.text("账号：未登录", "Account: Not Signed In")
+        menu.addItem(menuItem(accountLabel, #selector(showAccount)))
         let settings = menuItem(language.text("设置…", "Settings…"), #selector(showSettings))
         settings.keyEquivalent = ","
         menu.addItem(settings)

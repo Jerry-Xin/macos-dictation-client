@@ -48,6 +48,7 @@ import SwiftUI
                 ScrollView {
                     VStack(alignment: .leading, spacing: 26) {
                         switch selected {
+                        case .account: AccountPage(model: model)
                         case .connection: connection
                         case .shortcuts: shortcuts
                         case .languages: languages
@@ -293,13 +294,15 @@ import SwiftUI
         }
 
         HTSettingsGroup(l.text("空间与数据", "Storage and data")) {
+            let localCount = model.historyIndex.filter { $0.deviceID == nil || $0.deviceID == model.cloud.localDevice }.count
             LabeledContent(l.text("本机占用", "Storage used"), value: ByteCountFormatter.string(fromByteCount: model.storageBytes, countStyle: .file))
             HStack {
                 Button(l.text("导出语料…", "Export dataset…"), action: model.onShowExport)
                     .buttonStyle(HTButtonStyle(primary: true))
+                    .disabled(localCount == 0)
                 Button(l.text("清空历史…", "Clear History…")) { confirmClear = true }
+                    .disabled(model.historyIndex.isEmpty)
             }
-            .disabled(model.historyIndex.isEmpty)
             if let error = model.historyError { Text(error).foregroundStyle(.red) }
         }
     }

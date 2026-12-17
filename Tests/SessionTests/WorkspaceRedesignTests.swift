@@ -90,7 +90,7 @@ final class WorkspaceRedesignTests: XCTestCase {
 
     func testHT14BNavigationAndLocalizedSettingsCoverAllSectionsOnce() {
         XCTAssertEqual(WorkspacePage.mainPages, [.home, .history, .dictionary])
-        XCTAssertEqual(WorkspacePage.settingsPages, [.general, .shortcuts, .languages, .audio,
+        XCTAssertEqual(WorkspacePage.settingsPages, [.account, .general, .shortcuts, .languages, .audio,
                                                      .personalization, .connection, .privacy, .version])
         XCTAssertEqual(Set(WorkspacePage.mainPages + WorkspacePage.settingsPages), Set(WorkspacePage.allCases))
         for language in [InterfaceLanguage.chinese, .english] {

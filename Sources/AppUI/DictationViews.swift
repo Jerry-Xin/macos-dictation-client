@@ -1,4 +1,7 @@
+import Combine
 import DictationContracts
+import Foundation
+import HeyTypeCloud
 import SwiftUI
 
 @MainActor public final class PreferencesModel: ObservableObject {
@@ -12,8 +15,17 @@ import SwiftUI
     }
 
     @Published public var settings: DictationSettings {
-        didSet { onSettingsChange(settings) }
+        didSet {
+            guard !suppressSettingsCallback else { return }
+            onSettingsChange(settings)
+        }
     }
+    public let cloud: CloudAccountModel
+    public let dictionary: DictionaryStore
+    @Published public internal(set) var dictionaryEntries: [DictionaryEntry] = []
+    private var cloudCancellable: AnyCancellable?
+    private var dictionaryObserver: UUID?
+    private var suppressSettingsCallback = false
     @Published public var microphonePermission: PermissionStep = .request
     @Published public var accessibilityPermission: PermissionStep = .request
     public var microphoneAllowed: Bool { microphonePermission == .allowed }
@@ -56,6 +68,7 @@ import SwiftUI
     public var onShowExport: () -> Void = {}
     public var onFlag: (UUID) -> Void = { _ in }
     public var onRetryHistory: (UUID, ProviderID, DictationMode) -> Void = { _, _, _ in }
+    public var onRetryHistoryCloud: ((UUID, DictationMode) -> Void)?
     public var audioData: (UUID) async throws -> Data = { _ in throw CocoaError(.fileNoSuchFile) }
     public var exportData: ([UUID], URL) async throws -> Void = { _, _ in }
 
@@ -69,8 +82,40 @@ import SwiftUI
     public var onTestWriteback: () -> Void = {}
     public var onSettingsChange: (DictationSettings) -> Void = { _ in }
 
-    public init(settings: DictationSettings) {
-        self.settings = settings
+    public init(settings: DictationSettings, localDevice: UUID = UUID(), dictionary: DictionaryStore? = nil) {
+        let store = dictionary ?? DictionaryStore(
+            url: FileManager.default.temporaryDirectory
+                .appendingPathComponent("heytype-dict-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("terms.json"),
+            deviceID: localDevice
+        )
+        var initial = settings
+        if store.migrate(from: initial) {
+            store.project(into: &initial)
+        }
+        self.settings = initial
+        self.cloud = CloudAccountModel(localDevice: store.deviceID)
+        self.dictionary = store
+        self.dictionaryEntries = store.entries
+        self.cloudCancellable = cloud.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        self.dictionaryObserver = store.observe { [weak self] in
+            Task { @MainActor in self?.syncDictionaryFromStore() }
+        }
+    }
+
+    /// Synchronously refreshes `dictionaryEntries` and projects `DictionaryStore` back into `settings`.
+    public func syncDictionaryFromStore() {
+        let current = dictionary.entries
+        if dictionaryEntries != current { dictionaryEntries = current }
+        var projected = settings
+        dictionary.project(into: &projected)
+        if projected.vocabulary != settings.vocabulary ||
+            projected.termSources != settings.termSources ||
+            projected.termTimestamps != settings.termTimestamps {
+            settings = projected
+        }
     }
 }
 

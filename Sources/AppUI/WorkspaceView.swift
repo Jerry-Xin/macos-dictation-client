@@ -3,17 +3,18 @@ import DictationContracts
 import SwiftUI
 
 public enum WorkspacePage: String, CaseIterable, Identifiable {
-    case home, history, dictionary, connection, shortcuts, languages, audio, general, version, personalization, privacy
+    case home, history, dictionary, account, connection, shortcuts, languages, audio, general, version, personalization, privacy
     public var id: Self { self }
 
     public static let mainPages: [Self] = [.home, .history, .dictionary]
-    public static let settingsPages: [Self] = [.general, .shortcuts, .languages, .audio, .personalization, .connection, .privacy, .version]
+    public static let settingsPages: [Self] = [.account, .general, .shortcuts, .languages, .audio, .personalization, .connection, .privacy, .version]
 
     func title(_ language: InterfaceLanguage) -> String {
         switch self {
         case .home: language.text("首页", "Home")
         case .history: language.text("历史记录", "History")
         case .dictionary: language.text("词典", "Dictionary")
+        case .account: language.text("账号", "Account")
         case .connection: language.text("模型服务", "Providers")
         case .shortcuts: language.text("快捷键", "Shortcuts")
         case .languages: language.text("语言", "Languages")
@@ -30,6 +31,7 @@ public enum WorkspacePage: String, CaseIterable, Identifiable {
         case .home: "house"
         case .history: "clock.arrow.circlepath"
         case .dictionary: "book.closed"
+        case .account: "person.crop.circle"
         case .connection: "cpu"
         case .shortcuts: "keyboard"
         case .languages: "globe"
@@ -108,10 +110,14 @@ struct HTNavigationRow: View {
 
 @MainActor public struct PreferencesView: View {
     @ObservedObject private var model: PreferencesModel
+    @ObservedObject private var cloud: CloudAccountModel
     @State private var previousSettingsPage: WorkspacePage = .general
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
 
-    public init(model: PreferencesModel) { self.model = model }
+    public init(model: PreferencesModel) {
+        self.model = model
+        self.cloud = model.cloud
+    }
 
     public var body: some View {
         HStack(spacing: 0) {
@@ -139,12 +145,61 @@ struct HTNavigationRow: View {
             }
         }
         .sheet(isPresented: $model.exporting) { HistoryExportView(model: model) }
-        .alert(AppVersion.productName, isPresented: Binding(
-            get: { model.notice != nil }, set: { if !$0 { model.notice = nil } }
-        )) {
-            Button(l.text("知道了", "OK")) { model.notice = nil }
+        .sheet(item: $cloud.consent) { prompt in
+            LegalConsentSheet(model: model, prompt: prompt, readOnly: false)
+        }
+        .sheet(item: $cloud.viewingLegal) { prompt in
+            LegalConsentSheet(model: model, prompt: prompt, readOnly: true)
+        }
+        .sheet(isPresented: $cloud.showMergeWizard) {
+            FirstLoginMergeWizardSheet(model: model)
+        }
+        .sheet(isPresented: $cloud.showUsageSheet) {
+            UsageReportSheet(model: model)
+        }
+        .alert(l.text("词典超出启用上限", "Dictionary exceeds active limit"),
+               isPresented: Binding(
+                   get: { cloud.overCapacityCount != nil },
+                   set: { if !$0 { cloud.overCapacityCount = nil } }
+               ),
+               presenting: cloud.overCapacityCount) { _ in
+            Button(l.text("只启用最近加入的 5,000 条", "Enable Newest 5,000 Only")) {
+                cloud.onResolveOverCapacity(true)
+            }
+            Button(l.text("保持当前状态", "Keep Current State"), role: .cancel) {
+                cloud.onResolveOverCapacity(false)
+            }
+        } message: { over in
+            Text(l.text("合并后词典超出上限 \(over) 条（最多同时启用 5,000 条）。未启用词条会保留并以灰色显示。",
+                        "Your merged dictionary exceeds the 5,000 active limit by \(over) terms. Disabled terms remain saved and appear in gray."))
+        }
+        .alert(l.text("同时删除这台 Mac 上传到云端的历史？", "Also delete this Mac's cloud history?"),
+               isPresented: $cloud.confirmRetentionOff) {
+            Button(l.text("同时删除云端历史", "Also Delete Cloud History"), role: .destructive) {
+                model.cloud.onRetentionOff(true)
+            }
+            Button(l.text("仅清空本机", "Clear This Mac Only"), role: .cancel) {
+                model.cloud.onRetentionOff(false)
+            }
         } message: {
-            Text(model.notice ?? "")
+            Text(l.text("确认后将关闭此 Mac 的历史同步，服务端随即删除这台 Mac 已上传的历史。",
+                        "Confirming turns off history sync on this Mac and deletes its uploaded history from the server."))
+        }
+        .alert(AppVersion.productName, isPresented: Binding(
+            get: { model.notice != nil || model.cloud.notice != nil },
+            set: {
+                if !$0 {
+                    model.notice = nil
+                    model.cloud.notice = nil
+                }
+            }
+        )) {
+            Button(l.text("知道了", "OK")) {
+                model.notice = nil
+                model.cloud.notice = nil
+            }
+        } message: {
+            Text(model.notice ?? model.cloud.notice ?? "")
         }
         .tint(HTTheme.accent)
         .foregroundStyle(HTTheme.ink)
@@ -176,6 +231,22 @@ struct HTNavigationRow: View {
                 HTNavigationRow(page: page, language: l, selected: model.page == page) { model.page = page }
             }
             Spacer()
+            Button { model.settingsPage = .account } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: model.cloud.signedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                        .foregroundStyle(model.cloud.signedIn ? HTTheme.accent : HTTheme.muted)
+                    Text(model.cloud.account?.email ?? l.text("登录", "Sign In"))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 13))
+                .foregroundStyle(HTTheme.muted)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             HStack {
                 Button { model.settingsPage = previousSettingsPage } label: {
                     Label(l.text("设置", "Settings"), systemImage: "gearshape")
@@ -291,7 +362,14 @@ struct HomeAction {
     }
 
     private var setup: (page: WorkspacePage, label: String)? {
-        if !model.configuredProviders.contains(model.settings.provider) {
+        if model.settings.serviceRoute == .cloud {
+            if !model.cloud.signedIn {
+                return (.account, l.text("登录 HeyType 或配置 API Key 开始听写", "Sign in to HeyType or add an API key to begin"))
+            }
+            if model.cloud.upgradeRequired {
+                return (.version, DictationError.upgradeRequired.description(in: l))
+            }
+        } else if !model.configuredProviders.contains(model.settings.provider) {
             return (.connection, l.text("配置 \(model.settings.provider.title) API Key 开始听写", "Add your \(model.settings.provider.title) API key to begin"))
         }
         if !model.microphoneAllowed { return (.audio, l.text("允许麦克风访问以开始听写", "Allow microphone access to dictate")) }

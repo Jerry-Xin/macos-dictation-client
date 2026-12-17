@@ -271,9 +271,9 @@ final class LearnDouble: CorrectionProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var k: [String] = []
     init(term: String?) { self.term = term }
-    var keys: [String] { lock.lock(); defer { lock.unlock() }; return k }
+    var keys: [String] { lock.withLock { k } }
     func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
-        lock.lock(); k.append(apiKey); lock.unlock()
+        lock.withLock { k.append(apiKey) }
         return term
     }
 }
@@ -289,5 +289,54 @@ actor Gate {
         isOpen = true
         waiters.forEach { $0.resume() }
         waiters = []
+    }
+}
+
+/// MAC-H-01 … MAC-H-03: history events used by history sync (Mac design 7.2–7.4).
+final class RemoteHistoryEventTests: XCTestCase {
+    private func row(_ text: String, device: UUID?) -> HistoryEntry {
+        var e = HistoryEntry(mode: .dictate, provider: .google, appName: "Notes", text: text, audioDuration: 1, hasAudio: true)
+        e.deviceID = device
+        return e
+    }
+
+    /// MAC-H-01 Copies are inserted without audio and replaced by newer copies; local rows are never overwritten.
+    func testRemoteUpsert() {
+        let other = UUID()
+        let local = row("本机", device: nil)
+        var copy = row("其他设备", device: other)
+        var rows = [local]
+        XCTAssertTrue(HistoryEvent.remoteUpsert([copy]).apply(to: &rows))
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.last?.hasAudio, false)
+        copy.text = "更新"
+        XCTAssertTrue(HistoryEvent.remoteUpsert([copy]).apply(to: &rows))
+        XCTAssertEqual(rows.last?.text, "更新")
+        var forged = local
+        forged.deviceID = other
+        forged.text = "篡改"
+        XCTAssertFalse(HistoryEvent.remoteUpsert([forged]).apply(to: &rows))
+        XCTAssertEqual(rows.first?.text, "本机")
+        XCTAssertFalse(HistoryEvent.remoteUpsert([row("无设备", device: nil)]).apply(to: &rows), "copies need a device")
+    }
+
+    /// MAC-H-02 Cloud deletions remove only copies; turning sync off removes all copies.
+    func testRemoteRemoval() {
+        let me = UUID(), other = UUID()
+        let local = row("本机", device: nil), mine = row("本机（带设备）", device: me)
+        let copyA = row("A", device: other), copyB = row("B", device: other)
+        var rows = [local, mine, copyA, copyB]
+        XCTAssertTrue(HistoryEvent.remoteRemove([copyA.id, local.id]).apply(to: &rows))
+        XCTAssertEqual(rows.map(\.text), ["本机", "本机（带设备）", "B"])
+        let index = rows.map(HistorySummary.init)
+        XCTAssertEqual(HistoryEvent.removeRemoteCopies(localDevice: me).syncTargets(index), [copyB.id])
+        XCTAssertTrue(HistoryEvent.removeRemoteCopies(localDevice: me).apply(to: &rows))
+        XCTAssertEqual(rows.map(\.text), ["本机", "本机（带设备）"])
+    }
+
+    /// MAC-H-03 Ordinary events have no sync targets.
+    func testOrdinaryEventsHaveNoSyncTargets() {
+        XCTAssertNil(HistoryEvent.clear.syncTargets([]))
+        XCTAssertEqual(HistoryEvent.remoteRemove([UUID()]).syncTargets([])?.count, 1)
     }
 }

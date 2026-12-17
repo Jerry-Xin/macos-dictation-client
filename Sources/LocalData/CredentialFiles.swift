@@ -8,7 +8,9 @@ struct CredentialFiles {
     let directory: URL?
     private let maxBytes = 16 * 1024
 
-    private func name(_ provider: ProviderID) -> String { provider.rawValue + ".vdc" }
+    /// `<identifier>.vdc`. For providers the identifier is `ProviderID.rawValue`, so the three existing
+    /// files (`google.vdc`, `openai.vdc`, `qwen.vdc`) keep exactly the same names.
+    private func name(_ id: String) -> String { id + ".vdc" }
 
     private func openDirectory(create: Bool = false) throws -> Int32? {
         guard let directory else { throw CredentialError.storage }
@@ -33,7 +35,7 @@ struct CredentialFiles {
         return fd
     }
 
-    private func metadata(_ provider: ProviderID, in fd: Int32) throws -> stat? {
+    private func metadata(_ provider: String, in fd: Int32) throws -> stat? {
         var info = stat()
         if fstatat(fd, name(provider), &info, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT { return nil }
@@ -44,13 +46,13 @@ struct CredentialFiles {
         return info
     }
 
-    func contains(_ provider: ProviderID) throws -> Bool {
+    func contains(_ provider: String) throws -> Bool {
         guard let dir = try openDirectory() else { return false }
         defer { close(dir) }
         return try metadata(provider, in: dir) != nil
     }
 
-    func read(_ provider: ProviderID) throws -> Data? {
+    func read(_ provider: String) throws -> Data? {
         guard let dir = try openDirectory() else { return nil }
         defer { close(dir) }
         guard let info = try metadata(provider, in: dir) else { return nil }
@@ -66,7 +68,7 @@ struct CredentialFiles {
         return data
     }
 
-    func replace(_ data: Data, for provider: ProviderID) throws {
+    func replace(_ data: Data, for provider: String) throws {
         guard !data.isEmpty, data.count <= maxBytes, let dir = try openDirectory(create: true)
         else { throw CredentialError.storage }
         defer { close(dir) }
@@ -87,7 +89,7 @@ struct CredentialFiles {
         }
     }
 
-    func remove(_ provider: ProviderID) throws {
+    func remove(_ provider: String) throws {
         guard let dir = try openDirectory() else { return }
         defer { close(dir) }
         guard try metadata(provider, in: dir) != nil else { return }

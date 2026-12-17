@@ -59,16 +59,26 @@ struct CredentialVault {
         self.device = device
     }
 
-    func contains(_ provider: ProviderID) -> Bool {
-        (try? files.contains(provider)) == true
+    /// Non-provider entries (e.g. the HeyType session). Must never collide with a `ProviderID` raw value.
+    static let sessionEntry = "heytype-session"
+
+    func contains(_ provider: ProviderID) -> Bool { contains(entry: provider.rawValue) }
+    func remove(_ provider: ProviderID) throws { try remove(entry: provider.rawValue) }
+    func save(_ key: String, for provider: ProviderID) throws { try save(key, entry: provider.rawValue) }
+    func load(_ provider: ProviderID) throws -> String? { try load(entry: provider.rawValue) }
+
+    func contains(entry: String) -> Bool {
+        (try? files.contains(entry)) == true
     }
 
-    func remove(_ provider: ProviderID) throws {
-        try files.remove(provider)
+    func remove(entry: String) throws {
+        try files.remove(entry)
     }
 
-    private func context(for provider: ProviderID) -> Data {
-        Data("com.jerryxin.voicedraft/credentials/v1/\(provider.rawValue)".utf8)
+    /// The derivation context of an entry. For providers it is byte-identical to the original
+    /// `com.jerryxin.voicedraft/credentials/v1/<provider>` so existing files still decrypt.
+    private func context(for entry: String) -> Data {
+        Data("com.jerryxin.voicedraft/credentials/v1/\(entry)".utf8)
     }
 
     private func derive(_ agreement: DeviceAgreement.Result, peer: Data, context: Data) -> SymmetricKey {
@@ -77,12 +87,26 @@ struct CredentialVault {
         )
     }
 
-    func save(_ key: String, for provider: ProviderID) throws {
+    func save(_ key: String, entry provider: String) throws {
         let cleaned = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned.utf8.count <= 1024,
               !cleaned.contains(where: { $0.isWhitespace || $0.isNewline }) else {
             throw CredentialError.invalid
         }
+        try seal(Data(cleaned.utf8), entry: provider)
+    }
+
+    /// Opaque secret data (up to 8 KB), sealed exactly like API keys.
+    func saveSecret(_ data: Data, entry: String) throws {
+        guard !data.isEmpty, data.count <= 8 * 1024 else { throw CredentialError.invalid }
+        try seal(data, entry: entry)
+    }
+
+    func loadSecret(entry: String) throws -> Data? {
+        try open(entry: entry, limit: 8 * 1024)
+    }
+
+    private func seal(_ plaintext: Data, entry provider: String) throws {
         let encoded: Data
         do {
             // Rotate both keys and let GCM choose a fresh nonce on every save.
@@ -90,7 +114,7 @@ struct CredentialVault {
             let agreement = try device.agree(nil, peer)
             let info = context(for: provider)
             let aes = derive(agreement, peer: peer.x963Representation, context: info)
-            let box = try AES.GCM.seal(Data(cleaned.utf8), using: aes,
+            let box = try AES.GCM.seal(plaintext, using: aes,
                                        authenticating: info + agreement.representation)
             guard let sealed = box.combined else { throw CredentialError.unavailable }
             encoded = try JSONEncoder().encode(Record(
@@ -102,7 +126,13 @@ struct CredentialVault {
         try files.replace(encoded, for: provider)
     }
 
-    func load(_ provider: ProviderID) throws -> String? {
+    func load(entry provider: String) throws -> String? {
+        guard let data = try open(entry: provider, limit: 1024) else { return nil }
+        guard let key = String(data: data, encoding: .utf8) else { throw CredentialError.damaged }
+        return key
+    }
+
+    private func open(entry provider: String, limit: Int) throws -> Data? {
         guard let encoded = try files.read(provider) else { return nil }
         do {
             let record = try JSONDecoder().decode(Record.self, from: encoded)
@@ -113,9 +143,8 @@ struct CredentialVault {
             let aes = derive(agreement, peer: record.peer, context: info)
             let data = try AES.GCM.open(AES.GCM.SealedBox(combined: record.sealed),
                                        using: aes, authenticating: info + record.deviceKey)
-            guard !data.isEmpty, data.count <= 1024, let key = String(data: data, encoding: .utf8)
-            else { throw CredentialError.damaged }
-            return key
+            guard !data.isEmpty, data.count <= limit else { throw CredentialError.damaged }
+            return data
         } catch CredentialError.unavailable {
             throw CredentialError.unavailable
         } catch {

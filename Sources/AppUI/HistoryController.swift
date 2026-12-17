@@ -1,11 +1,13 @@
 import DictationContracts
 import Foundation
+import HeyTypeCloud
 import LocalData
 import SessionCore
 import OSLog
 
 private extension HistoryEvent {
     func targets(_ index: [HistorySummary]) -> Set<UUID> {
+        if let sync = syncTargets(index) { return sync }
         switch self {
         case .begin(let e, _): return [e.id]
         case .complete(let id, _), .delivery(let id, _), .abandon(let id), .flag(let id): return [id]
@@ -14,13 +16,54 @@ private extension HistoryEvent {
         case .submission(let group): return Set(group.entryIDs)
         case .learning(let ids, _, _): return Set(ids)
         case .clear: return []
+        default: return []
         }
     }
 }
 
-struct HistoryQuery: Hashable, Sendable {
-    var filter = HistoryFilter.all
-    var text = ""
+/// Which device's records the history list shows (Mac design 7.2). Default: this Mac only.
+public enum HistoryDeviceFilter: Hashable, Sendable {
+    case local, all
+    case device(UUID)
+
+    public func includes(_ deviceID: UUID?, localDevice: UUID?) -> Bool {
+        let isLocal = deviceID == nil || deviceID == localDevice
+        switch self {
+        case .local: return isLocal
+        case .all: return true
+        case .device(let id): return id == localDevice ? isLocal : deviceID == id
+        }
+    }
+
+    private static let key = "heytype.historyDeviceFilter"
+    /// Persisted on this Mac only.
+    public static func saved(_ defaults: UserDefaults = .standard) -> Self {
+        switch defaults.string(forKey: key) {
+        case "all": return .all
+        case let value? where value.hasPrefix("device:"):
+            return UUID(uuidString: String(value.dropFirst(7))).map { .device($0) } ?? .local
+        default: return .local
+        }
+    }
+    public func save(_ defaults: UserDefaults = .standard) {
+        switch self {
+        case .local: defaults.removeObject(forKey: Self.key)
+        case .all: defaults.set("all", forKey: Self.key)
+        case .device(let id): defaults.set("device:\(id.uuidString)", forKey: Self.key)
+        }
+    }
+}
+
+public struct HistoryQuery: Hashable, Sendable {
+    public var filter: HistoryFilter
+    public var text: String
+    public var device: HistoryDeviceFilter
+
+    public init(filter: HistoryFilter = .all, text: String = "", device: HistoryDeviceFilter = .local) {
+        self.filter = filter
+        self.text = text
+        self.device = device
+    }
 }
 
 private struct HistorySnapshot: Sendable {
@@ -39,8 +82,12 @@ private actor HistoryWorker {
     private var matches: [UUID] = []
     private var bytes: Int64 = 0
     private var hasOpened = false
+    private let localDevice: UUID?
 
-    init(_ store: LocalHistory) { self.store = store }
+    init(_ store: LocalHistory, localDevice: UUID?) {
+        self.store = store
+        self.localDevice = localDevice
+    }
 
     func perform(_ event: HistoryEvent?, retention: HistoryRetention, reload: Bool) throws {
         var audio: [UUID:Data] = [:]
@@ -76,7 +123,9 @@ private actor HistoryWorker {
             return HistorySnapshot(index: all, rows: [], more: false, bytes: bytes)
         }
         if cachedQuery != query {
-            let candidates = all.filter { query.filter.includes($0.mode, $0.status) }.map(\.id)
+            let candidates = all.filter {
+                query.filter.includes($0.mode, $0.status) && query.device.includes($0.deviceID, localDevice: localDevice)
+            }.map(\.id)
             matches = try store.matchingIDs(candidates, query: query.text)
             cachedQuery = query
         }
@@ -89,6 +138,13 @@ private actor HistoryWorker {
     }
 
     func records(_ ids: [UUID]) throws -> [HistoryEntry] { try store.records(ids: ids) }
+
+    /// Every record made on this Mac (history sync upload), newest first.
+    func localRecords(retention: HistoryRetention) throws -> [HistoryEntry] {
+        if index == nil { try perform(nil, retention: retention, reload: true) }
+        let ids = (index ?? []).filter { $0.deviceID == nil || $0.deviceID == localDevice }.map(\.id)
+        return try store.records(ids: ids)
+    }
     func matchingIDs(_ ids: [UUID], query: String) throws -> [UUID] { try store.matchingIDs(ids, query: query) }
 
     func retryRequest(_ entry: HistoryEntry, mode: DictationMode, settings: DictationSettings) throws -> ProviderRequest {
@@ -98,7 +154,10 @@ private actor HistoryWorker {
     func wav(_ id: UUID) throws -> Data { try store.wav(for: id) }
     func export(_ ids: [UUID], to folder: URL) throws {
         let requested = Set(ids)
-        let available = (index ?? []).filter { requested.contains($0.id) }.map(\.id)
+        // The dataset is built around recordings: other devices' copies are never exported.
+        let available = (index ?? []).filter {
+            requested.contains($0.id) && ($0.deviceID == nil || $0.deviceID == localDevice)
+        }.map(\.id)
         guard !available.isEmpty, available.count == ids.count else { throw CocoaError(.fileNoSuchFile) }
         try store.export(store.records(ids: available), to: folder)
     }
@@ -117,19 +176,35 @@ private actor HistoryWorker {
     private var completions: [() -> Void] = []
     private var expiryTask: Task<Void, Never>?
     public var busy: Bool { pending != 0 }
+    /// This Mac's device ID (records without a device or with this one are local).
+    public let localDevice: UUID?
+    /// Called for a user deletion of a local record (history sync pushes a `delete`).
+    /// Retention cleanup does not call it: the cloud has its own retention period.
+    public var onUserDeletion: (UUID) -> Void = { _ in }
+    /// Called when a local record is created or updated (triggers debounced history sync push).
+    public var onLocalMutation: () -> Void = {}
+    /// Called when a cloud history retry fails so account/consent/quota notices can be shown.
+    public var onFailure: (Error) -> Void = { _ in }
 
-    public init(model: PreferencesModel, store: LocalHistory = LocalHistory()) {
+    public init(model: PreferencesModel, store: LocalHistory = LocalHistory(), localDevice: UUID? = nil) {
         self.model = model
-        worker = HistoryWorker(store)
+        self.localDevice = localDevice
+        query.device = HistoryDeviceFilter.saved()
+        worker = HistoryWorker(store, localDevice: localDevice)
         limit = model.page == .history ? Self.pageSize : 0
         model.onBrowseHistory = { [weak self] query in self?.browse(query) }
         model.onMoreHistory = { [weak self] in self?.more() }
         model.historyRecords = { [worker] in try await worker.records($0) }
         model.matchHistory = { [worker] in try await worker.matchingIDs($0, query: $1) }
         model.onDeleteHistory = { [weak self] id in
-            self?.model.cancelHistoryLearning(id)
-            self?.retries[id]?.cancel()
-            self?.enqueue(.remove(id))
+            guard let self else { return }
+            // Other devices' copies can only be deleted on their own device.
+            if let summary = model.historyIndex.first(where: { $0.id == id }),
+               let device = summary.deviceID, device != localDevice { return }
+            model.cancelHistoryLearning(id)
+            retries[id]?.cancel()
+            enqueue(.remove(id))
+            onUserDeletion(id)
         }
         model.onClearHistory = { [weak self] in
             self?.model.cancelHistoryLearning(nil)
@@ -142,8 +217,49 @@ private actor HistoryWorker {
         model.exportData = { [worker] in try await worker.export($0, to: $1) }
     }
 
+    // MARK: History sync
+
+    /// Records of this Mac for upload.
+    public func localRecordsForSync() async throws -> [HistoryEntry] {
+        await waitForWrites()
+        return try await worker.localRecords(retention: model.settings.historyRetention)
+    }
+
+    /// Applies a sync event (copies of other devices) and waits until it is written.
+    public func applySync(_ event: HistoryEvent) async {
+        guard model.settings.historyRetention != .disabled else { return }
+        enqueue(event)
+        await waitForWrites()
+    }
+
+    private func waitForWrites() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            flush { continuation.resume() }
+        }
+    }
+
     public func flush(_ completion: @escaping () -> Void) {
         if busy { completions.append(completion) } else { completion() }
+    }
+
+    public func resetDeviceFilter() {
+        query.device = .local
+        if limit > 0 {
+            revision += 1
+            schedule(nil, readOnly: true)
+        }
+    }
+
+    private static func isLocalContentMutation(_ event: HistoryEvent?) -> Bool {
+        guard let event, event.syncTargets([]) == nil else { return false }
+        switch event {
+        case .begin, .complete, .delivery, .submission, .learning, .flag:
+            return true
+        case .abandon, .remove, .clear:
+            return false
+        default:
+            return false
+        }
     }
 
     private func browse(_ value: HistoryQuery?) {
@@ -198,6 +314,9 @@ private actor HistoryWorker {
             do {
                 if !readOnly {
                     try await worker.perform(event, retention: retention, reload: event == nil)
+                    if Self.isLocalContentMutation(event) {
+                        onLocalMutation()
+                    }
                 }
                 guard current == revision else { return }
                 let result = try await worker.page(request, limit: count, retention: retention)
@@ -231,7 +350,16 @@ private actor HistoryWorker {
 
     public func retry(_ id: UUID, using provider: any SpeechProvider, mode: DictationMode,
                key: @escaping () throws -> String?) {
+        retry(id, mode: mode, resolver: { [provider] _ in
+            guard let credential = try key(), !credential.isEmpty else { throw DictationError.invalidCredential }
+            return SessionCredential(provider: provider, credential: credential, route: .byok, historyProvider: provider.id)
+        })
+    }
+
+    public func retry(_ id: UUID, mode: DictationMode, resolver: @escaping ServiceResolver,
+                      cloudService: CloudSessionService? = nil) {
         guard retries[id] == nil, let entry = model.history.first(where: { $0.id == id }),
+              !entry.isRemote(localDevice: localDevice),
               entry.hasAudio, entry.status != .processing, model.settings.historyRetention != .disabled else { return }
         let settings = model.settings
         let l = settings.interfaceLanguage
@@ -244,16 +372,27 @@ private actor HistoryWorker {
                 try Task.checkCancellation()
                 guard model.settings.historyRetention != .disabled, model.historyIndex.contains(where: { $0.id == id }) else { return }
                 let log = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
-                log.notice("retry history id=\(id.uuidString, privacy: .public) provider=\(provider.id.rawValue, privacy: .public) duration=\(request.audio.duration) speech=\(request.audio.hasSpeech)")
                 let start = ProcessInfo.processInfo.systemUptime
                 let attempt: HistoryAttempt
+                var recordedRoute: ServiceRoute?
+                var fallbackProvider = settings.provider
                 do {
                     guard request.audio.hasSpeech else { throw DictationError.emptyAudio }
-                    guard let credential = try key(), !credential.isEmpty else { throw DictationError.invalidCredential }
-                    let result = try await provider.process(request, apiKey: credential)
-                    attempt = HistoryPipeline.attempt(request, provider: provider.id, text: result, language: l)
+                    let resolved = try await resolver(settings)
+                    recordedRoute = resolved.route == .cloud ? .cloud : nil
+                    fallbackProvider = resolved.historyProvider
+                    let serviceLabel = resolved.route == .cloud ? "heytype" : resolved.provider.id.rawValue
+                    log.notice("retry history id=\(id.uuidString, privacy: .public) provider=\(serviceLabel, privacy: .public) duration=\(request.audio.duration) speech=\(request.audio.hasSpeech)")
+                    let result = try await resolved.provider.process(request, apiKey: resolved.credential)
+                    let actualProvider = resolved.route == .cloud
+                        ? (cloudService?.providerForEntry(id) ?? resolved.historyProvider)
+                        : resolved.provider.id
+                    attempt = HistoryPipeline.attempt(request, provider: actualProvider, text: result,
+                                                      language: l, route: recordedRoute)
                 } catch {
-                    attempt = HistoryPipeline.attempt(request, provider: provider.id, error: error, language: l)
+                    onFailure(error)
+                    attempt = HistoryPipeline.attempt(request, provider: fallbackProvider, error: error,
+                                                      language: l, route: recordedRoute)
                 }
                 guard !Task.isCancelled, model.historyIndex.contains(where: { $0.id == id }) else { return }
                 let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)

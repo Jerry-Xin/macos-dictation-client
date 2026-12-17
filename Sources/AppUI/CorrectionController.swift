@@ -1,5 +1,6 @@
 import DictationContracts
 import Foundation
+import HeyTypeCloud
 import OSLog
 import SessionCore
 
@@ -25,6 +26,7 @@ extension HistoryEntry {
     private let model: PreferencesModel
     private let history: HistoryController
     private let learner: CorrectionLearner
+    private let cloud: @MainActor () -> CorrectionLearner.Cloud?
     private let loadKey: @MainActor @Sendable (ProviderID) throws -> String?
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
     private struct Job {
@@ -33,13 +35,19 @@ extension HistoryEntry {
         let task: Task<Void, Never>
     }
     private var jobs: [UUID: Job] = [:]
-    public var onAdded: (LearnedTermChange, [UUID]) -> Void = { _, _ in }
+    public var onAdded: (DictionaryAddition, [UUID]) -> Void = { _, _ in }
+    /// Duration (<= 10 s) the learned term is held from cloud push while the undo notice is active (Mac design 6.4).
+    public var undoHoldSeconds: TimeInterval = 8
 
-    public init(model: PreferencesModel, history: HistoryController, learner: CorrectionLearner,
-                loadKey: @escaping @MainActor @Sendable (ProviderID) throws -> String?) {
+    public init(
+        model: PreferencesModel, history: HistoryController, learner: CorrectionLearner,
+        cloud: @escaping @MainActor () -> CorrectionLearner.Cloud? = { nil },
+        loadKey: @escaping @MainActor @Sendable (ProviderID) throws -> String?
+    ) {
         self.model = model
         self.history = history
         self.learner = learner
+        self.cloud = cloud
         self.loadKey = loadKey
         model.onRelearn = { [weak self] id in self?.retry(id) }
         model.cancelHistoryLearning = { [weak self] id in self?.cancel(containing: id) }
@@ -113,9 +121,10 @@ extension HistoryEntry {
             }
             guard !Task.isCancelled, model.settings.correction == settings,
                   model.settings.learns(original: before, edited: edited) else { return }
+            let activeCloud = settings.engine == .local ? nil : self.cloud()
             logger.notice("learning anchor=\(anchor.uuidString, privacy: .public) manual=\(archived != nil, privacy: .public) segments=\(ids.count, privacy: .public)")
             let result = await learner.identify(original: before, edited: edited, settings: settings,
-                                                anchor: anchor, loadKey: loadKey)
+                                                anchor: anchor, cloud: activeCloud, loadKey: loadKey)
             guard !Task.isCancelled, result.route != .cancelled, model.settings.learnDictionaryCorrections,
                   model.settings.correction == settings else { return }
             if let archived {
@@ -123,16 +132,16 @@ extension HistoryEntry {
             }
             let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             let l = model.settings.interfaceLanguage
-            let cloud = result.route == .model || result.route == .requestFailed
+            let usedModel = result.route == .model || result.route == .requestFailed
+            let modelLabel = activeCloud != nil ? CloudSpeechProvider.learnModel : settings.model
             var status = result.route.rawValue
-            var current = model.settings
             if let term = result.term.flatMap(DictionaryVocabulary.term) {
-                if let change = LearnedTermChange.apply(term, to: &current) {
-                    model.settings = current
+                if let addition = model.dictionary.add(term, source: .auto, hold: undoHoldSeconds) {
+                    model.syncDictionaryFromStore()
                     status = result.route == .requestFailed ? "addedFallback" : "added"
-                    onAdded(change, ids)
+                    onAdded(addition, ids)
                 } else {
-                    status = current.vocabulary.contains(term) ? "duplicate" : "full"
+                    status = model.dictionary.entry(term: term) != nil ? "duplicate" : "full"
                 }
             }
             logger.notice("correction checked anchor=\(anchor.uuidString, privacy: .public) engine=\(settings.engine.rawValue, privacy: .public) route=\(result.route.rawValue, privacy: .public) duration_ms=\(ms, privacy: .public) candidate=\(result.term != nil, privacy: .public) outcome=\(status, privacy: .public)")
@@ -143,7 +152,7 @@ extension HistoryEntry {
             default: model.correctionStatus = l.text("上次云端纠错不可用，已改用本地识别。", "Cloud unavailable. Used local detection.")
             }
             if model.settings.savesSubmission {
-                history.enqueue(.learning(ids, status, cloud ? settings.model : nil))
+                history.enqueue(.learning(ids, status, usedModel ? modelLabel : nil))
                 await withCheckedContinuation { c in self.history.flush { c.resume() } }
             }
         }

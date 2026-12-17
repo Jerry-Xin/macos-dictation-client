@@ -1,6 +1,7 @@
 import CryptoKit
 import DictationContracts
 import Foundation
+import HeyTypeCloud
 @testable import LocalData
 import XCTest
 
@@ -169,5 +170,47 @@ final class CredentialVaultTests: XCTestCase {
         reject(.storage) { try vault.load(.google) }
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
         reject(.storage) { try vault.save("new", for: .google) }
+    }
+
+    /// MAC-V-01 Files written by 0.6.x (name `<provider>.vdc`, context `.../credentials/v1/<provider>`)
+    /// still decrypt after the vault moved to string identifiers. The record below is built with the
+    /// original algorithm verbatim, not through the new code.
+    func testLegacyProviderFilesStillDecrypt() throws {
+        for provider in ProviderID.allCases {
+            let secret = "legacy-\(provider.rawValue)-fixture"
+            let peer = P256.KeyAgreement.PrivateKey().publicKey
+            let agreement = try device.agree(nil, peer)
+            let info = Data("com.jerryxin.voicedraft/credentials/v1/\(provider.rawValue)".utf8)
+            let aes = agreement.secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: peer.x963Representation,
+                                                               sharedInfo: info, outputByteCount: 32)
+            let box = try AES.GCM.seal(Data(secret.utf8), using: aes, authenticating: info + agreement.representation)
+            struct Record: Codable { let version: Int; let deviceKey: Data; let peer: Data; let sealed: Data }
+            let data = try JSONEncoder().encode(Record(version: 1, deviceKey: agreement.representation,
+                                                       peer: peer.x963Representation, sealed: box.combined!))
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let file = directory.appendingPathComponent("\(provider.rawValue).vdc")
+            FileManager.default.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600])
+            XCTAssertEqual(try vault.load(provider), secret, provider.rawValue)
+        }
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)),
+                       ["google.vdc", "openai.vdc", "qwen.vdc"])
+    }
+
+    /// MAC-V-02 The HeyType session is a separate `heytype-session.vdc` entry and never touches API keys.
+    func testSessionEntryIsSeparateFromKeys() throws {
+        try vault.save(fixture, for: .google)
+        let store = VaultSessionTokenStore(vault: vault)
+        XCTAssertNil(try store.load())
+        let session = StoredSession(userID: "u-fictional", email: "someone@example.com", deviceID: "d-1",
+                                    refreshToken: "fictional-refresh-token", refreshExpiresAt: 1, consents: ["privacy": "2026-12-16.1"])
+        try store.save(session)
+        XCTAssertEqual(try store.load(), session)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("heytype-session.vdc").path))
+        XCTAssertFalse(try String(decoding: Data(contentsOf: directory.appendingPathComponent("heytype-session.vdc")), as: UTF8.self)
+            .contains("fictional-refresh-token"), "sealed, never plaintext")
+        try store.clear()
+        XCTAssertNil(try store.load())
+        XCTAssertEqual(try vault.load(.google), fixture)
     }
 }
