@@ -57,4 +57,70 @@ final class CorrectionPipelineTests: XCTestCase {
             XCTAssertFalse(read.canUseRecentDraft)
         }
     }
+
+    @MainActor func testCrossAppSwitchMultiTokenEditAndPlaceholderClearLearnsTermEndToEnd() async throws {
+        struct HydrogenProvider: CorrectionProvider {
+            let id: ProviderID
+            func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
+                XCTAssertEqual(edit.original, "测试一下，然后我这把应该是用的 Gemini 还是哪个模型。")
+                XCTAssertEqual(edit.edited, "测试一下，然后我这把应该是用的 Gemini Hydrogen模型。")
+                return try edit.validatedTerm(from: #"{"old":"还是哪个","new":"Hydrogen"}"#)
+            }
+        }
+
+        let original = "测试一下，然后我这把应该是用的 Gemini 还是哪个模型。"
+        let edited = "测试一下，然后我这把应该是用的 Gemini Hydrogen模型。"
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: original, into: "", at: 0))
+        var read = CorrectionEditorRead(text: original)
+        var sameWindow = true
+        var captured: (String, String, [UUID], String)?
+        let id = UUID()
+        let observer = MacCorrectionObservation(
+            group: ObservedDictation(insertion: span, id: id),
+            observationSeconds: 60,
+            delayedInsertion: nil,
+            canRead: { true },
+            readDraft: { _ in read },
+            readSubmittedDraft: { read },
+            submitButtonAtPoint: { _ in nil },
+            keyboardSearch: false,
+            readPageState: { _ in (sameWindow, nil) },
+            onSubmission: { captured = ($0, $1, $2, $3) },
+            onEnd: { _ in },
+            startedAt: 0
+        )
+        observer.sample(at: 0.1)
+        sameWindow = false
+        read = CorrectionEditorRead(failure: .differentApplication)
+        observer.sample(at: 8.9)
+        observer.handle(.edit, at: 12.0)
+        observer.handle(.enter, at: 14.0)
+        XCTAssertNil(captured)
+
+        sameWindow = true
+        read = CorrectionEditorRead(text: original)
+        observer.sample(at: 25.0)
+        read = CorrectionEditorRead(text: edited)
+        observer.handle(.edit, at: 35.0)
+        observer.sample(at: 35.1)
+        observer.handle(.enter, at: 37.5)
+        read = CorrectionEditorRead(text: "Queue a message...", caretAtStart: true)
+        observer.sample(at: 37.62)
+
+        let submission = try XCTUnwrap(captured)
+        XCTAssertEqual(submission.0, original)
+        XCTAssertEqual(submission.1, edited)
+        XCTAssertEqual(submission.2, [id])
+        XCTAssertEqual(submission.3, "enter")
+
+        let learner = CorrectionLearner(providers: ProviderID.allCases.map { HydrogenProvider(id: $0) })
+        var settings = DictationSettings()
+        settings.followsProvider = true
+        for provider in ProviderID.allCases {
+            settings.provider = provider
+            let outcome = await learner.identify(original: submission.0, edited: submission.1, settings: settings.correction) { _ in "fixture" }
+            XCTAssertEqual(outcome.route, .model)
+            XCTAssertEqual(outcome.term, "Hydrogen")
+        }
+    }
 }

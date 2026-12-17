@@ -225,14 +225,12 @@ final class SubmissionObservationTests: XCTestCase {
     }
 
     // HT-11A, HT-11B
-    @MainActor func testReplacedEditorLostBoundaryPermissionAndDisposalAreTerminal() throws {
-        for reason in ["field", "window", "scope", "permission", "secure", "cleared", "stopped"] {
+    @MainActor func testLostBoundaryPermissionAndDisposalAreTerminal() throws {
+        for reason in ["scope", "permission", "secure", "cleared", "stopped"] {
             let f = try SubmissionFixture()
             let observer = f.make()
             observer.sample(at: 0.5)
             switch reason {
-            case "field": f.read = CorrectionEditorRead(failure: .differentField)
-            case "window": f.read = CorrectionEditorRead(failure: .differentWindow)
             case "scope": f.read = CorrectionEditorRead(text: "other Claude")
             case "permission": f.trusted = false
             case "secure": f.read = CorrectionEditorRead(failure: .secure)
@@ -242,10 +240,6 @@ final class SubmissionObservationTests: XCTestCase {
             default: observer.stop()
             }
             observer.sample(at: 0.7)
-            if reason == "field" {
-                XCTAssertEqual(f.ended, 0)
-                observer.sample(at: 2)
-            }
             XCTAssertEqual(f.ended, 1, reason)
             let reads = f.reads
             f.trusted = true
@@ -260,47 +254,109 @@ final class SubmissionObservationTests: XCTestCase {
 
 extension SubmissionObservationTests {
     @MainActor func testTransientFocusRestoresOnlyVerifiedDraftAndStillSubmitsOnce() throws {
-        for gap in [CorrectionEditorRead.Failure.temporaryFocus, .focusUnavailable, .differentField] {
+        for gap in [CorrectionEditorRead.Failure.differentApplication, .differentWindow,
+                    .temporaryFocus, .focusUnavailable, .differentField] {
             let f = try SubmissionFixture()
             let observer = f.make()
             observer.sample(at: 0.5)
+            f.sameWindow = gap != .differentApplication && gap != .differentWindow
             f.read = CorrectionEditorRead(failure: gap)
             observer.sample(at: 1)
             XCTAssertNil(observer.continuation(matching: "LEFT CloudRIGHT", at: 1.1))
+            // Typing or pressing Return in another app/window/field must neither
+            // falsely submit nor terminate observation before expiry.
+            observer.handle(.edit, at: 8)
+            observer.handle(.enter, at: 9)
+            observer.sample(at: 15)
+            XCTAssertEqual(f.ended, 0)
+            XCTAssertTrue(f.results.isEmpty)
+
+            f.sameWindow = true
             f.set("Cloud")
-            observer.sample(at: 1.7)
+            observer.sample(at: 24)
             f.set("Claude")
-            observer.sample(at: 2)
+            observer.sample(at: 25)
             f.read = CorrectionEditorRead(text: "")
-            observer.handle(.enter, at: 2.1)
-            observer.sample(at: 2.2)
+            observer.handle(.enter, at: 25.1)
+            observer.sample(at: 25.2)
             XCTAssertEqual(f.results.map(\.submitted), ["Claude"])
             XCTAssertEqual(f.ended, 1)
         }
     }
 
-    @MainActor func testFocusGapRejectsStaleEmptyUnrelatedOrUnsafeReplacement() throws {
-        for reason in ["empty", "stale", "other", "window", "secure", "key", "different"] {
+    @MainActor func testFocusGapRejectsExpiredEmptyUnrelatedOrUnsafeReplacement() throws {
+        for reason in ["empty", "expired", "other", "secure", "key", "different"] {
             let f = try SubmissionFixture()
-            let observer = f.make()
+            let observer = f.make(seconds: 60)
             observer.sample(at: 0.5)
             XCTAssertTrue(observer.acceptsRebuiltDraft("LEFT CloudRIGHT"))
             XCTAssertFalse(observer.acceptsRebuiltDraft("LEFT unrelatedRIGHT"))
             f.read = CorrectionEditorRead(failure: .temporaryFocus)
-            f.sameWindow = reason != "window"
             observer.sample(at: 0.55)
-            if reason == "key" { observer.handle(.enter, at: 0.56) }
+            if reason == "key" {
+                observer.handle(.enter, at: 0.56)
+                XCTAssertEqual(f.ended, 0)
+                XCTAssertTrue(f.results.isEmpty)
+                continue
+            }
+            if reason == "different" {
+                f.read = CorrectionEditorRead(failure: .differentField)
+                observer.sample(at: 0.6)
+                observer.handle(.enter, at: 0.7)
+                XCTAssertEqual(f.ended, 0)
+                XCTAssertTrue(f.results.isEmpty)
+                continue
+            }
             f.set("Cloud")
             if reason == "empty" { f.read = CorrectionEditorRead(text: "") }
             if reason == "other" { f.set("new message") }
             if reason == "secure" { f.read = CorrectionEditorRead(failure: .secure) }
-            if reason == "different" { f.read = CorrectionEditorRead(failure: .differentField) }
-            observer.sample(at: reason == "stale" ? 2 : 0.6)
-            if reason == "different" { observer.handle(.enter, at: 0.7) }
+            observer.sample(at: reason == "expired" ? 61 : 0.6)
             XCTAssertEqual(f.ended, 1, reason)
-            f.clear(observer, at: 2.1)
+            f.clear(observer, at: 61.1)
             XCTAssertTrue(f.results.isEmpty)
         }
+    }
+
+    @MainActor func testPlaceholderResetAfterEnterVerifiesSubmissionEvenWithPrefixAndRejectsIMENewline() throws {
+        for (prefix, initial, edited, placeholder) in [
+            ("", "测试一下，应该是用的 Gemini 还是哪个模型。", "测试一下，应该是用的 Gemini Hydrogen模型。", "Queue a message..."),
+            ("报错日志：\n", "另外一个任务窗口报这个错，octo窗口里面怎么解决。", "另外一个任务窗口报这个错，Octo窗口里面怎么解决。", "Ask anything..."),
+            ("", "请问这个问题怎么配置？", "请问这个问题怎么配置好？", "请输入消息…")
+        ] {
+            let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: initial, into: prefix, at: prefix.utf16.count))
+            let group = ObservedDictation(insertion: span, id: UUID())
+            let f = try SubmissionFixture(group: group)
+            let observer = f.make(seconds: 60)
+            observer.sample(at: 0.2)
+            // Switch to another app for 18 seconds, press Return there, then switch back.
+            f.sameWindow = false
+            f.read = CorrectionEditorRead(failure: .differentApplication)
+            observer.sample(at: 3.0)
+            observer.handle(.enter, at: 10.0)
+            f.sameWindow = true
+            // Return with the multi-token edit already applied or edited right after returning.
+            f.set(edited)
+            observer.sample(at: 21.0)
+            XCTAssertEqual(f.ended, 0)
+            observer.handle(.enter, at: 22.0)
+            // Simulate an Electron/ProseMirror composer rendering a CSS ::before placeholder on send.
+            f.read = CorrectionEditorRead(text: placeholder, caretAtStart: false)
+            observer.sample(at: 22.12)
+            XCTAssertEqual(f.results, [.init(original: initial, submitted: edited, ids: group.anchorIDs, action: "enter")])
+            XCTAssertEqual(f.ended, 1)
+        }
+
+        // Bare ASCII pinyin committed into Chinese by a 3rd-party IME on Return (caret at end, not 0) must NOT submit.
+        let pinyinSpan = try XCTUnwrap(DictatedCorrectionSpan(inserting: "nihao", into: "", at: 0))
+        let pinyinFixture = try SubmissionFixture(group: ObservedDictation(insertion: pinyinSpan, id: UUID()))
+        let pinyinObserver = pinyinFixture.make()
+        pinyinObserver.sample(at: 0.2)
+        pinyinObserver.handle(.enter, at: 1.0)
+        pinyinFixture.read = CorrectionEditorRead(text: "你好", caretAtStart: false)
+        pinyinObserver.sample(at: 1.1)
+        XCTAssertTrue(pinyinFixture.results.isEmpty)
+        XCTAssertEqual(pinyinFixture.ended, 0)
     }
 
     func testRebuiltFieldNeedsMatchingGeometryAndIdentifierOrParent() {

@@ -260,25 +260,31 @@ private final class QAHost: NSObject, NSApplicationDelegate {
         guard let span = DictatedCorrectionSpan(inserting: text, into: "", at: 0) else { return }
         history.enqueue(.begin(row, nil))
         var sample = CorrectionEditorRead(text: text)
+        var sameWindow = true
         model.writebackTestMessage = "QA · 未确认提交"
         let observer = MacCorrectionObservation(group: ObservedDictation(insertion: span, id: row.id),
             observationSeconds: 60, delayedInsertion: nil, canRead: { true },
             readDraft: { _ in sample }, readSubmittedDraft: { sample }, submitButtonAtPoint: { _ in nil },
-            keyboardSearch: false, readPageState: { _ in (true, nil) },
+            keyboardSearch: false, readPageState: { _ in (sameWindow, nil) },
             onSubmission: { [weak self] before, after, ids, action in
-                self?.model.writebackTestMessage = "QA · 已恢复焦点并确认提交"
+                self?.model.writebackTestMessage = "QA · 已跨窗口恢复焦点并确认提交"
                 self?.learning.submitted(original: before, edited: after, ids: ids, action: action)
             }, onEnd: { _ in }, startedAt: 0)
         observer.sample(at: 0)
-        sample = CorrectionEditorRead(failure: .differentField)
-        observer.sample(at: 0.2)
+        sameWindow = false
+        sample = CorrectionEditorRead(failure: .differentApplication)
+        observer.sample(at: 2.0)
+        observer.handle(.edit, at: 5.0)
+        observer.handle(.enter, at: 6.0)
+        sameWindow = true
         sample = CorrectionEditorRead(text: text)
-        observer.sample(at: 0.6)
+        observer.sample(at: 18.0)
         sample = CorrectionEditorRead(text: "林晓霖是本次演示的联系人。")
-        observer.sample(at: 1)
-        sample = CorrectionEditorRead(text: "")
-        observer.handle(.enter, at: 1.1)
-        observer.sample(at: 1.2)
+        observer.handle(.edit, at: 19.0)
+        observer.sample(at: 19.2)
+        observer.handle(.enter, at: 19.5)
+        sample = CorrectionEditorRead(text: "Queue a message...", caretAtStart: true)
+        observer.sample(at: 19.65)
     }
 
     @objc private func settings() { model.settingsPage = .general }

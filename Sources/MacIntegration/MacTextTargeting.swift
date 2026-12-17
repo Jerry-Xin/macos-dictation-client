@@ -409,8 +409,8 @@ public final class MacTextTargeting: TextTargeting {
             group: group, observationSeconds: observationSeconds,
             delayedInsertion: needsReadback ? insertion.observationBounds() : nil,
             canRead: {
-                AXIsProcessTrusted() && !IsSecureEventInputEnabled()
-                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid
+                AXIsProcessTrusted()
+                    && NSRunningApplication(processIdentifier: target.focus.pid)?.isTerminated == false
             },
             readDraft: { [weak self] button in
                 guard let self else { return CorrectionEditorRead(failure: .ownerUnavailable) }
@@ -494,11 +494,11 @@ public final class MacTextTargeting: TextTargeting {
         at target: Snapshot, allowingFocusOn button: AXUIElement? = nil, afterSubmission: Bool = false
     ) -> CorrectionEditorRead {
         guard AXIsProcessTrusted() else { return CorrectionEditorRead(failure: .permissionDenied) }
-        guard !IsSecureEventInputEnabled() else { return CorrectionEditorRead(failure: .secure) }
         guard let application = NSWorkspace.shared.frontmostApplication,
               application.processIdentifier == target.focus.pid else {
             return CorrectionEditorRead(failure: .differentApplication)
         }
+        guard !IsSecureEventInputEnabled() else { return CorrectionEditorRead(failure: .secure) }
         guard !isSecureField(target.focus.field) else { return CorrectionEditorRead(failure: .secure) }
         if afterSubmission {
             if let current = focusedField(in: application), !target.focus.matches(current),
@@ -513,7 +513,10 @@ public final class MacTextTargeting: TextTargeting {
             guard let current = focusedField(in: application) else { return CorrectionEditorRead(failure: .focusUnavailable) }
             guard CFEqual(current.window, target.focus.window) else { return CorrectionEditorRead(failure: .differentWindow) }
             guard !isSecureField(current.field) else { return CorrectionEditorRead(failure: .secure) }
-            guard CFEqual(current.field, target.focus.field) || button.map({ CFEqual(current.field, $0) }) == true else {
+            let allowsButtonFocus = button.map {
+                CFEqual(current.field, $0) || (!looksLikeEditor(current.field) && !isSecureField(current.field))
+            } == true
+            guard CFEqual(current.field, target.focus.field) || allowsButtonFocus else {
                 return CorrectionEditorRead(failure: looksLikeEditor(current.field) ? .differentField : .temporaryFocus)
             }
             guard writebackCapability(of: target.focus.field, web: target.web) != .denied else {
@@ -528,8 +531,18 @@ public final class MacTextTargeting: TextTargeting {
         let placeholder = afterSubmission
             ? (attribute("AXPlaceholderValue", in: target.focus.field) as? String ?? target.placeholder)
             : target.placeholder
+        let caretAtStart: Bool
+        if afterSubmission {
+            if let range = selectionRange(in: target.focus.field) {
+                caretAtStart = range.location == 0 && range.length == 0
+            } else {
+                caretAtStart = true
+            }
+        } else {
+            caretAtStart = false
+        }
         return CorrectionEditorRead(text: target.web ? normalizeWebLineEndings(contents) : contents,
-                                    placeholder: placeholder)
+                                    placeholder: placeholder, caretAtStart: caretAtStart)
     }
 
     private func correctionSubmitButton(at point: CGPoint, in target: Snapshot) -> MacCorrectionObservation.SubmitButton? {
@@ -547,7 +560,8 @@ public final class MacTextTargeting: TextTargeting {
             guard belongsToWindow(candidate, pid: target.focus.pid, window: target.focus.window) else { break }
             if attribute(kAXRoleAttribute, in: candidate) as? String == kAXButtonRole {
                 guard
-                    CFEqual(current.field, target.focus.field) || CFEqual(current.field, candidate),
+                    CFEqual(current.field, target.focus.field) || CFEqual(current.field, candidate)
+                        || (!looksLikeEditor(current.field) && !isSecureField(current.field)),
                     let kind = correctionSubmitButtonKind(candidate),
                     !target.web || sharesWebArea(target.focus.field, candidate, window: target.focus.window),
                     let frame = correctionButtonFrame(candidate), frame.contains(point)

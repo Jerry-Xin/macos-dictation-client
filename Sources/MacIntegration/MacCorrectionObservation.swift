@@ -130,6 +130,13 @@ private func correctionText(_ value: String) -> String {
     value.trimmingCharacters(in: correctionPadding)
 }
 
+private func sharedAffixCharacters(_ lhs: String, _ rhs: String) -> Int {
+    let head = zip(lhs, rhs).prefix { $0 == $1 }.count
+    let tail = zip(lhs.dropFirst(head).reversed(), rhs.dropFirst(head).reversed())
+        .prefix { $0 == $1 }.count
+    return head + tail
+}
+
 /// IDs follow recording order even when the user inserts at the beginning
 /// of an earlier segment. The combined span keeps text in editor order.
 struct ObservedDictation {
@@ -230,12 +237,21 @@ struct CorrectionDraftState {
         return Int((time - latest.time) * 1000)
     }
 
-    func canResume(_ contents: String) -> Bool {
+    func canResume(_ contents: String, rebuiltEditor: Bool = false) -> Bool {
         guard !awaitingPasteReadback, clearedAt == nil, let latest,
               let current = span.editedText(in: contents), !correctionText(current).isEmpty else { return false }
-        if correctionText(current) == correctionText(latest.text) { return true }
-        // An edit during a focus gap needs a matching surrounding sentence.
-        return span.withInsertedText(latest.text)?.matchesDelayedBaseline(contents, mayContainUserEdit: true) == true
+        let previous = correctionText(latest.text)
+        let candidate = correctionText(current)
+        if candidate == previous || candidate.lowercased() == previous.lowercased() { return true }
+        guard CorrectionEdit(original: latest.text, edited: current) != nil else { return false }
+        let shared = sharedAffixCharacters(previous, candidate)
+        if rebuiltEditor {
+            return shared >= 10
+        }
+        if DictionaryCorrection.learnedTerm(original: latest.text, edited: current) != nil, shared >= 2 {
+            return true
+        }
+        return shared >= min(10, max(3, min(previous.count, candidate.count) / 2))
     }
 
     func recentDraft(before time: TimeInterval) -> String? {
@@ -261,8 +277,9 @@ struct CorrectionEditorRead {
 
     let text: String?
     let status: String
+    let caretAtStart: Bool
 
-    init(text: String, placeholder: String? = nil) {
+    init(text: String, placeholder: String? = nil, caretAtStart: Bool = false) {
         let visible = correctionText(text)
         if visible.isEmpty {
             self.text = ""
@@ -274,15 +291,30 @@ struct CorrectionEditorRead {
             self.text = text
             status = "nonempty"
         }
+        self.caretAtStart = caretAtStart
     }
 
     init(failure: Failure) {
         text = nil
         status = failure.rawValue
+        caretAtStart = false
     }
 
     var canUseRecentDraft: Bool {
         text == "" || status == Failure.textUnavailable.rawValue
+    }
+
+    var pausesObservation: Bool {
+        switch status {
+        case Failure.differentApplication.rawValue,
+             Failure.differentWindow.rawValue,
+             Failure.differentField.rawValue,
+             Failure.focusUnavailable.rawValue,
+             Failure.temporaryFocus.rawValue:
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -376,7 +408,6 @@ final class MacCorrectionObservation {
     private var submissionCount = 0
     private var lastSampleStatus: String?
     private var lostFocusAt: TimeInterval?
-    private static let focusGrace: TimeInterval = 1.2
 
     init(
         group: ObservedDictation,
@@ -431,7 +462,7 @@ final class MacCorrectionObservation {
     }
 
     func acceptsRebuiltDraft(_ text: String) -> Bool {
-        !stopped && pending == nil && draft.canResume(text)
+        !stopped && pending == nil && draft.canResume(text, rebuiltEditor: true)
     }
 
     func continuation(matching contents: String, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> ObservedDictation? {
@@ -503,15 +534,9 @@ final class MacCorrectionObservation {
     /// Never use the contents of an unrelated field. Only the original editor
     /// or a verified rebuilt control can provide the next nonempty read.
     private func scopedDraft(at time: TimeInterval, button: AXUIElement?) -> CorrectionEditorRead? {
-        if let lostFocusAt, time - lostFocusAt > Self.focusGrace {
-            stop(reason: "focus_recovery_timeout")
-            return nil
-        }
         let read = readDraft(button)
-        if read.status == CorrectionEditorRead.Failure.differentField.rawValue ||
-            read.status == CorrectionEditorRead.Failure.focusUnavailable.rawValue ||
-            read.status == CorrectionEditorRead.Failure.temporaryFocus.rawValue {
-            guard readPageState(false).sameWindow, draft.clearedAt == nil else {
+        if read.pausesObservation {
+            guard draft.clearedAt == nil else {
                 stop(reason: "window_or_draft_lost")
                 return nil
             }
@@ -522,8 +547,13 @@ final class MacCorrectionObservation {
             return nil
         }
         if let since = lostFocusAt {
-            guard let text = read.text, draft.canResume(text) else {
-                stop(reason: read.text == nil ? read.status : "unverified_resume")
+            if !draft.awaitingPasteReadback {
+                guard let text = read.text, draft.canResume(text) else {
+                    stop(reason: read.text == nil ? read.status : "unverified_resume")
+                    return nil
+                }
+            } else if read.text == nil && !read.canUseRecentDraft {
+                stop(reason: read.status)
                 return nil
             }
             lostFocusAt = nil
@@ -542,7 +572,7 @@ final class MacCorrectionObservation {
         }
         let page = readPageState(submission.searchOrigin != nil)
         guard page.sameWindow else {
-            stop(reason: "different_window")
+            endAttempt("different_window", at: now)
             return
         }
         if let origin = submission.searchOrigin, let destination = page.url, origin != destination {
@@ -560,14 +590,44 @@ final class MacCorrectionObservation {
             logger.notice("post-submit read anchor=\(self.anchorID, privacy: .public) attempt=\(submission.attempt, privacy: .public) status=\(read.status, privacy: .public) elapsed_ms=\(elapsed, privacy: .public)")
         }
         guard let contents = read.text else {
-            if !read.canUseRecentDraft { stop(reason: read.status) }
+            if read.pausesObservation {
+                endAttempt(read.status, at: now)
+            } else if !read.canUseRecentDraft {
+                stop(reason: read.status)
+            }
             return
         }
+        let priorFull = group.span.fullDraft(containing: submission.draft)
         if contents.isEmpty {
             finish(submission, evidence: "original editor cleared", at: now)
+        } else if Self.resetsToPlaceholder(before: priorFull, submitted: submission.submittedText,
+                                           after: contents, caretAtStart: read.caretAtStart) {
+            finish(submission, evidence: "original editor reset to placeholder", at: now)
         } else if let updated = observeDraft(contents, at: now), updated != submission.draft {
-            endAttempt("draft_changed_after_event")
+            endAttempt("draft_changed_after_event", at: now)
         }
+    }
+
+    /// Rich-text and Electron composers often render empty-state CSS `::before`
+    /// placeholders inside `AXValue` without populating `AXPlaceholderValue`, and
+    /// may swap the idle prompt for a running/queued prompt immediately on send.
+    private static func resetsToPlaceholder(
+        before priorFull: String, submitted: String, after contents: String, caretAtStart: Bool
+    ) -> Bool {
+        let before = correctionText(priorFull)
+        let after = correctionText(contents)
+        let target = correctionText(submitted)
+        guard !before.isEmpty, !after.isEmpty, !target.isEmpty else { return false }
+        guard !after.contains(target), !after.contains(before), !before.contains(after) else { return false }
+        let compactBefore = String(before.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        let compactAfter = String(after.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) })
+        guard compactBefore != compactAfter, !compactAfter.contains(compactBefore) else { return false }
+        if !caretAtStart, before.count <= 16,
+           before.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            return false
+        }
+        let shared = sharedAffixCharacters(before, after)
+        return shared <= 1 && shared * 3 < before.count
     }
 
     private func handle(_ event: NSEvent) {
@@ -610,17 +670,21 @@ final class MacCorrectionObservation {
         case .enter:
             click = nil
             let before = draftBeforeSubmission(at: time, button: nil)
+            if before.readStatus == "focus_lost" {
+                endAttempt("focus_lost", at: time)
+                return
+            }
             beginSubmission(.enter, capture: before, searchOrigin: searchPageAtSample, at: time)
         case .edit, .cancelAttempt:
             endAttempt("other_key", at: time)
             click = nil
-            if case .edit = input { draft.noteEditInput(at: time) }
+            if case .edit = input, lostFocusAt == nil { draft.noteEditInput(at: time) }
         case .mouseDown(let point):
             endAttempt("other_click", at: time)
             click = nil
             if let button = submitButtonAtPoint(point) {
                 let before = draftBeforeSubmission(at: time, button: button.element)
-                guard !stopped else { return }
+                guard !stopped, before.readStatus != "focus_lost" else { return }
                 let origin = button.kind == .search ? readPageState(true).url : nil
                 click = Click(button: button, timestamp: time, capture: before, searchOrigin: origin)
             }
