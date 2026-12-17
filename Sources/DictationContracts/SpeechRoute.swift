@@ -1,6 +1,7 @@
 import Foundation
 
 public enum GoogleDictationModel: String, Codable, CaseIterable, Sendable {
+    case hydrogen4 = "gemini-4-hydrogen"
     case flash38 = "gemini-3.8-flash"
     case flash36 = "gemini-3.6-flash"
     case transcribe = "gemini-transcribe-1"
@@ -8,13 +9,14 @@ public enum GoogleDictationModel: String, Codable, CaseIterable, Sendable {
     public var modelID: String { rawValue }
     public var thinkingLevel: String? {
         switch self {
-        case .flash38: "low"
+        case .hydrogen4, .flash38: "low"
         case .flash36: "minimal"
         case .transcribe: nil
         }
     }
     public var title: String {
         switch self {
+        case .hydrogen4: GoogleFlashModel.hydrogen4.title
         case .flash38: GoogleFlashModel.flash38.title
         case .flash36: GoogleFlashModel.flash36.title
         case .transcribe: "Gemini Transcribe 1 · SMART"
@@ -24,12 +26,13 @@ public enum GoogleDictationModel: String, Codable, CaseIterable, Sendable {
 
 /// Translation, SMART polishing and dictionary learning can use the full list.
 public enum GoogleFlashModel: String, Codable, CaseIterable, Sendable {
+    case hydrogen4 = "gemini-4-hydrogen"
     case flash38 = "gemini-3.8-flash"
     case flash36 = "gemini-3.6-flash"
     case flash35Lite = "gemini-3.5-flash-lite"
 
     // Restrict spoken instructions until Lite is reliable on edits and questions.
-    public static let instructionModels: [Self] = [.flash38, .flash36]
+    public static let instructionModels: [Self] = [.hydrogen4, .flash38, .flash36]
 
     public static func options(for mode: DictationMode) -> [Self] {
         switch mode {
@@ -43,6 +46,7 @@ public enum GoogleFlashModel: String, Codable, CaseIterable, Sendable {
     public var modelID: String { rawValue }
     public var title: String {
         switch self {
+        case .hydrogen4: "Gemini 4 Hydrogen"
         case .flash38: "Gemini 3.8 Flash"
         case .flash36: "Gemini 3.6 Flash"
         case .flash35Lite: "Gemini 3.5 Flash-Lite"
@@ -62,8 +66,8 @@ public struct SpeechRoute: Sendable {
     public let languageHint: String?
 
     public init(provider: ProviderID, mode: DictationMode, googleModel: GoogleDictationModel,
-                googleAskModel: GoogleFlashModel = .flash38, googleTranslationModel: GoogleFlashModel = .flash38,
-                googleRewriteModel: GoogleFlashModel = .flash38, languageHint: String? = nil,
+                googleAskModel: GoogleFlashModel = .hydrogen4, googleTranslationModel: GoogleFlashModel = .hydrogen4,
+                googleRewriteModel: GoogleFlashModel = .hydrogen4, languageHint: String? = nil,
                 qwenEndpoint: QwenEndpoint? = nil) {
         usesUSASR = provider == .qwen && mode == .verbatim && qwenEndpoint?.isUS == true
         self.provider = provider

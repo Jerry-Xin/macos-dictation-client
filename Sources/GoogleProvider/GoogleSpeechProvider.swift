@@ -343,8 +343,8 @@ extension GoogleSpeechProvider: CorrectionProvider {
     public func identify(_ edit: CorrectionEdit, model: String, apiKey: String,
                          timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> String? {
         var config: [String: Any] = ["max_output_tokens": 256]
-        if GoogleFlashModel(rawValue: model) != nil {
-            config = ["thinking_level": "low", "max_output_tokens": 1_024]
+        if let choice = GoogleFlashModel(rawValue: model) {
+            config = ["thinking_level": "low", "max_output_tokens": choice == .hydrogen4 ? 32_768 : 1_024]
         }
         let body: [String: Any] = [
             "model": model, "store": false, "input": try edit.json(),

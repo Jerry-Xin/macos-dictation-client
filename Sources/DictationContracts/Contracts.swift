@@ -113,9 +113,9 @@ public struct ProviderRequest: Sendable {
         audio: AudioRecording, mode: DictationMode, vocabulary: [String] = [],
         targetLanguage: String = "English", selectedText: String? = nil, style: String? = nil,
         languageHint: String? = nil, writingVariant: String? = nil,
-        googleModel: GoogleDictationModel = .flash38, googleAskModel: GoogleFlashModel = .flash38,
-        googleTranslationModel: GoogleFlashModel = .flash38, googleRewriteModel: GoogleFlashModel = .flash38,
-        googlePolishModel: GoogleFlashModel = .flash38, qwenEndpoint: QwenEndpoint? = nil
+        googleModel: GoogleDictationModel = .hydrogen4, googleAskModel: GoogleFlashModel = .hydrogen4,
+        googleTranslationModel: GoogleFlashModel = .hydrogen4, googleRewriteModel: GoogleFlashModel = .hydrogen4,
+        googlePolishModel: GoogleFlashModel = .hydrogen4, qwenEndpoint: QwenEndpoint? = nil
     ) {
         self.qwenEndpoint = qwenEndpoint
         self.googleModel = googleModel

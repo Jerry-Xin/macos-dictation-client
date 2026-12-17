@@ -53,10 +53,10 @@ python3 -m venv .build/dmg-tools
 
 | 功能 | Google 默认 | Google 其他选项 | OpenAI | Qwen |
 |---|---|---|---|---|
-| 智能听写 | Gemini 3.8 Flash | 3.6 Flash、Transcribe 1 SMART | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| 随便问、选区改写 | Gemini 3.8 Flash | 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| 翻译 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| Transcribe SMART 文风润色 | Gemini 3.8 Flash | 3.6 Flash、3.5 Flash-Lite | 不适用 | — |
+| 智能听写 | Gemini 4 Hydrogen | 3.8 Flash、3.6 Flash、Transcribe 1 SMART | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| 随便问、选区改写 | Gemini 4 Hydrogen | 3.8 Flash、3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| 翻译 | Gemini 4 Hydrogen | 3.8 Flash、3.6 Flash、3.5 Flash-Lite | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Transcribe SMART 文风润色 | Gemini 4 Hydrogen | 3.8 Flash、3.6 Flash、3.5 Flash-Lite | 不适用 | — |
 | 逐字转写 | Gemini Transcribe 1 VERBATIM | 无 | GPT Transcribe | Audio 3.1 ASR Flash（美国使用 Qwen3 ASR Flash） |
 
 **Qwen 配置**　在「设置 → 模型服务 → Qwen」填写 API URL 和同地域的百炼 API Key，点击「保存」。将默认地址 `https://{workspaceId}.cn-beijing.maas.aliyuncs.com` 中的 `{workspaceId}`（含花括号）替换为[真实业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)。新加坡将 `cn-beijing` 改为 `ap-southeast-1`，美国弗吉尼亚改为 `us-east-1`。应用自动拼接 Omni 和 ASR 请求路径。修改配置后，后续请求和历史重试使用新地址，不会自动切换地域。
@@ -89,7 +89,7 @@ Google、OpenAI 和 Qwen 的密钥分别保存在 `~/Library/Application Support
 
 | 听写供应商 | 默认词典模型 | 其他选项 |
 |---|---|---|
-| Google | Gemini 3.8 Flash | Gemini 3.6 Flash、Gemini 3.5 Flash-Lite |
+| Google | Gemini 4 Hydrogen | Gemini 3.8 Flash、Gemini 3.6 Flash、Gemini 3.5 Flash-Lite |
 | OpenAI | GPT-6 Luna | 暂无，界面只展示模型名称 |
 | Qwen | Qwen3.8 Flash | 暂无，界面只展示模型名称 |
 

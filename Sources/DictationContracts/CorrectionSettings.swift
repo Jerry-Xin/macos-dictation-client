@@ -23,7 +23,7 @@ public enum CorrectionEngine: String, CaseIterable, Codable, Sendable {
     public var defaultModel: String {
         switch self {
         case .local: ""
-        case .google: GoogleFlashModel.flash38.modelID
+        case .google: GoogleFlashModel.hydrogen4.modelID
         case .openAI: "gpt-6-luna"
         case .qwen: "qwen3.8-flash"
         }
@@ -41,7 +41,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
         didSet { if !Self.timeoutOptions.contains(timeoutSeconds) { timeoutSeconds = Self.defaultTimeout } }
     }
 
-    private var modelDefaultsRevision = 2
+    private var modelDefaultsRevision = 3
 
     public init() {}
 
@@ -58,6 +58,7 @@ public struct CorrectionSettings: Codable, Equatable, Sendable {
         openAIModel = try data.decodeIfPresent(String.self, forKey: .openAIModel) ?? openAIModel
         let revision = try data.decodeIfPresent(Int.self, forKey: .modelDefaultsRevision) ?? 1
         if (revision < 2 && googleModel == "gemini-3.5-flash-lite") ||
+            (revision < 3 && googleModel == "gemini-3.8-flash") ||
             !CorrectionEngine.google.supportedModels.contains(googleModel) {
             googleModel = CorrectionEngine.google.defaultModel
         }

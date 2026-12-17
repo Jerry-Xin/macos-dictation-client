@@ -84,13 +84,13 @@ Switch providers in **Settings → Providers**. The model list and key status fo
 
 | Task | Google default | Other Google options | OpenAI | Qwen |
 |---|---|---|---|---|
-| Smart dictation | Gemini 3.8 Flash | Gemini 3.6 Flash, Transcribe 1 SMART | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| Ask by Voice | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| Rewrite Selection | Gemini 3.8 Flash | Gemini 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| Translation | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT Audio 1.5 | Qwen3.8 Omni Flash |
-| Style polishing for Transcribe SMART | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | — | — |
+| Smart dictation | Gemini 4 Hydrogen | Gemini 3.8 Flash, Gemini 3.6 Flash, Transcribe 1 SMART | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Ask by Voice | Gemini 4 Hydrogen | Gemini 3.8 Flash, Gemini 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Rewrite Selection | Gemini 4 Hydrogen | Gemini 3.8 Flash, Gemini 3.6 Flash | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Translation | Gemini 4 Hydrogen | Gemini 3.8 Flash, Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT Audio 1.5 | Qwen3.8 Omni Flash |
+| Style polishing for Transcribe SMART | Gemini 4 Hydrogen | Gemini 3.8 Flash, Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | — | — |
 | Verbatim | Gemini Transcribe 1 VERBATIM | — | GPT Transcribe | Audio 3.1 ASR Flash (Qwen3 ASR Flash in the US) |
-| Cloud dictionary learning | Gemini 3.8 Flash | Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT-6 Luna | Qwen3.8 Flash |
+| Cloud dictionary learning | Gemini 4 Hydrogen | Gemini 3.8 Flash, Gemini 3.6 Flash, Gemini 3.5 Flash-Lite | GPT-6 Luna | Qwen3.8 Flash |
 
 **Qwen setup** — In **Settings → Providers → Qwen**, enter the API URL and a Bailian API key from the same region, then save. Replace `{workspaceId}` including the braces in `https://{workspaceId}.cn-beijing.maas.aliyuncs.com` with your [workspace ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id). For Singapore, change `cn-beijing` to `ap-southeast-1`. For Virginia, use `us-east-1`. HeyType builds the Omni and ASR paths. New requests and history retries use the saved URL without automatic region changes.
 

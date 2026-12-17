@@ -93,11 +93,12 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     private mutating func syncCorrectionProvider() {
         if followsProvider { correction.engine = providerEngine }
     }
-    public var googlePolishModel: GoogleFlashModel = .flash38
-    public var googleTranslationModel: GoogleFlashModel = .flash38
-    public var googleRewriteModel: GoogleFlashModel = .flash38
-    public var googleAskModel: GoogleFlashModel = .flash38
-    public var googleModel: GoogleDictationModel = .flash38
+    public var googlePolishModel: GoogleFlashModel = .hydrogen4
+    public var googleTranslationModel: GoogleFlashModel = .hydrogen4
+    public var googleRewriteModel: GoogleFlashModel = .hydrogen4
+    public var googleAskModel: GoogleFlashModel = .hydrogen4
+    public var googleModel: GoogleDictationModel = .hydrogen4
+    private var googleDefaultsRevision = 2
     public var mode: DictationMode = .dictate
     public var targetLanguage: String = "English"
     public var translationTargets: [String] = ["English"]
@@ -126,7 +127,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case observationSeconds, saveFinalText, termSources, termTimestamps
-        case googleTranslationModel, googleRewriteModel, googlePolishModel
+        case googleTranslationModel, googleRewriteModel, googlePolishModel, googleDefaultsRevision
         case qwenBaseURL
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
@@ -137,13 +138,21 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         let data = try decoder.container(keyedBy: CodingKeys.self)
         provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
         qwenBaseURL = try data.decodeIfPresent(String.self, forKey: .qwenBaseURL) ?? ""
-        googlePolishModel = (try? data.decode(GoogleFlashModel.self, forKey: .googlePolishModel)) ?? .flash38
-        googleTranslationModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleTranslationModel)) ?? .flash38
-        googleRewriteModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleRewriteModel)) ?? .flash38
-        googleAskModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleAskModel)) ?? .flash38
-        if !GoogleFlashModel.options(for: .ask).contains(googleAskModel) { googleAskModel = .flash38 }
-        if !GoogleFlashModel.options(for: .rewrite).contains(googleRewriteModel) { googleRewriteModel = .flash38 }
-        googleModel = (try? data.decode(GoogleDictationModel.self, forKey: .googleModel)) ?? .flash38
+        let googleRevision = try data.decodeIfPresent(Int.self, forKey: .googleDefaultsRevision) ?? 1
+        googlePolishModel = (try? data.decode(GoogleFlashModel.self, forKey: .googlePolishModel)) ?? .hydrogen4
+        googleTranslationModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleTranslationModel)) ?? .hydrogen4
+        googleRewriteModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleRewriteModel)) ?? .hydrogen4
+        googleAskModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleAskModel)) ?? .hydrogen4
+        googleModel = (try? data.decode(GoogleDictationModel.self, forKey: .googleModel)) ?? .hydrogen4
+        if googleRevision < 2 {
+            if googlePolishModel == .flash38 { googlePolishModel = .hydrogen4 }
+            if googleTranslationModel == .flash38 { googleTranslationModel = .hydrogen4 }
+            if googleRewriteModel == .flash38 { googleRewriteModel = .hydrogen4 }
+            if googleAskModel == .flash38 { googleAskModel = .hydrogen4 }
+            if googleModel == .flash38 { googleModel = .hydrogen4 }
+        }
+        if !GoogleFlashModel.options(for: .ask).contains(googleAskModel) { googleAskModel = .hydrogen4 }
+        if !GoogleFlashModel.options(for: .rewrite).contains(googleRewriteModel) { googleRewriteModel = .hydrogen4 }
         mode = try data.decodeIfPresent(DictationMode.self, forKey: .mode) ?? mode
         let savedTarget = try data.decodeIfPresent(String.self, forKey: .targetLanguage)?
             .trimmingCharacters(in: .whitespacesAndNewlines)

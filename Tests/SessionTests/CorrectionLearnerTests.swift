@@ -17,7 +17,7 @@ private struct FakeDetector: CorrectionProvider {
 
 final class CorrectionLearnerTests: XCTestCase {
     func testCorrectionChoicesRejectCrossProviderAndArbitraryIDsBeforeReadingKey() async {
-        XCTAssertEqual(CorrectionEngine.google.supportedModels, ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])
+        XCTAssertEqual(CorrectionEngine.google.supportedModels, ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"])
         XCTAssertEqual(CorrectionEngine.openAI.supportedModels, ["gpt-6-luna"])
         XCTAssertTrue(CorrectionEngine.local.supportedModels.isEmpty)
         var settings = CorrectionSettings()
@@ -43,7 +43,7 @@ final class CorrectionLearnerTests: XCTestCase {
         XCTAssertEqual(prefs.correction.engine, .local)
         prefs.followsProvider = true
         prefs.provider = .google
-        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
+        XCTAssertEqual(prefs.correction.model, "gemini-4-hydrogen")
         prefs.correction.model = "gemini-3.5-flash-lite"
         prefs.provider = .openAI
         XCTAssertEqual(prefs.correction.model, "gpt-6-luna")
@@ -54,7 +54,7 @@ final class CorrectionLearnerTests: XCTestCase {
         prefs.provider = .google
         XCTAssertEqual(prefs.correction.model, "gemini-3.5-flash-lite")
         prefs.correction.model = prefs.correction.engine.defaultModel
-        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
+        XCTAssertEqual(prefs.correction.model, "gemini-4-hydrogen")
         XCTAssertEqual(prefs.provider, .google)
         XCTAssertEqual(prefs.vocabulary, ["NEXO"])
     }
@@ -63,7 +63,7 @@ final class CorrectionLearnerTests: XCTestCase {
         var prefs = DictationSettings()
         prefs.followsProvider = true
         XCTAssertEqual(prefs.correction.engine.provider, .google)
-        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
+        XCTAssertEqual(prefs.correction.model, "gemini-4-hydrogen")
         prefs.provider = .openAI
         XCTAssertEqual(prefs.correction.engine.provider, .openAI)
         XCTAssertEqual(prefs.correction.model, "gpt-6-luna")
@@ -72,7 +72,7 @@ final class CorrectionLearnerTests: XCTestCase {
         XCTAssertNil(prefs.correction.engine.provider)
         XCTAssertEqual(prefs.correction.model, "")
         prefs.followsProvider = true
-        XCTAssertEqual(prefs.correction.model, "gemini-3.8-flash")
+        XCTAssertEqual(prefs.correction.model, "gemini-4-hydrogen")
         var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(prefs)) as? [String: Any])
         saved["provider"] = "openai"
         let restored = try JSONDecoder().decode(DictationSettings.self, from: JSONSerialization.data(withJSONObject:saved))
@@ -90,6 +90,8 @@ final class CorrectionLearnerTests: XCTestCase {
             settings.model = model
             XCTAssertEqual(settings.model, "")
         }
+        settings.model = " gemini-4-hydrogen "
+        XCTAssertTrue(settings.isValid)
         settings.model = " gemini-3.8-flash "
         XCTAssertTrue(settings.isValid)
     }

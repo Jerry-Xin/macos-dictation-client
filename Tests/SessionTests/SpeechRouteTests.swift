@@ -15,13 +15,25 @@ final class SpeechRouteTests: XCTestCase {
     func testM01OldAndNewSettingsPreserveProviderAndExplicitModel() throws {
         for data in [#"{"provider":"openai"}"#, #"{"provider":"openai","googleModel":"future"}"#] {
             var settings = try JSONDecoder().decode(DictationSettings.self, from: Data(data.utf8))
-            XCTAssertEqual(settings.googleModel, .flash38)
+            XCTAssertEqual(settings.googleModel, .hydrogen4)
             XCTAssertEqual(settings.provider, .openAI)
             settings.googleModel = .flash36
             settings.provider = .google
             let next = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
             XCTAssertEqual(next.googleModel, .flash36)
             XCTAssertEqual(next.googleModel.thinkingLevel, "minimal")
+            var explicitFlash38 = next
+            explicitFlash38.googleModel = .flash38
+            explicitFlash38.googleAskModel = .flash38
+            explicitFlash38.googleTranslationModel = .flash38
+            explicitFlash38.googleRewriteModel = .flash38
+            explicitFlash38.googlePolishModel = .flash38
+            let savedFlash38 = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(explicitFlash38))
+            XCTAssertEqual(savedFlash38.googleModel, .flash38)
+            XCTAssertEqual(savedFlash38.googleAskModel, .flash38)
+            XCTAssertEqual(savedFlash38.googleTranslationModel, .flash38)
+            XCTAssertEqual(savedFlash38.googleRewriteModel, .flash38)
+            XCTAssertEqual(savedFlash38.googlePolishModel, .flash38)
         }
     }
 
@@ -52,7 +64,7 @@ final class SpeechRouteTests: XCTestCase {
 
     func testAskModelIsIndependentOnUpgradeAndRetry() throws {
         var settings = try JSONDecoder().decode(DictationSettings.self, from: Data(#"{"googleAskModel":"obsolete"}"#.utf8))
-        XCTAssertEqual(settings.googleAskModel, .flash38)
+        XCTAssertEqual(settings.googleAskModel, .hydrogen4)
         settings.googleModel = .transcribe
         settings.googleAskModel = .flash36
         let restored = try JSONDecoder().decode(DictationSettings.self, from: JSONEncoder().encode(settings))
@@ -74,10 +86,11 @@ final class SpeechRouteTests: XCTestCase {
     }
 
     func testTranslationRetrySelectsCurrentModelAndPreservesOriginalTarget() throws {
-        let old = Data(#"{"googleTranslationModel":"obsolete","googleAskModel":"gemini-3.6-flash"}"#.utf8)
+        let old = Data(#"{"googleTranslationModel":"obsolete","googleAskModel":"gemini-3.6-flash","googleRewriteModel":"gemini-3.8-flash"}"#.utf8)
         var settings = try JSONDecoder().decode(DictationSettings.self, from: old)
-        XCTAssertEqual(settings.googleTranslationModel, .flash38)
-        XCTAssertEqual(settings.googleRewriteModel, .flash38)
+        XCTAssertEqual(settings.googleTranslationModel, .hydrogen4)
+        XCTAssertEqual(settings.googleRewriteModel, .hydrogen4)
+        XCTAssertEqual(settings.googleAskModel, .flash36)
         settings.googleTranslationModel = .flash36
         settings.googleModel = .transcribe
         settings.vocabulary = (1...1234).map { "Term\($0)" }
@@ -88,7 +101,7 @@ final class SpeechRouteTests: XCTestCase {
                                    models: ["gemini-transcribe-1","gemini-3.5-flash-lite"], text: "Hola", status: .success))
         let request = try HistoryPipeline.retryRequest(for: entry, wav: retrySpeechFixture(), mode: .translate, settings: restored)
         XCTAssertEqual(request.targetLanguage, "Spanish")
-        XCTAssertEqual(request.googleRewriteModel, .flash38)
+        XCTAssertEqual(request.googleRewriteModel, .hydrogen4)
         request.trace.record(request.route(for: .google).modelID)
         let attempt = HistoryPipeline.attempt(request, provider: .google, text: "Hola", language: .english)
         XCTAssertEqual(attempt.models, ["gemini-3.6-flash"])
@@ -98,35 +111,39 @@ final class SpeechRouteTests: XCTestCase {
     }
 
     func testLegacyCorrectionDefaultMigratesAndUnlistedModelsResetPerProvider() throws {
-        for old in ["gemini-3.5-flash-lite", "custom-google"] {
+        for old in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "custom-google"] {
             let data = Data(#"{"engine":"openAI","googleModel":"\#(old)","openAIModel":"user-openai"}"#.utf8)
             var correction = try JSONDecoder().decode(CorrectionSettings.self, from: data)
             XCTAssertEqual(correction.model, "gpt-6-luna")
             correction.engine = .google
-            XCTAssertEqual(correction.model, "gemini-3.8-flash")
-            correction.model = "gemini-3.5-flash-lite"
+            XCTAssertEqual(correction.model, "gemini-4-hydrogen")
+            correction.model = "gemini-3.8-flash"
             let restored = try JSONDecoder().decode(CorrectionSettings.self, from: JSONEncoder().encode(correction))
-            XCTAssertEqual(restored.model, correction.model)
+            XCTAssertEqual(restored.model, "gemini-3.8-flash")
         }
+        let rev2Explicit = Data(#"{"engine":"google","googleModel":"gemini-3.5-flash-lite","modelDefaultsRevision":2}"#.utf8)
+        let kept = try JSONDecoder().decode(CorrectionSettings.self, from: rev2Explicit)
+        XCTAssertEqual(kept.model, "gemini-3.5-flash-lite")
     }
 
     func testFlashChoicesUseCleanLabelsAndRestrictInstructionModes() throws {
         let options = GoogleFlashModel.allCases
-        XCTAssertEqual(options.map(\.title), ["Gemini 3.8 Flash", "Gemini 3.6 Flash", "Gemini 3.5 Flash-Lite"])
+        XCTAssertEqual(options.map(\.title), ["Gemini 4 Hydrogen", "Gemini 3.8 Flash", "Gemini 3.6 Flash", "Gemini 3.5 Flash-Lite"])
         XCTAssertEqual(GoogleFlashModel.options(for: .translate), options)
         XCTAssertEqual(GoogleFlashModel.options(for: .verbatim), [])
         for mode in [DictationMode.ask, .rewrite, .dictate] {
-            XCTAssertEqual(GoogleFlashModel.options(for: mode), [.flash38, .flash36])
+            XCTAssertEqual(GoogleFlashModel.options(for: mode), [.hydrogen4, .flash38, .flash36])
         }
-        XCTAssertEqual(GoogleDictationModel.allCases.map(\.modelID), ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-transcribe-1"])
+        XCTAssertEqual(GoogleDictationModel.allCases.map(\.modelID), ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-transcribe-1"])
+        XCTAssertEqual(GoogleDictationModel.hydrogen4.thinkingLevel, "low")
         let route = SpeechRoute(provider: .google, mode: .translate, googleModel: .flash36, googleTranslationModel: .flash35Lite)
         XCTAssertEqual(route.displayName, "Gemini 3.5 Flash-Lite")
         XCTAssertEqual(route.thinkingLevel, "low")
         let invalid = Data(#"{"googleAskModel":"gemini-3.5-flash-lite","googleRewriteModel":"gemini-3.5-flash-lite"}"#.utf8)
         let settings = try JSONDecoder().decode(DictationSettings.self, from: invalid)
-        XCTAssertEqual(settings.googleAskModel, .flash38)
-        XCTAssertEqual(settings.googleRewriteModel, .flash38)
-        XCTAssertEqual(settings.googlePolishModel, .flash38)
+        XCTAssertEqual(settings.googleAskModel, .hydrogen4)
+        XCTAssertEqual(settings.googleRewriteModel, .hydrogen4)
+        XCTAssertEqual(settings.googlePolishModel, .hydrogen4)
     }
 
     func testPolishSelectionAndIndependentLiteTranslationSurviveRetry() throws {
