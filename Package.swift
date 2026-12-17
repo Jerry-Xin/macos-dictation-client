@@ -24,6 +24,7 @@ let package = Package(
         .testTarget(name: "SessionTests", dependencies: ["DictationContracts", "AudioCapture", "SessionCore", "LocalData", "AppUI"]),
         .testTarget(name: "ProviderTests", dependencies: ["DictationContracts", "GoogleProvider", "OpenAIProvider", "QwenProvider", "SessionCore"]),
         .testTarget(name: "MacIntegrationTests", dependencies: ["DictationContracts", "MacIntegration", "SessionCore"]),
+        .testTarget(name: "CloudRoutingTests", dependencies: ["HeyTypeCloud", "DictationContracts", "SessionCore"]),
         .testTarget(name: "HeyTypeCloudTests", dependencies: ["HeyTypeCloud", "DictationContracts", "SessionCore"], exclude: ["Fixtures"]),
         // Runs against a local heytype-api + heytype-admin; skipped unless HEYTYPE_IT_API is set.
         .testTarget(name: "HeyTypeCloudIntegrationTests", dependencies: ["HeyTypeCloud", "DictationContracts", "SessionCore"]),

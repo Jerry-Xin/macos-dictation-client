@@ -2,6 +2,68 @@ import DictationContracts
 import Foundation
 import OSLog
 
+/// The HeyType Cloud side of service resolution (Mac design 4.3). The BYOK side keeps using the
+/// `providers` table and `keyForProvider`, exactly as before. `CloudSpeechProvider` is never part of
+/// `providers` (that table is keyed by `ProviderID`).
+public struct CloudSessionService: Sendable {
+    public let provider: any SpeechProvider
+    /// Whether an account session exists (checked synchronously before recording starts).
+    public let isSignedIn: @MainActor @Sendable () -> Bool
+    /// A valid access token, refreshed when needed. Prefetched while recording.
+    public let token: @Sendable () async throws -> String
+    /// The provider the server actually used for an entry, if it is a known `ProviderID`.
+    public let providerForEntry: @MainActor @Sendable (UUID) -> ProviderID?
+
+    public init(provider: any SpeechProvider, isSignedIn: @escaping @MainActor @Sendable () -> Bool,
+                token: @escaping @Sendable () async throws -> String,
+                providerForEntry: @escaping @MainActor @Sendable (UUID) -> ProviderID? = { _ in nil }) {
+        self.provider = provider
+        self.isSignedIn = isSignedIn
+        self.token = token
+        self.providerForEntry = providerForEntry
+    }
+
+    public var serviceTitle: String { "HeyType" }
+}
+
+/// One request's provider and credential (own key or HeyType access token).
+public struct SessionCredential: Sendable {
+    public let provider: any SpeechProvider
+    public let credential: String
+    public let route: ServiceRoute
+    public let historyProvider: ProviderID
+
+    public init(provider: any SpeechProvider, credential: String, route: ServiceRoute, historyProvider: ProviderID) {
+        self.provider = provider
+        self.credential = credential
+        self.route = route
+        self.historyProvider = historyProvider
+    }
+}
+
+/// Resolves the service for history retries (same rules as live sessions).
+public typealias ServiceResolver = @MainActor (DictationSettings) async throws -> SessionCredential
+
+public enum ServiceResolution {
+    /// BYOK: `providers[settings.provider]` + the saved key; cloud: the cloud provider + access token.
+    @MainActor public static func resolver(
+        providers: [any SpeechProvider], keyForProvider: @escaping (ProviderID) throws -> String?,
+        cloud: CloudSessionService?
+    ) -> ServiceResolver {
+        let table = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
+        return { settings in
+            if settings.serviceRoute == .cloud {
+                guard let cloud, cloud.isSignedIn() else { throw DictationError.signInRequired }
+                return SessionCredential(provider: cloud.provider, credential: try await cloud.token(),
+                                         route: .cloud, historyProvider: settings.provider)
+            }
+            guard let provider = table[settings.provider] else { throw DictationError.unsupportedMode }
+            guard let key = try keyForProvider(settings.provider), !key.isEmpty else { throw DictationError.invalidCredential }
+            return SessionCredential(provider: provider, credential: key, route: .byok, historyProvider: settings.provider)
+        }
+    }
+}
+
 @MainActor public final class SessionCoordinator {
     private struct Session {
         let id = UUID()
@@ -15,6 +77,8 @@ import OSLog
         let settings: DictationSettings
         let anchor: FocusAnchor?
         var authorizedKey: String?
+        /// HeyType Cloud: the access token fetched while recording (never blocks the start).
+        var cloudToken: Task<String, Error>?
         var audio: AudioRecording?
     }
 
@@ -22,6 +86,7 @@ import OSLog
     private let target: any TextTargeting
     private let providers: [ProviderID: any SpeechProvider]
     private let keyForProvider: (ProviderID) throws -> String?
+    private let cloud: CloudSessionService?
     private let maximumDuration: TimeInterval
     private let accessibilityAllowed: () -> Bool
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
@@ -47,6 +112,8 @@ import OSLog
     public var onChange: ((SessionSnapshot) -> Void)?
     public var onArchive: ((HistoryEvent) -> Void)?
     public var onResult: ((HistoryEntry) -> Void)?
+    /// Every request failure (cloud errors such as consent or upgrade prompts are handled by the app).
+    public var onFailure: ((Error) -> Void)?
     private var language: InterfaceLanguage = .chinese
 
     public init(
@@ -55,8 +122,10 @@ import OSLog
         providers: [any SpeechProvider],
         maximumDuration: TimeInterval = SpeechAudio.maximumDuration,
         accessibilityAllowed: @escaping () -> Bool = { true },
+        cloud: CloudSessionService? = nil,
         keyForProvider: @escaping (ProviderID) throws -> String?
     ) {
+        self.cloud = cloud
         self.recorder = recorder
         self.target = target
         self.providers = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
@@ -151,29 +220,42 @@ import OSLog
         }
 
         do {
-            let started = ProcessInfo.processInfo.systemUptime
-            let key = try keyForProvider(settings.provider)
-            guard session?.id == pending.id else { return }
-            let delay = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
-            logger.notice("credential resolved session=\(id, privacy: .public) present=\(key?.isEmpty == false, privacy: .public) duration_ms=\(delay, privacy: .public)")
-            guard let key, !key.isEmpty else {
-                releaseAnchor()
-                snapshot = SessionSnapshot(phase: .failed, message: language.text("请先在设置中保存 \(settings.provider.title) API Key。", "Save your \(settings.provider.title) API key in Settings first."))
-                return
+            if settings.serviceRoute == .cloud {
+                guard let cloud, cloud.isSignedIn() else {
+                    logger.notice("start blocked: cloud route without session session=\(id, privacy: .public)")
+                    releaseAnchor()
+                    snapshot = SessionSnapshot(phase: .failed, message: DictationError.signInRequired.description(in: language))
+                    return
+                }
+                // Fetch (or refresh) the access token while recording; never delay the start.
+                let fetch = cloud.token
+                session?.cloudToken = Task { try await fetch() }
+            } else {
+                let started = ProcessInfo.processInfo.systemUptime
+                let key = try keyForProvider(settings.provider)
+                guard session?.id == pending.id else { return }
+                let delay = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+                logger.notice("credential resolved session=\(id, privacy: .public) present=\(key?.isEmpty == false, privacy: .public) duration_ms=\(delay, privacy: .public)")
+                guard let key, !key.isEmpty else {
+                    releaseAnchor()
+                    snapshot = SessionSnapshot(phase: .failed, message: language.text("请先在设置中保存 \(settings.provider.title) API Key。", "Save your \(settings.provider.title) API key in Settings first."))
+                    return
+                }
+                session?.authorizedKey = key
             }
-            session?.authorizedKey = key
             try recorder.start()
             recordingStart = ProcessInfo.processInfo.systemUptime
             logger.notice("recording session=\(id, privacy: .public)")
-            snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(settings.provider.title)")
+            snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(serviceTitle(settings))")
             startTimer(for: maximumDuration) { coordinator in
                 guard coordinator.session?.id == pending.id else { return }
                 coordinator.stop(reason: "limit")
             }
         } catch {
             guard session?.id == pending.id else { return }
-            if self.session?.authorizedKey != nil { beginHistory(pending, audio: nil, failure: error as? DictationError) }
-            logger.error("start failed session=\(id, privacy: .public) credential_prepared=\(self.session?.authorizedKey != nil, privacy: .public) code=\((error as NSError).code, privacy: .public)")
+            let prepared = self.session?.authorizedKey != nil || self.session?.cloudToken != nil
+            if prepared { beginHistory(pending, audio: nil, failure: error as? DictationError) }
+            logger.error("start failed session=\(id, privacy: .public) credential_prepared=\(prepared, privacy: .public) code=\((error as NSError).code, privacy: .public)")
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
         }
@@ -264,12 +346,16 @@ import OSLog
         let settings = session.settings
         let sessionID = session.id
         let id = sessionID.uuidString
-        guard let provider = providers[settings.provider] else {
+        let usesCloud = settings.serviceRoute == .cloud
+        let resolved: (any SpeechProvider)? = usesCloud ? cloud?.provider : providers[settings.provider]
+        guard let provider = resolved else {
+            let failure: DictationError = usesCloud ? .signInRequired : .unsupportedMode
             archive(.complete(session.entryID, HistoryAttempt(provider: settings.provider, mode: settings.mode,
-                error: DictationError.unsupportedMode.description(in: language), status: .failed)), session)
-            recoverableFailure(DictationError.unsupportedMode)
+                error: failure.description(in: language), status: .failed)), session)
+            recoverableFailure(failure)
             return
         }
+        let route: ServiceRoute? = usesCloud ? .cloud : nil
         let style = settings.style.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = ProviderRequest(
             audio: audio, mode: settings.mode, vocabulary: settings.vocabulary,
@@ -278,17 +364,29 @@ import OSLog
             languageHint: settings.languageHint, writingVariant: settings.writingVariant,
             googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
             googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel,
-            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint
+            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint,
+            entryID: session.entryID
         )
-        snapshot = SessionSnapshot(phase: .processing, message: language.text("\(settings.provider.title) 正在处理…", "\(settings.provider.title) is processing…"))
+        let title = serviceTitle(settings)
+        snapshot = SessionSnapshot(phase: .processing, message: language.text("\(title) 正在处理…", "\(title) is processing…"))
         task = Task { [weak self] in
             guard let self, !Task.isCancelled, let current = self.session, current.id == sessionID else { return }
             do {
                 // Take the prepared key at dispatch time so a queued request
                 // still honors a credential change. A retry reads it fresh.
                 self.session?.authorizedKey = nil
-                guard let key = try current.authorizedKey ?? keyForProvider(settings.provider), !key.isEmpty else {
-                    throw DictationError.invalidCredential
+                let key: String
+                if usesCloud {
+                    // A retry finds no prefetched token and asks for a fresh one.
+                    let pending = current.cloudToken
+                    self.session?.cloudToken = nil
+                    guard let cloud else { throw DictationError.signInRequired }
+                    if let pending { key = try await pending.value } else { key = try await cloud.token() }
+                } else {
+                    guard let saved = try current.authorizedKey ?? keyForProvider(settings.provider), !saved.isEmpty else {
+                        throw DictationError.invalidCredential
+                    }
+                    key = saved
                 }
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
                 let started = ProcessInfo.processInfo.systemUptime
@@ -298,7 +396,8 @@ import OSLog
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { throw DictationError.noTranscript }
                 let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
-                let attempt = HistoryPipeline.attempt(request, provider: settings.provider, text: trimmed, language: language)
+                let historyProvider = usesCloud ? (cloud?.providerForEntry(current.entryID) ?? settings.provider) : settings.provider
+                let attempt = HistoryPipeline.attempt(request, provider: historyProvider, text: trimmed, language: language, route: route)
                 logger.notice("result model=\(attempt.models.first ?? "-", privacy: .public) terms=\(attempt.vocabularySent ?? 0)/\(request.vocabulary.count) filter=\(attempt.vocabularyNote ?? "-", privacy: .public)")
                 logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
                 self.session?.audio = nil
@@ -311,7 +410,7 @@ import OSLog
             } catch {
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
                 archive(.complete(current.entryID, HistoryPipeline.attempt(request, provider: settings.provider,
-                    error: error, language: language)), current)
+                    error: error, language: language, route: route)), current)
                 recoverableFailure(error)
             }
         }
@@ -379,7 +478,12 @@ import OSLog
         }
     }
 
+    private func serviceTitle(_ settings: DictationSettings) -> String {
+        settings.serviceRoute == .cloud ? language.text("HeyType 云端", "HeyType Cloud") : settings.provider.title
+    }
+
     private func recoverableFailure(_ error: Error) {
+        onFailure?(error)
         let id = session?.id.uuidString ?? "-"
         if let error = error as? DictationError, error == .emptyAudio || error == .noTranscript {
             logger.notice("request ended without transcript session=\(id, privacy: .public)")
@@ -414,6 +518,7 @@ import OSLog
     }
 
     private func clearSession() {
+        session?.cloudToken?.cancel()
         task?.cancel()
         timer?.cancel()
         task = nil

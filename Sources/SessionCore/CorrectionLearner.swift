@@ -12,12 +12,24 @@ public struct CorrectionLearner: Sendable {
         public let route: Route
     }
 
+    /// HeyType Cloud learning (`heytype-learn`): used when the device route is the cloud and the
+    /// engine is not "local only". Skips the provider-ID lookup and the model check.
+    public struct Cloud: Sendable {
+        public let provider: any CorrectionProvider
+        public let token: @Sendable () async throws -> String
+        public init(provider: any CorrectionProvider, token: @escaping @Sendable () async throws -> String) {
+            self.provider = provider
+            self.token = token
+        }
+    }
+
     private static let log = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
     private let providers: [any CorrectionProvider]
     public init(providers: [any CorrectionProvider]) { self.providers = providers }
 
     public func identify(
         original: String, edited: String, settings: CorrectionSettings, anchor: UUID = UUID(),
+        cloud: Cloud? = nil,
         loadKey: @MainActor @Sendable (ProviderID) throws -> String?
     ) async -> Result {
         func local(_ route: Route) -> Result {
@@ -29,18 +41,38 @@ public struct CorrectionLearner: Sendable {
         guard !Task.isCancelled else { return cancelled }
         guard let id = settings.engine.provider else { return local(.local) }
         if original.lowercased() == edited.lowercased() { return local(.boundedLocal) }
-        guard settings.isValid, let provider = providers.first(where: { $0.id == id }) else {
+        let provider: any CorrectionProvider
+        let key: String
+        let label: String
+        if let cloud {
+            guard let edit = CorrectionEdit(original: original, edited: edited) else { return local(.boundedLocal) }
+            guard let token = try? await cloud.token(), !token.isEmpty else { return local(.missingKey) }
+            return await request(edit, provider: cloud.provider, key: token, label: "heytype", settings: settings,
+                                 anchor: anchor, local: local)
+        }
+        guard settings.isValid, let found = providers.first(where: { $0.id == id }) else {
             return local(.invalidModel)
         }
+        provider = found
+        label = id.rawValue
         guard let edit = CorrectionEdit(original: original, edited: edited) else { return local(.boundedLocal) }
-        guard let key = try? await loadKey(id), !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else {
+        guard let saved = try? await loadKey(id), !saved.isEmpty, !saved.contains(where: { $0.isWhitespace }) else {
             return local(.missingKey)
         }
+        key = saved
+        return await request(edit, provider: provider, key: key, label: label, settings: settings, anchor: anchor, local: local)
+    }
+
+    private func request(
+        _ edit: CorrectionEdit, provider: any CorrectionProvider, key: String, label: String,
+        settings: CorrectionSettings, anchor: UUID, local: (Route) -> Result
+    ) async -> Result {
+        let cancelled = Result(term: nil, route: .cancelled)
         guard !Task.isCancelled else { return cancelled }
         for attempt in 1...2 {
             guard !Task.isCancelled else { return cancelled }
             let start = ProcessInfo.processInfo.systemUptime
-            Self.log.notice("request anchor=\(anchor.uuidString, privacy: .public) provider=\(id.rawValue, privacy: .public) model=\(settings.model, privacy: .public) attempt=\(attempt, privacy: .public) timeout_s=\(settings.timeoutSeconds, privacy: .public)")
+            Self.log.notice("request anchor=\(anchor.uuidString, privacy: .public) provider=\(label, privacy: .public) model=\(settings.model, privacy: .public) attempt=\(attempt, privacy: .public) timeout_s=\(settings.timeoutSeconds, privacy: .public)")
             do {
                 let term = try await provider.identify(edit, model: settings.model, apiKey: key,
                                                        timeoutSeconds: settings.timeoutSeconds)

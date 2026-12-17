@@ -57,7 +57,8 @@ public enum HistoryEvent: Sendable {
 
 public enum HistoryPipeline {
     public static func attempt(_ request: ProviderRequest, provider: ProviderID,
-                               text: String = "", error: Error? = nil, language: InterfaceLanguage) -> HistoryAttempt {
+                               text: String = "", error: Error? = nil, language: InterfaceLanguage,
+                               route: ServiceRoute? = nil) -> HistoryAttempt {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let failure = error as? DictationError
         let status: HistoryStatus
@@ -69,15 +70,16 @@ public enum HistoryPipeline {
         var attempt = HistoryAttempt(provider: provider, mode: request.mode, language: request.languageHint,
                               target: request.targetLanguage, models: request.trace.models, text: clean,
                               transcript: request.trace.transcript, error: message, status: status)
-        let route = request.route(for: provider)
+        attempt.route = route
+        let speechRoute = request.route(for: provider)
         attempt.vocabularyTotal = request.vocabulary.count
         if attempt.models.isEmpty {
             attempt.vocabularySent = 0
         } else {
-            let selection = route.selection(request.vocabulary)
+            let selection = speechRoute.selection(request.vocabulary)
             attempt.vocabularySent = selection.words.count
             attempt.vocabularyNote = selection.reason
-            attempt.thinkingLevel = route.thinkingLevel
+            attempt.thinkingLevel = speechRoute.thinkingLevel
         }
         return attempt
     }
@@ -93,7 +95,7 @@ public enum HistoryPipeline {
             selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
             writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
             googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel,
-            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint)
+            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint, entryID: entry.id)
     }
 }
 
