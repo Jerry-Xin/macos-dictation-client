@@ -39,7 +39,7 @@ import SwiftUI
         return DictionaryStore(url: url, deviceID: deviceIdentity.id)
     }()
     private lazy var history = HistoryController(model: preferences, localDevice: deviceIdentity.id)
-    private lazy var cloudClient: (client: CloudClient, serverDescription: String) = {
+    private lazy var cloudClient: (client: CloudClient, server: CloudServerAddress) = {
         let resolved = MacCloudServer.resolve()
         let identity = deviceIdentity
         let info = deviceInfo
@@ -49,7 +49,7 @@ import SwiftUI
             store: storage.sessionStore(),
             deviceInfo: { info.cloudDevice(identity) }
         )
-        return (CloudClient(transport: transport, account: session), resolved.description)
+        return (CloudClient(transport: transport, account: session), resolved)
     }()
     private lazy var cloudCoordinator = CloudCoordinator(
         model: preferences,
@@ -57,7 +57,7 @@ import SwiftUI
         history: history,
         dictionary: dictionary,
         syncRoot: CloudPaths.syncRoot,
-        serverDescription: cloudClient.serverDescription,
+        server: cloudClient.server,
         hasAnyKey: { [storage] in ProviderID.allCases.contains { storage.hasKey($0) } }
     )
     private var learnedIDs = [UUID]()
@@ -134,6 +134,7 @@ import SwiftUI
         history.onFailure = { [weak self] in self?.cloudCoordinator.handleFailure($0) }
         cloudCoordinator.onAccountChange = { [weak self] in self?.rebuildMenu() }
         cloudCoordinator.onPresentPrompt = { [weak self] in self?.ensureWindowVisible() }
+        cloudCoordinator.onServerChanged = { [weak self] in self?.relaunch() }
         applySettings(preferences.settings)
         history.enqueue()
         refreshPermissions()
@@ -709,6 +710,16 @@ import SwiftUI
         showPanel(coordinator.snapshot)
     }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    /// Restarts HeyType: a detached shell waits for this process to exit, then reopens the same bundle.
+    private func relaunch() {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"",
+                          "heytype-relaunch", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        do { try task.run() } catch { logger.error("relaunch failed: \(error.localizedDescription, privacy: .public)") }
+        NSApp.terminate(nil)
+    }
 
     private func updateSession(_ snapshot: SessionSnapshot) {
         dismissLearnedTerm()

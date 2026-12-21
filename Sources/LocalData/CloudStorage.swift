@@ -92,36 +92,30 @@ public extension LocalSettings {
 }
 
 /// Resolves the HeyType application API address (`heytype-api`, never `heytype-admin`, Mac design 9.1).
-/// Only debug builds honor `defaults write com.jerryxin.voicedraft heytype.serverURL ...`.
+///
+/// Priority: the address saved from the hidden server panel (`heytype.serverURL`) → the address injected
+/// into Info.plist at packaging time (`HeyTypeServerURL`, from untracked local config) → the placeholder below.
 public enum MacCloudServer {
+    /// Placeholder only. Real addresses come from the user or from local packaging config, never from git.
     public static let production = URL(string: "https://api.heytype.app")!
-    public static let overrideKey = "heytype.serverURL"
-
-    public static var isDebugBuild: Bool {
-        #if DEBUG
-        return true
-        #else
-        return false
-        #endif
-    }
+    public static let overrideKey = CloudServerAddress.overrideKey
 
     public static func resolve(
         defaults: UserDefaults = .standard,
-        allowOverride: Bool = isDebugBuild,
+        info: [String: Any]? = Bundle.main.infoDictionary,
         production: URL = MacCloudServer.production
-    ) -> (url: URL, description: String) {
-        guard allowOverride else { return (production, "") }
+    ) -> CloudServerAddress {
         var raw = defaults.string(forKey: overrideKey)
         if raw == nil, defaults === UserDefaults.standard, Bundle.main.bundleIdentifier != "com.jerryxin.voicedraft" {
             raw = UserDefaults(suiteName: "com.jerryxin.voicedraft")?.string(forKey: overrideKey)
         }
-        if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
-           let url = URL(string: trimmed),
-           let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-           url.host?.isEmpty == false {
-            return (url, url.absoluteString)
-        }
-        return (production, "")
+        return CloudServerAddress.resolve(override: raw, bundled: CloudServerAddress.bundledValue(info), builtIn: production)
+            ?? CloudServerAddress(url: production, source: .builtIn)
+    }
+
+    /// Saves (or with nil clears) the panel address. The app must restart to use it.
+    public static func save(_ url: URL?, defaults: UserDefaults = .standard) {
+        if let url { defaults.set(url.absoluteString, forKey: overrideKey) } else { defaults.removeObject(forKey: overrideKey) }
     }
 }
 

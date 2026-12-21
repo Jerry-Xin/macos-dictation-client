@@ -193,6 +193,8 @@ The test suite uses simulated audio, target fields, and HTTP responses. The scri
 
 The build script tries SwiftPM first and falls back to the Swift compiler if needed. To select the compiler directly, run `VOICE_DRAFT_BUILD_SYSTEM=native ./scripts/build-app.sh`. After changes to signing, packaging, or credential storage, run `./scripts/test-signing-upgrade.sh` with a stable signing identity on a Mac with a Secure Enclave. It uses temporary files and fictional credentials.
 
+HeyType API address: the source only contains a placeholder. To bake a default address into your own build, put `HEYTYPE_SERVER_URL=https://your-server.example` in the untracked `.env.local` file (or export it) before running `./scripts/build-app.sh`; the script writes it into the app's Info.plist as `HeyTypeServerURL`. Never commit real addresses. At run time, press and hold the version block in **Settings → About** for 3 seconds to view or change the address; switching signs you out and restarts the app.
+
 | Module | Responsibility |
 |---|---|
 | `DictationContracts` | Shared types, model routing, prompts, and provider interfaces |

@@ -37,6 +37,16 @@ staged_app="$stage/HeyType.app"
 mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
 "$project_root/scripts/build-icon.sh" "$staged_app/Contents/Resources/HeyType.icns"
 install -m 644 "$project_root/packaging/Info.plist" "$staged_app/Contents/Info.plist"
+# Default API address, injected only at packaging time so real addresses never enter git.
+# Set HEYTYPE_SERVER_URL in the environment or in the untracked .env.local (see README).
+server_url="${HEYTYPE_SERVER_URL:-}"
+if [[ -z "$server_url" && -f "$project_root/.env.local" ]]; then
+  server_url="$(sed -n 's/^[[:space:]]*HEYTYPE_SERVER_URL[[:space:]]*=[[:space:]]*//p' "$project_root/.env.local" | tail -n 1 | tr -d "\"'\r")"
+fi
+if [[ -n "$server_url" ]]; then
+  /usr/libexec/PlistBuddy -c "Add :HeyTypeServerURL string $server_url" "$staged_app/Contents/Info.plist"
+  printf 'Injected default API address from local config.\n' >&2
+fi
 if [[ "$configuration" == debug ]]; then
   # Debug builds may talk to a local heytype-api over http:// (Mac design 9.1). Never in release builds.
   /usr/libexec/PlistBuddy -c 'Add :NSAppTransportSecurity dict' \

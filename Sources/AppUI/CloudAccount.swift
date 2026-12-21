@@ -54,6 +54,8 @@ import SessionCore
     @Published public internal(set) var usageError: String?
     /// User-facing state of the server address (debug builds only).
     @Published public internal(set) var serverDescription = ""
+    /// The API address in use and where it came from (hidden server panel in Settings → About).
+    @Published public internal(set) var server = CloudServerAddress(url: MacCloudServer.production, source: .builtIn)
 
     public let localDevice: UUID
 
@@ -75,6 +77,8 @@ import SessionCore
     var onRetentionOff: (_ deleteCloudHistory: Bool) -> Void = { _ in }
     var onLoadUsage: (UsagePeriod) -> Void = { _ in }
     var onRefresh: () -> Void = {}
+    /// Saves a new API address (nil restores the default), signs out and restarts the app.
+    var onApplyServer: (URL?) -> Void = { _ in }
 
     public init(localDevice: UUID) { self.localDevice = localDevice }
 
@@ -212,6 +216,8 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     public var onAccountChange: () -> Void = {}
     /// Notifies the host app when a modal consent/wizard sheet needs the workspace window visible.
     public var onPresentPrompt: () -> Void = {}
+    /// Asks the host app to restart after the API address changed (the cloud client is built once at launch).
+    public var onServerChanged: () -> Void = {}
 
     public lazy var speechProvider = CloudSpeechProvider(
         client: client, timeout: 60,
@@ -242,7 +248,7 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
 
     public init(
         model: PreferencesModel, client: CloudClient, history: HistoryController, dictionary: DictionaryStore,
-        syncRoot: URL?, serverDescription: String, defaults: UserDefaults = .standard,
+        syncRoot: URL?, server: CloudServerAddress, defaults: UserDefaults = .standard,
         hasAnyKey: @escaping () -> Bool
     ) {
         self.model = model
@@ -252,7 +258,8 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
         self.syncRoot = syncRoot
         self.defaults = defaults
         self.hasAnyKey = hasAnyKey
-        model.cloud.serverDescription = serverDescription
+        model.cloud.server = server
+        model.cloud.serverDescription = server.source == .custom ? server.url.absoluteString : ""
         bind()
     }
 
@@ -723,6 +730,15 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
                     self.defaults.removeObject(forKey: Self.lastUserKey)
                 }
                 await account.signOut()
+            }
+        }
+        cloud.onApplyServer = { [weak self] url in
+            guard let self else { return }
+            Task {
+                if self.cloud.signedIn { await account.signOut() }
+                MacCloudServer.save(url, defaults: self.defaults)
+                self.logger.notice("api server changed source=\(url == nil ? "default" : "custom", privacy: .public)")
+                self.onServerChanged()
             }
         }
         cloud.onDeleteAccount = { [weak self] in

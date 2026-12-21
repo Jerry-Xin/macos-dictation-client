@@ -130,6 +130,8 @@ Google、OpenAI 和 Qwen 的密钥分别保存在 `~/Library/Application Support
 
 单元测试使用模拟录音、模拟目标控件和模拟 HTTP 响应。麦克风授权、辅助功能、快捷键和跨应用粘贴需要使用本机应用包验收。
 
+HeyType 服务器地址：源码里只有占位地址。要给自己打的包写入默认地址，在不提交的 `.env.local` 文件中写 `HEYTYPE_SERVER_URL=https://你的服务器`（或用环境变量导出），再运行 `./scripts/build-app.sh`，脚本会把它写进应用 Info.plist 的 `HeyTypeServerURL`。不要把真实地址提交到仓库。运行时在“设置 → 关于”中按住版本信息区域 3 秒，可以查看和修改地址；切换后会退出账号并重启应用。
+
 配置固定签名后，可在支持 Secure Enclave 的 Mac 上运行 `./scripts/test-signing-upgrade.sh`。测试程序在临时目录使用虚构密钥，调用真实硬件验证加密保存、跨版本读取、覆盖和删除。修改签名、打包或密钥存储代码后请重跑此项。
 
 如果本机 Command Line Tools 的 SwiftPM 构建失败，应用打包脚本会尝试直接调用 Swift 编译器。也可通过 `VOICE_DRAFT_BUILD_SYSTEM=native ./scripts/build-app.sh` 直接选择该路径。每次功能修改或修复都要补充回归用例并运行全部测试。打包脚本会先运行全套离线测试，失败时停止。安装 Xcode 时使用 XCTest，仅安装 Command Line Tools 时用兼容断言执行同一批 Swift 测试源文件，自动核对发现的测试方法数量。

@@ -143,31 +143,40 @@ private final class MacCloudStubURLProtocol: URLProtocol {
 
     // MARK: - MAC-BB-COMPAT-005 & MAC-BB-COMPAT-006: Server URL, ATS & Bundle Version
 
-    func testMAC_BB_COMPAT_005_ServerAddressDebugOverrideAndReleaseIsolation() throws {
-        XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, allowOverride: true).url, MacCloudServer.production)
-        XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, allowOverride: true).description, "")
+    func testMAC_BB_COMPAT_005_ServerAddressPriorityAndHiddenPanelOverride() throws {
+        // Nothing configured → compiled placeholder.
+        XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, info: [:]),
+                       CloudServerAddress(url: MacCloudServer.production, source: .builtIn))
 
-        defaults.set("  http://127.0.0.1:8080  ", forKey: MacCloudServer.overrideKey)
-        let debugResolved = MacCloudServer.resolve(defaults: defaults, allowOverride: true)
-        XCTAssertEqual(debugResolved.url.absoluteString, "http://127.0.0.1:8080")
-        XCTAssertEqual(debugResolved.description, "http://127.0.0.1:8080")
+        // Build-time Info.plist value (from untracked local config) beats the placeholder.
+        let bundled: [String: Any] = [CloudServerAddress.infoPlistKey: "203.0.113.5"]
+        XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, info: bundled),
+                       CloudServerAddress(url: URL(string: "https://203.0.113.5")!, source: .bundled))
 
-        // Release builds must NEVER read heytype.serverURL even when set in UserDefaults.
-        let releaseResolved = MacCloudServer.resolve(defaults: defaults, allowOverride: false)
-        XCTAssertEqual(releaseResolved.url, MacCloudServer.production)
-        XCTAssertEqual(releaseResolved.description, "")
+        // The hidden panel's saved address wins in every build configuration.
+        MacCloudServer.save(URL(string: "http://127.0.0.1:8080")!, defaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: MacCloudServer.overrideKey), "http://127.0.0.1:8080")
+        XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, info: bundled),
+                       CloudServerAddress(url: URL(string: "http://127.0.0.1:8080")!, source: .custom))
 
-        // Invalid schemes or malformed values fall back safely to production.
+        // Restoring the default clears the override.
+        MacCloudServer.save(nil, defaults: defaults)
+        XCTAssertNil(defaults.string(forKey: MacCloudServer.overrideKey))
+        XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, info: bundled).source, .bundled)
+
+        // Invalid schemes or malformed values fall back safely.
         for bad in ["ftp://127.0.0.1:8080", "javascript:alert(1)", "http://", "   "] {
             defaults.set(bad, forKey: MacCloudServer.overrideKey)
-            XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, allowOverride: true).url, MacCloudServer.production, bad)
+            XCTAssertEqual(MacCloudServer.resolve(defaults: defaults, info: [:]).url, MacCloudServer.production, bad)
         }
 
-        // Source packaging/Info.plist (used verbatim for release builds) must NOT enable local HTTP networking.
+        // Source packaging/Info.plist (used verbatim for release builds) must NOT enable local HTTP networking
+        // and must not carry a real server address (it is injected only at packaging time).
         let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let plistURL = repoRoot.appendingPathComponent("packaging/Info.plist")
         let plist = try XCTUnwrap(NSDictionary(contentsOf: plistURL) as? [String: Any])
         XCTAssertNil(plist["NSAppTransportSecurity"], "Release Info.plist must never set NSAllowsLocalNetworking")
+        XCTAssertNil(plist[CloudServerAddress.infoPlistKey], "Server address must be injected at packaging time only")
     }
 
     func testMAC_BB_COMPAT_006_BundleVersionAndClientHeaderSatisfyMinVersion() throws {
@@ -205,7 +214,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let client = makeClient(deviceID: localDevice)
         let coordinator = CloudCoordinator(
             model: model, client: client, history: history, dictionary: dict,
-            syncRoot: tempRoot.appendingPathComponent("Sync"), serverDescription: "http://127.0.0.1:8080",
+            syncRoot: tempRoot.appendingPathComponent("Sync"), server: CloudServerAddress(url: URL(string: "http://127.0.0.1:8080")!, source: .custom),
             defaults: defaults, hasAnyKey: { false }
         )
         _ = coordinator
@@ -269,7 +278,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let client = makeClient(deviceID: localDevice, store: tokenStore)
         let coordinator = CloudCoordinator(
             model: model, client: client, history: history, dictionary: dict,
-            syncRoot: tempRoot.appendingPathComponent("Sync"), serverDescription: "",
+            syncRoot: tempRoot.appendingPathComponent("Sync"), server: CloudServerAddress(url: MacCloudServer.production, source: .builtIn),
             defaults: defaults, hasAnyKey: { false }
         )
         coordinator.start()
@@ -399,7 +408,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let client = makeClient(deviceID: localDevice)
         let coordinator = CloudCoordinator(
             model: model, client: client, history: history, dictionary: dict,
-            syncRoot: tempRoot.appendingPathComponent("Sync"), serverDescription: "",
+            syncRoot: tempRoot.appendingPathComponent("Sync"), server: CloudServerAddress(url: MacCloudServer.production, source: .builtIn),
             defaults: defaults, hasAnyKey: { !savedKeys.isEmpty }
         )
         defaults.set(true, forKey: "heytype.mergeWizardShown.u-route")
@@ -611,7 +620,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let history = HistoryController(model: bigModel, store: LocalHistory(fileURL: tempRoot.appendingPathComponent("big-h.json"), device: softwareDevice()), localDevice: localDevice)
         let bigCoord = CloudCoordinator(
             model: bigModel, client: client, history: history, dictionary: bigDict,
-            syncRoot: nil, serverDescription: "", defaults: defaults, hasAnyKey: { false }
+            syncRoot: nil, server: CloudServerAddress(url: MacCloudServer.production, source: .builtIn), defaults: defaults, hasAnyKey: { false }
         )
         _ = bigCoord
         bigModel.cloud.onResolveOverCapacity(true)
@@ -781,7 +790,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let client = makeClient(deviceID: localDevice)
         let coordinator = CloudCoordinator(
             model: model, client: client, history: history, dictionary: dict,
-            syncRoot: syncRoot, serverDescription: "", defaults: defaults, hasAnyKey: { true }
+            syncRoot: syncRoot, server: CloudServerAddress(url: MacCloudServer.production, source: .builtIn), defaults: defaults, hasAnyKey: { true }
         )
         defaults.set(true, forKey: "heytype.mergeWizardShown.user-A")
         defaults.set(true, forKey: "heytype.mergeWizardShown.user-B")

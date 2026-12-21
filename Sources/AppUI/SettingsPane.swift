@@ -8,6 +8,7 @@ import SwiftUI
     @State private var targetToAdd = ""
     @State private var confirmClear = false
     @State private var copied = false
+    @State private var showServerPanel = false
     private let app = AppVersion()
 
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
@@ -310,12 +311,17 @@ import SwiftUI
     private var about: some View {
         HTSettingsGroup(AppVersion.productName) {
             HStack(spacing: 12) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
-                    .resizable().frame(width: 68, height: 68).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(l.text("当前版本 \(app.version)", "Version \(app.version)")).font(.headline)
-                    Text(l.text("构建号 \(app.build)", "Build \(app.build)")).foregroundStyle(HTTheme.muted)
+                HStack(spacing: 12) {
+                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                        .resizable().frame(width: 68, height: 68).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(l.text("当前版本 \(app.version)", "Version \(app.version)")).font(.headline)
+                        Text(l.text("构建号 \(app.build)", "Build \(app.build)")).foregroundStyle(HTTheme.muted)
+                    }
                 }
+                .modifier(HiddenServerPanelTrigger(isPresented: $showServerPanel))
+                .accessibilityIdentifier("about.version")
+                .sheet(isPresented: $showServerPanel) { ServerAddressSheet(cloud: model.cloud, language: l) }
                 Spacer()
                 Button {
                     NSPasteboard.general.clearContents()

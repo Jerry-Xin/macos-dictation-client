@@ -438,8 +438,8 @@ extension ConsentKind {
 
     @ViewBuilder private var debugServerBanner: some View {
         if !cloud.serverDescription.isEmpty {
-            Text(l.text("调试服务器（heytype-api）：\(cloud.serverDescription)",
-                        "Debug API server: \(cloud.serverDescription)"))
+            Text(l.text("自定义服务器：\(cloud.serverDescription)",
+                        "Custom API server: \(cloud.serverDescription)"))
                 .font(.caption.monospaced())
                 .foregroundStyle(HTTheme.muted)
         }
