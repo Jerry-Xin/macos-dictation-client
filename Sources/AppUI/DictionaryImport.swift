@@ -14,6 +14,24 @@ struct DictionaryCapacity {
 
     static let maximum = number(DictionaryVocabulary.capacity)
     static let transcribe = number(DictionaryVocabulary.transcribeLimit)
+    static let qwenHotwords = number(DictionaryVocabulary.qwenHotwordLimit)
+
+    static func verbatimHint(for settings: DictationSettings, language l: InterfaceLanguage) -> String? {
+        if settings.serviceRoute == .cloud {
+            return l.text("逐字转写最多参考最近添加的 \(qwenHotwords) 个词条。",
+                          "Verbatim transcription uses up to the \(qwenHotwords) most recently added terms.")
+        }
+        switch settings.provider {
+        case .google:
+            return l.text("Google 逐字转写最多参考最近添加的 \(transcribe) 个词条。",
+                          "Google verbatim transcription uses up to the \(transcribe) most recently added terms.")
+        case .qwen:
+            return l.text("Qwen 逐字转写最多参考最近添加的 \(qwenHotwords) 个词条。",
+                          "Qwen verbatim transcription uses up to the \(qwenHotwords) most recently added terms.")
+        case .openAI:
+            return nil
+        }
+    }
     var counter: String {
         if let totalCount, totalCount > count {
             return "\(Self.number(count)) / \(Self.maximum) (\(Self.number(totalCount)))"

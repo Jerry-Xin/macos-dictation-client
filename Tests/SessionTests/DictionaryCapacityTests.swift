@@ -153,4 +153,32 @@ final class DictionaryCapacityTests: XCTestCase {
         }
         XCTAssertEqual(settings.vocabulary, snapshot)
     }
+
+    func testVerbatimHintReflectsActiveServiceRouteAndProvider() {
+        var settings = DictationSettings()
+
+        // Default HeyType Cloud: 2,000 terms without naming an underlying provider.
+        settings.serviceRoute = .cloud
+        settings.provider = .google
+        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .chinese),
+                       "逐字转写最多参考最近添加的 2,000 个词条。")
+        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .english),
+                       "Verbatim transcription uses up to the 2,000 most recently added terms.")
+
+        // Own API Key - Google: 1,000 terms.
+        settings.serviceRoute = .byok
+        settings.provider = .google
+        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .chinese),
+                       "Google 逐字转写最多参考最近添加的 1,000 个词条。")
+
+        // Own API Key - Qwen: 2,000 terms.
+        settings.provider = .qwen
+        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .chinese),
+                       "Qwen 逐字转写最多参考最近添加的 2,000 个词条。")
+
+        // Own API Key - OpenAI: hidden.
+        settings.provider = .openAI
+        XCTAssertNil(DictionaryCapacity.verbatimHint(for: settings, language: .chinese))
+        XCTAssertNil(DictionaryCapacity.verbatimHint(for: settings, language: .english))
+    }
 }

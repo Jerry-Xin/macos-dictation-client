@@ -3,6 +3,7 @@ import Foundation
 public enum DictionaryVocabulary {
     public static let capacity = 5_000
     public static let transcribeLimit = 1_000
+    public static let qwenHotwordLimit = 2_000
 
     /// Existing over-capacity dictionaries stay intact until the user removes terms.
     public static func remainingSlots(count: Int) -> Int {

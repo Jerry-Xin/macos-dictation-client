@@ -276,15 +276,20 @@ enum TermEditor {
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(capacity.isFull)
             }
-            VStack(alignment: .leading, spacing: 5) {
-                Text(l.text("Google 逐字转写最多参考最近添加的 \(DictionaryCapacity.transcribe) 个词条。",
-                            "Google verbatim transcription uses up to the \(DictionaryCapacity.transcribe) most recently added terms."))
-                if let notice = capacity.notice(l) {
-                    Text(notice).foregroundStyle(HTTheme.accent)
+            let verbatimHint = DictionaryCapacity.verbatimHint(for: model.settings, language: l)
+            let capacityNotice = capacity.notice(l)
+            if verbatimHint != nil || capacityNotice != nil {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let verbatimHint {
+                        Text(verbatimHint)
+                    }
+                    if let capacityNotice {
+                        Text(capacityNotice).foregroundStyle(HTTheme.accent)
+                    }
                 }
+                .font(.system(size: 12)).foregroundStyle(HTTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.system(size: 12)).foregroundStyle(HTTheme.muted)
-            .fixedSize(horizontal: false, vertical: true)
             toolbar
             if model.cloud.hasSeveralDevices {
                 deviceFilterBar
