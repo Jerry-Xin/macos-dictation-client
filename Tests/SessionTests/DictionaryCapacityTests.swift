@@ -197,5 +197,32 @@ final class DictionaryCapacityTests: XCTestCase {
             overQwen.notice(.chinese),
             "当前词条总数（2,300）已超过当前服务支持的最大值（2,000），只使用最近添加的 2,000 个词条。"
         )
+
+        // Detailed info prompt explains active service/provider, limit, and over-limit behavior for Cloud, Google, Qwen, and OpenAI.
+        settings.serviceRoute = .cloud
+        settings.provider = .qwen
+        let cloudInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings, cloudLimit: 2_000)
+        XCTAssertEqual(cloudInfo.serviceHeader(.chinese), "当前服务：HeyType 云端")
+        XCTAssertFalse(cloudInfo.explanation(.chinese).contains("Qwen"), "Cloud explanation must not leak underlying provider")
+        XCTAssertTrue(cloudInfo.explanation(.chinese).contains("2,000"))
+        XCTAssertTrue(cloudInfo.explanation(.chinese).contains("只使用最近添加的 2,000 个词条"))
+
+        settings.serviceRoute = .byok
+        settings.provider = .google
+        let googleInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
+        XCTAssertEqual(googleInfo.serviceHeader(.chinese), "当前服务：自定义 Key · Google")
+        XCTAssertTrue(googleInfo.explanation(.chinese).contains("1,000"))
+        XCTAssertTrue(googleInfo.explanation(.chinese).contains("只使用最近添加的 1,000 个词条"))
+
+        settings.provider = .qwen
+        let qwenInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
+        XCTAssertEqual(qwenInfo.serviceHeader(.chinese), "当前服务：自定义 Key · Qwen")
+        XCTAssertTrue(qwenInfo.explanation(.chinese).contains("2,000"))
+
+        settings.provider = .openAI
+        let openAIInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
+        XCTAssertEqual(openAIInfo.serviceHeader(.chinese), "当前服务：自定义 Key · OpenAI")
+        XCTAssertTrue(openAIInfo.explanation(.chinese).contains("5,000"))
+        XCTAssertTrue(openAIInfo.explanation(.chinese).contains("998"))
     }
 }

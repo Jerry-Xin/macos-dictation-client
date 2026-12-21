@@ -6,6 +6,8 @@ struct DictionaryCapacity {
     let count: Int
     var totalCount: Int?
     var providerLimit: Int = DictionaryVocabulary.capacity
+    var serviceRoute: ServiceRoute = .byok
+    var provider: ProviderID = .openAI
     var remaining: Int { DictionaryVocabulary.remainingSlots(count: count) }
     var isFull: Bool { remaining == 0 }
     var isOverProviderLimit: Bool { count > providerLimit }
@@ -26,6 +28,16 @@ struct DictionaryCapacity {
         )
     }
 
+    static func current(count: Int, totalCount: Int? = nil, settings: DictationSettings, cloudLimit: Int? = nil) -> Self {
+        Self(
+            count: count,
+            totalCount: totalCount,
+            providerLimit: effectiveLimit(for: settings, cloudLimit: cloudLimit),
+            serviceRoute: settings.serviceRoute,
+            provider: settings.provider
+        )
+    }
+
     var limitText: String { Self.number(providerLimit) }
 
     var counter: String {
@@ -35,18 +47,72 @@ struct DictionaryCapacity {
         return "\(Self.number(count)) / \(limitText)"
     }
 
-    func explanation(_ l: InterfaceLanguage) -> String {
+    func serviceName(_ l: InterfaceLanguage) -> String {
+        if serviceRoute == .cloud {
+            return l.text("HeyType 云端", "HeyType Cloud")
+        }
+        switch provider {
+        case .google: return "Google"
+        case .qwen: return "Qwen"
+        case .openAI: return "OpenAI"
+        }
+    }
+
+    func serviceHeader(_ l: InterfaceLanguage) -> String {
+        if serviceRoute == .cloud {
+            return l.text("当前服务：HeyType 云端", "Current service: HeyType Cloud")
+        }
+        let name = serviceName(l)
+        return l.text("当前服务：自定义 Key · \(name)", "Current service: Own Key · \(name)")
+    }
+
+    func infoLines(_ l: InterfaceLanguage) -> [String] {
+        let name = serviceName(l)
+        let activeText = Self.number(count)
+        let limitLine: String
+        if serviceRoute == .byok && provider == .openAI {
+            limitLine = l.text(
+                "词条上限：OpenAI 最多支持 \(limitText) 个词条（逐字转写模式受接口限制最多参考最近 998 条；当前已启用 \(activeText) 条）。",
+                "Term limit: OpenAI supports up to \(limitText) terms (up to the newest 998 in Verbatim mode; \(activeText) currently active)."
+            )
+        } else {
+            limitLine = l.text(
+                "词条上限：\(name) 每次最多支持 \(limitText) 个词条（当前已启用 \(activeText) 条）。",
+                "Term limit: \(name) supports up to \(limitText) terms per request (\(activeText) currently active)."
+            )
+        }
+
+        let overflowLine: String
+        if providerLimit < DictionaryVocabulary.capacity {
+            overflowLine = l.text(
+                "超出规则：词条数超过 \(limitText) 条时不会删除已有词条，识别时将自动只使用最近添加的 \(limitText) 个词条。",
+                "When exceeded: existing terms are preserved; recognition automatically uses only the \(limitText) most recently added terms."
+            )
+        } else {
+            overflowLine = l.text(
+                "超出规则：达到 \(Self.maximum) 条上限后需删除或停用部分词条才能继续添加；若切换至上限更低的服务，已有词条仍完整保留，自动只使用最近添加的对应数量词条。",
+                "When exceeded: remove or disable terms at \(Self.maximum) to add more; switching to a lower-limit service preserves all terms and uses only the newest matching limit."
+            )
+        }
+
+        let storageLine: String
         if let totalCount, totalCount > count {
             let disabled = totalCount - count
-            return l.text("当前服务最多支持 \(limitText) 个词条（词典最多同时启用 \(Self.maximum) 条；当前共有 \(Self.number(totalCount)) 条，其中 \(Self.number(disabled)) 条未启用，灰色显示）。",
-                          "The current service supports up to \(limitText) terms (up to \(Self.maximum) terms can be active; \(Self.number(totalCount)) stored, \(Self.number(disabled)) disabled in gray).")
+            storageLine = l.text(
+                "词典总容量：最多同时启用 \(Self.maximum) 条（手动、导入与自动学习共用）；当前共保存 \(Self.number(totalCount)) 条，其中 \(Self.number(disabled)) 条未启用（灰色显示）。",
+                "Storage capacity: up to \(Self.maximum) active terms (shared across manual, imported, and auto-learned); \(Self.number(totalCount)) stored, \(Self.number(disabled)) disabled in gray."
+            )
+        } else {
+            storageLine = l.text(
+                "词典总容量：最多可保存 \(Self.maximum) 个词条（手动添加、导入与自动学习共用容量）。",
+                "Storage capacity: up to \(Self.maximum) terms can be stored (shared across manual, imported, and auto-learned terms)."
+            )
         }
-        if providerLimit < DictionaryVocabulary.capacity {
-            return l.text("当前服务每次最多使用最近添加的 \(limitText) 个词条（本机词典最多可保存 \(Self.maximum) 个词条，手动添加和自动学习共用容量）。",
-                          "The current service uses up to the \(limitText) most recently added terms (your dictionary can store up to \(Self.maximum) terms, shared between manual and learned entries).")
-        }
-        return l.text("本机最多保存 \(Self.maximum) 个词条，手动添加和自动学习共用容量。",
-                      "The \(Self.maximum)-term limit includes both manually added and automatically learned terms.")
+        return [limitLine, overflowLine, storageLine]
+    }
+
+    func explanation(_ l: InterfaceLanguage) -> String {
+        ([serviceHeader(l)] + infoLines(l)).joined(separator: "\n")
     }
 
     func notice(_ l: InterfaceLanguage) -> String? {

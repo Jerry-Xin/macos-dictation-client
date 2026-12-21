@@ -233,6 +233,14 @@ enum TermEditor {
     @State private var feedback: Feedback?
     @State private var exporting = false
     @State private var exportDocument: DictionaryDocument?
+    @State private var infoTriggerHovered = false
+    @State private var infoCardHovered = false
+    @State private var infoPinned = false
+    @State private var infoCloseTask: Task<Void, Never>?
+
+    private var showingCapacityInfo: Bool {
+        infoTriggerHovered || infoCardHovered || infoPinned
+    }
 
     static func columnCount(width: CGFloat) -> Int {
         width >= 740 ? 4 : width >= 520 ? 3 : 2
@@ -259,15 +267,7 @@ enum TermEditor {
             HStack(spacing: 12) {
                 Text(l.text("词典", "Dictionary"))
                     .font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
-                HStack(spacing: 5) {
-                    Text(verbatim: capacity.counter)
-                        .monospacedDigit()
-                    Image(systemName: "info.circle").accessibilityHidden(true)
-                }
-                .font(.system(size: 13)).foregroundStyle(HTTheme.muted)
-                .help(capacity.explanation(l))
-                .accessibilityElement(children: .combine)
-                .accessibilityHint(capacity.explanation(l))
+                capacityInfoTrigger
                 Spacer()
                 Button { editingID = nil; model.addingTerm = true } label: {
                     Label(l.text("新词", "New word"), systemImage: "plus")
@@ -276,6 +276,7 @@ enum TermEditor {
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(capacity.isFull)
             }
+            .zIndex(20)
             if let capacityNotice = capacity.notice(l) {
                 Text(capacityNotice)
                     .font(.system(size: 12))
@@ -382,8 +383,114 @@ enum TermEditor {
 
     private var capacity: DictionaryCapacity {
         let enabledCount = entries.filter(\.enabled).count
-        let limit = DictionaryCapacity.effectiveLimit(for: model.settings, cloudLimit: model.cloud.vocabularyLimit)
-        return DictionaryCapacity(count: enabledCount, totalCount: entries.count, providerLimit: limit)
+        return DictionaryCapacity.current(
+            count: enabledCount,
+            totalCount: entries.count,
+            settings: model.settings,
+            cloudLimit: model.cloud.vocabularyLimit
+        )
+    }
+
+    private var capacityInfoTrigger: some View {
+        HStack(spacing: 5) {
+            Text(verbatim: capacity.counter)
+                .monospacedDigit()
+                .font(.system(size: 13))
+                .foregroundStyle(HTTheme.muted)
+            Button {
+                infoPinned.toggle()
+            } label: {
+                Image(systemName: showingCapacityInfo ? "info.circle.fill" : "info.circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(showingCapacityInfo ? HTTheme.accent : HTTheme.muted)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(capacity.explanation(l))
+            .accessibilityLabel(l.text("词典容量说明", "Dictionary limit details"))
+            .accessibilityValue(capacity.explanation(l))
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            updateInfoHover(trigger: hovering, card: infoCardHovered)
+        }
+        .overlay(alignment: .topLeading) {
+            if showingCapacityInfo {
+                capacityInfoCard
+                    .offset(x: 0, y: 28)
+            }
+        }
+    }
+
+    private var capacityInfoCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "book.closed.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HTTheme.accent)
+                Text(capacity.serviceHeader(l))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HTTheme.ink)
+                Spacer(minLength: 4)
+                if infoPinned {
+                    Button {
+                        infoPinned = false
+                        infoTriggerHovered = false
+                        infoCardHovered = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(HTTheme.muted)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(l.text("关闭说明", "Close details"))
+                }
+            }
+            ForEach(Array(capacity.infoLines(l).enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .top, spacing: 6) {
+                    Text("•")
+                        .foregroundStyle(HTTheme.accent)
+                    Text(line)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(HTTheme.ink.opacity(0.86))
+            }
+        }
+        .padding(13)
+        .frame(width: 340, alignment: .leading)
+        .background(HTTheme.paper, in: RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11)
+                .strokeBorder(HTTheme.line, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+        .fixedSize()
+        .onHover { hovering in
+            updateInfoHover(trigger: infoTriggerHovered, card: hovering)
+        }
+    }
+
+    private func updateInfoHover(trigger: Bool, card: Bool) {
+        infoCloseTask?.cancel()
+        if trigger { infoTriggerHovered = true }
+        if card { infoCardHovered = true }
+        if !trigger && !card {
+            infoCloseTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(130))
+                guard !Task.isCancelled else { return }
+                infoTriggerHovered = false
+                infoCardHovered = false
+            }
+        } else {
+            if !trigger { infoTriggerHovered = false }
+            if !card { infoCardHovered = false }
+        }
     }
 
     private var toolbar: some View {
@@ -632,13 +739,11 @@ private struct TermCell: View {
     }
 
     var body: some View {
-        let capacity = DictionaryCapacity(
+        let capacity = DictionaryCapacity.current(
             count: model.dictionaryEntries.filter(\.enabled).count,
             totalCount: model.dictionaryEntries.count,
-            providerLimit: DictionaryCapacity.effectiveLimit(
-                for: model.settings,
-                cloudLimit: model.cloud.vocabularyLimit
-            )
+            settings: model.settings,
+            cloudLimit: model.cloud.vocabularyLimit
         )
         VStack(alignment: .leading, spacing: 16) {
             if let preview {
