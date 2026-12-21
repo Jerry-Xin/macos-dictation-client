@@ -201,13 +201,19 @@ import SwiftUI
     }
 
     private var offlineRouteOption: some View {
-        routeOption(
-            selected: model.settings.serviceRoute == .offline,
-            title: l.text("Apple 本机离线识别（0 MB 额外体积）", "Apple On-Device Offline (0 MB extra download)"),
-            subtitle: l.text("使用 macOS 系统内置端侧语音引擎与个人词典热词，支持智能听写与逐字转写，录音不出本机。",
-                             "Uses macOS built-in on-device speech engine and your personal dictionary for Dictate and Verbatim. Audio never leaves this Mac."),
-            action: { cloud.onChooseRoute(.offline) }
-        )
+        VStack(alignment: .leading, spacing: 8) {
+            routeOption(
+                selected: model.settings.serviceRoute == .offline,
+                title: l.text("Apple 本机离线识别（0 MB 额外体积）", "Apple On-Device Offline (0 MB extra download)"),
+                subtitle: l.text("使用 macOS 系统内置端侧语音引擎与个人词典热词，支持智能听写与逐字转写，录音不出本机。",
+                                 "Uses macOS built-in on-device speech engine and your personal dictionary for Dictate and Verbatim. Audio never leaves this Mac."),
+                action: { cloud.onChooseRoute(.offline) }
+            )
+            if model.settings.serviceRoute == .offline, model.offlineCacheBytes > 0 {
+                offlineCacheRow
+                    .padding(.leading, 26)
+            }
+        }
     }
 
     @ViewBuilder private var offlineFallbackSection: some View {
@@ -216,9 +222,28 @@ import SwiftUI
                 Toggle(l.text("断网或飞行模式时自动改用 Apple 本机离线识别",
                               "Automatically fall back to Apple On-Device Speech when offline"),
                        isOn: $model.settings.offlineFallback)
-                note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典，无需手动切换服务。",
-                            "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary."))
+                note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典（按需编译，关闭后自动卸载缓存）。",
+                            "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary (compiled on demand and unloaded automatically when disabled)."))
+                if model.offlineCacheBytes > 0 {
+                    offlineCacheRow
+                        .padding(.top, 4)
+                }
             }
+        }
+    }
+
+    private var offlineCacheRow: some View {
+        let sizeText = ByteCountFormatter.string(fromByteCount: model.offlineCacheBytes, countStyle: .file)
+        return HStack(spacing: 10) {
+            Text(l.text("已缓存离线词典模型（\(sizeText)）", "Offline dictionary model cached (\(sizeText))"))
+                .font(.caption)
+                .foregroundStyle(HTTheme.muted)
+            Spacer(minLength: 8)
+            Button(l.text("卸载缓存", "Unload Cache")) {
+                model.onClearOfflineCache()
+            }
+            .buttonStyle(HTButtonStyle())
+            .controlSize(.small)
         }
     }
 

@@ -150,6 +150,7 @@ import SwiftUI
         cloudCoordinator.onPresentPrompt = { [weak self] in self?.ensureWindowVisible() }
         cloudCoordinator.onServerChanged = { [weak self] in self?.relaunch() }
         applySettings(preferences.settings)
+        refreshOfflineCacheSize()
         history.enqueue()
         refreshPermissions()
         refreshCredentials()
@@ -246,6 +247,12 @@ import SwiftUI
         learning.onAdded = { [weak self] in self?.showLearnedTerm($0, ids: $1) }
         preferences.onStartMode = { [weak self] in self?.performToggle(mode: $0) }
         preferences.onCheckUpdates = { [weak self] in self?.checkForUpdates() }
+        preferences.onClearOfflineCache = { [weak self] in
+            Task {
+                await AppleOfflineCacheStore.purgeAll()
+                await MainActor.run { self?.refreshOfflineCacheSize() }
+            }
+        }
         preferences.onRetryHistory = { [weak self] id, provider, mode in
             guard let self else { return }
             guard coordinator.prepareHistoryRetry(for: id) else { return }
@@ -306,7 +313,20 @@ import SwiftUI
             dictionaryLogger.notice("correction learning enabled=\(settings.learnDictionaryCorrections, privacy: .public)")
         }
         if learnedTerms.contains(where: { !settings.vocabulary.contains($0) }) { dismissLearnedTerm() }
+        if settings.serviceRoute != .offline, !settings.offlineFallback, AppleOfflineCacheStore.diskUsageBytes() > 0 {
+            Task {
+                await AppleOfflineCacheStore.purgeAll()
+                await MainActor.run { [weak self] in self?.refreshOfflineCacheSize() }
+            }
+        }
         previousSettings = settings
+    }
+
+    private func refreshOfflineCacheSize() {
+        let bytes = AppleOfflineCacheStore.diskUsageBytes()
+        if preferences.offlineCacheBytes != bytes {
+            preferences.offlineCacheBytes = bytes
+        }
     }
 
     private func cancelLearning() {
@@ -445,6 +465,7 @@ import SwiftUI
             if preferences.availableMicrophones != devices { preferences.availableMicrophones = devices }
         }
         if preferences.settingsPage == .general { refreshLoginStatus() }
+        if preferences.settingsPage == .connection { refreshOfflineCacheSize() }
     }
 
     private func updateMeterSampling(recording: Bool) {
@@ -761,6 +782,7 @@ import SwiftUI
             ? NSImage(systemSymbolName: "mic.fill", accessibilityDescription: AppVersion.productName)
             : HeyTypeStatusIcon.idle
         rebuildMenu()
+        if snapshot.phase == .idle { refreshOfflineCacheSize() }
         let previousContent = statusPanel?.contentView
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         hudModel.transition(to: snapshot, reduceMotion: reduceMotion) { [weak self, weak previousContent] in

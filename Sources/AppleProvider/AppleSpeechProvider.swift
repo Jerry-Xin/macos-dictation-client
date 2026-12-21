@@ -208,7 +208,7 @@ public struct SystemAppleSpeechBackend: AppleSpeechBackend {
         let contextual = AppleSpeechProvider.contextualTerms(from: vocabulary)
         if #available(macOS 15.0, iOS 18.0, *) {
             let locale = Locale(identifier: match.identifier)
-            if let customLM = await AppleCustomLanguageModelCache.shared.configurationIfReady(
+            if let customLM = await AppleCustomLanguageModelCache.shared.configuration(
                 locale: locale,
                 vocabulary: vocabulary
             ) {
