@@ -66,35 +66,35 @@ import SwiftUI
 @MainActor struct ProviderSettings: View {
     @ObservedObject var model: PreferencesModel
     @Binding var editor: ProviderKeyEditor
-    @State private var showAdvanced = false
     @State private var showUsageDetails = false
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
     private var provider: ProviderID { model.settings.provider }
     private var cloud: CloudAccountModel { model.cloud }
 
-    var body: some View {
+    private var effectiveRoute: ServiceRoute {
         if cloud.signedIn {
-            signedInServiceChoice
-            offlineFallbackSection
-            DisclosureGroup(l.text("高级：自己的 API Key", "Advanced: Own API Keys"), isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 22) {
-                    byokSections(signedIn: true)
-                }
-                .padding(.top, 14)
-            }
-            .onAppear {
-                showAdvanced = model.settings.serviceRoute == .byok
-            }
-            .onChange(of: model.settings.serviceRoute) { _, route in
-                if route == .byok { showAdvanced = true }
-            }
-        } else {
+            return model.settings.serviceRoute
+        }
+        return model.settings.serviceRoute == .offline ? .offline : .byok
+    }
+
+    var body: some View {
+        if !cloud.signedIn {
             signedOutBanner
-            signedOutServiceChoice
+        }
+        serviceModeSection
+        switch effectiveRoute {
+        case .cloud:
             offlineFallbackSection
-            if model.settings.serviceRoute != .offline {
-                byokSections(signedIn: false)
-            }
+            dataSecuritySection(for: .cloud)
+        case .byok:
+            byokProviderSection
+            byokModelsSection
+            offlineFallbackSection
+            dataSecuritySection(for: .byok)
+        case .offline:
+            offlineEngineSection
+            dataSecuritySection(for: .offline)
         }
     }
 
@@ -118,125 +118,151 @@ import SwiftUI
         .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 11))
     }
 
-    @ViewBuilder private var signedInServiceChoice: some View {
-        HTSettingsGroup(l.text("模型服务", "Model service")) {
-            VStack(alignment: .leading, spacing: 10) {
-                routeOption(
-                    selected: model.settings.serviceRoute == .cloud,
-                    title: l.text("HeyType 云端（推荐）", "HeyType Cloud (Recommended)"),
-                    subtitle: cloud.usageLine(l),
-                    action: { cloud.onChooseRoute(.cloud) }
-                )
+    private var serviceModeSection: some View {
+        HTSettingsGroup(l.text("服务方式", "Service mode")) {
+            VStack(alignment: .leading, spacing: 11) {
+                if cloud.signedIn {
+                    routeOption(
+                        selected: effectiveRoute == .cloud,
+                        title: l.text("HeyType 云端（推荐）", "HeyType Cloud (Recommended)"),
+                        subtitle: cloud.usageLine(l),
+                        action: { cloud.onChooseRoute(.cloud) }
+                    )
 
-                if cloud.usage != nil {
-                    Button {
-                        showUsageDetails.toggle()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: showUsageDetails ? "chevron.down" : "chevron.right")
-                                .font(.caption2)
-                            Text(l.text("查看具体 Token 与音频用量", "Show exact token & audio usage"))
-                                .font(.caption)
-                        }
-                        .foregroundStyle(HTTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 26)
-
-                    if showUsageDetails {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(cloud.usageDetails(l), id: \.self) { detail in
-                                Text(detail).font(.caption).foregroundStyle(HTTheme.muted).monospacedDigit()
+                    if effectiveRoute == .cloud, cloud.usage != nil {
+                        Button {
+                            showUsageDetails.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: showUsageDetails ? "chevron.down" : "chevron.right")
+                                    .font(.caption2)
+                                Text(l.text("查看具体 Token 与音频用量", "Show exact token & audio usage"))
+                                    .font(.caption)
                             }
+                            .foregroundStyle(HTTheme.accent)
                         }
+                        .buttonStyle(.plain)
                         .padding(.leading, 26)
+
+                        if showUsageDetails {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(cloud.usageDetails(l), id: \.self) { detail in
+                                    Text(detail).font(.caption).foregroundStyle(HTTheme.muted).monospacedDigit()
+                                }
+                            }
+                            .padding(.leading, 26)
+                        }
                     }
+
+                    if effectiveRoute == .cloud, cloud.upgradeRequired {
+                        Text(DictationError.upgradeRequired.description(in: l))
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .padding(.leading, 26)
+                    }
+
+                    Divider()
                 }
 
-                if cloud.upgradeRequired {
-                    Text(DictationError.upgradeRequired.description(in: l))
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .padding(.leading, 26)
-                }
-
-                Divider()
-
                 routeOption(
-                    selected: model.settings.serviceRoute == .byok,
-                    title: l.text("使用自己的 API Key（\(provider.title)）",
-                                  "Use my own API key (\(provider.title))"),
-                    subtitle: model.configuredProviders.contains(provider)
-                        ? l.text("已配置 \(provider.title) 密钥", "\(provider.title) key configured")
-                        : l.text("尚未保存 \(provider.title) 密钥", "No \(provider.title) key saved yet"),
-                    action: {
-                        showAdvanced = true
-                        cloud.onChooseRoute(.byok)
-                    }
-                )
-
-                Divider()
-
-                offlineRouteOption
-            }
-        }
-    }
-
-    @ViewBuilder private var signedOutServiceChoice: some View {
-        HTSettingsGroup(l.text("模型服务", "Model service")) {
-            VStack(alignment: .leading, spacing: 10) {
-                routeOption(
-                    selected: model.settings.serviceRoute != .offline,
-                    title: l.text("使用自己的 API Key（\(provider.title)）",
-                                  "Use my own API key (\(provider.title))"),
-                    subtitle: model.configuredProviders.contains(provider)
-                        ? l.text("已配置 \(provider.title) 密钥", "\(provider.title) key configured")
-                        : l.text("尚未保存 \(provider.title) 密钥", "No \(provider.title) key saved yet"),
+                    selected: effectiveRoute == .byok,
+                    title: l.text("使用自己的 API Key", "Use my own API key"),
+                    subtitle: byokOptionSubtitle,
                     action: { cloud.onChooseRoute(.byok) }
                 )
+
                 Divider()
-                offlineRouteOption
+
+                routeOption(
+                    selected: effectiveRoute == .offline,
+                    title: l.text("Apple 本机离线识别", "Apple On-Device Offline"),
+                    subtitle: l.text("使用 macOS 系统内置端侧语音引擎与个人词典热词，0 MB 额外体积，录音不出本机。",
+                                     "Uses macOS built-in on-device speech engine and your personal dictionary. 0 MB extra download; audio never leaves this Mac."),
+                    action: { cloud.onChooseRoute(.offline) }
+                )
             }
         }
     }
 
-    private var offlineRouteOption: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            routeOption(
-                selected: model.settings.serviceRoute == .offline,
-                title: l.text("Apple 本机离线识别（0 MB 额外体积）", "Apple On-Device Offline (0 MB extra download)"),
-                subtitle: l.text("使用 macOS 系统内置端侧语音引擎与个人词典热词，支持智能听写与逐字转写，录音不出本机。",
-                                 "Uses macOS built-in on-device speech engine and your personal dictionary for Dictate and Verbatim. Audio never leaves this Mac."),
-                action: { cloud.onChooseRoute(.offline) }
-            )
-            if model.settings.serviceRoute == .offline, model.offlineCacheBytes > 0 {
+    private var byokOptionSubtitle: String {
+        if effectiveRoute == .byok {
+            return model.configuredProviders.contains(provider)
+                ? l.text("当前选定 \(provider.title) · 已加密保存密钥", "Active: \(provider.title) · Key saved on this Mac")
+                : l.text("当前选定 \(provider.title) · 请在下方填写 API Key", "Active: \(provider.title) · Enter your API key below")
+        }
+        let configuredNames = ProviderID.allCases
+            .filter { model.configuredProviders.contains($0) }
+            .map(\.title)
+        if !configuredNames.isEmpty {
+            let joined = configuredNames.joined(separator: l.usesChinese ? "、" : ", ")
+            return l.text("支持 Google、OpenAI、Qwen · 已保存 \(joined) 密钥",
+                          "Supports Google, OpenAI, Qwen · Saved: \(joined)")
+        }
+        return l.text("支持配置 Google、OpenAI 或 Qwen 密钥，直连模型供应商。",
+                      "Configure your own Google, OpenAI or Qwen API key.")
+    }
+
+    private var offlineFallbackSection: some View {
+        HTSettingsGroup(l.text("离线兜底", "Offline fallback")) {
+            Toggle(l.text("断网或飞行模式时自动改用 Apple 本机离线识别",
+                          "Automatically fall back to Apple On-Device Speech when offline"),
+                   isOn: $model.settings.offlineFallback)
+            note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典（按需编译，关闭后自动卸载缓存）。",
+                        "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary (compiled on demand and unloaded automatically when disabled)."))
+            if model.offlineCacheBytes > 0 {
+                Divider()
                 offlineCacheRow
-                    .padding(.leading, 26)
             }
         }
     }
 
-    @ViewBuilder private var offlineFallbackSection: some View {
-        if model.settings.serviceRoute != .offline {
-            HTSettingsGroup(l.text("离线兜底", "Offline fallback")) {
-                Toggle(l.text("断网或飞行模式时自动改用 Apple 本机离线识别",
-                              "Automatically fall back to Apple On-Device Speech when offline"),
-                       isOn: $model.settings.offlineFallback)
-                note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典（按需编译，关闭后自动卸载缓存）。",
-                            "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary (compiled on demand and unloaded automatically when disabled)."))
+    private var offlineEngineSection: some View {
+        let sizeText = ByteCountFormatter.string(fromByteCount: model.offlineCacheBytes, countStyle: .file)
+        return HTSettingsGroup(l.text("离线引擎与缓存", "On-device engine & cache")) {
+            row(l.text("支持模式", "Supported modes")) {
+                Text(offlineSupportedModesText)
+                    .foregroundStyle(HTTheme.muted)
+            }
+            row(l.text("词典增强", "Dictionary")) {
+                Text(l.text("自动结合最近 128 个个人词典热词增强句中识别（平时 0 内存占用）",
+                            "Boosts up to 128 recent personal dictionary terms mid-sentence (0 MB idle RAM)"))
+                    .foregroundStyle(HTTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            row(l.text("词典缓存", "LM cache")) {
                 if model.offlineCacheBytes > 0 {
-                    offlineCacheRow
-                        .padding(.top, 4)
+                    HStack(spacing: 12) {
+                        Text(l.text("已占用 \(sizeText)", "\(sizeText) on disk"))
+                            .foregroundStyle(HTTheme.muted)
+                        Spacer(minLength: 8)
+                        Button(l.text("卸载缓存", "Unload Cache")) {
+                            model.onClearOfflineCache()
+                        }
+                        .buttonStyle(HTButtonStyle())
+                        .controlSize(.small)
+                    }
+                } else {
+                    Text(l.text("未占用空间（首次离线识别时按需生成）",
+                                "0 MB on disk (compiled on first offline dictation)"))
+                        .foregroundStyle(HTTheme.muted)
                 }
             }
         }
+    }
+
+    private var offlineSupportedModesText: String {
+        if #available(macOS 26.0, *) {
+            return l.text("智能听写、逐字转写（启用 Apple 智能后支持离线翻译）",
+                          "Smart Dictation, Verbatim (and offline Translate with Apple Intelligence)")
+        }
+        return l.text("智能听写、逐字转写", "Smart Dictation, Verbatim")
     }
 
     private var offlineCacheRow: some View {
         let sizeText = ByteCountFormatter.string(fromByteCount: model.offlineCacheBytes, countStyle: .file)
         return HStack(spacing: 10) {
             Text(l.text("已缓存离线词典模型（\(sizeText)）", "Offline dictionary model cached (\(sizeText))"))
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(HTTheme.muted)
             Spacer(minLength: 8)
             Button(l.text("卸载缓存", "Unload Cache")) {
@@ -271,10 +297,10 @@ import SwiftUI
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    @ViewBuilder private func byokSections(signedIn: Bool) -> some View {
-        HTSettingsGroup(l.text("供应商", "Provider")) {
-            row(l.text("连接方式", "Connect to")) {
-                Picker(l.text("连接方式", "Connect to"), selection: $model.settings.provider) {
+    private var byokProviderSection: some View {
+        HTSettingsGroup(l.text("供应商与密钥", "Provider & API Key")) {
+            row(l.text("模型供应商", "Provider")) {
+                Picker(l.text("模型供应商", "Provider"), selection: $model.settings.provider) {
                     ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
                 }
                 .labelsHidden().pickerStyle(.segmented)
@@ -283,10 +309,10 @@ import SwiftUI
             keyRow(for: provider)
                 .id(provider)
         }
-        HTSettingsGroup(l.text("模型", "Models")) {
-            if signedIn {
-                note(l.text("仅在使用自己的 Key 时生效。", "Applies only when using your own API key."))
-            }
+    }
+
+    @ViewBuilder private var byokModelsSection: some View {
+        HTSettingsGroup(l.text("模型配置", "Models")) {
             if provider == .google {
                 googleModels
             } else if provider == .qwen {
@@ -306,18 +332,27 @@ import SwiftUI
                 }
             }
         }
+    }
+
+    private func dataSecuritySection(for route: ServiceRoute) -> some View {
         HTSettingsGroup(l.text("数据安全", "Data security")) {
             VStack(alignment: .leading, spacing: 8) {
-                securityNote("lock", l.text("各供应商的密钥分别加密保存在这台 Mac 上，绝不上传。",
-                                            "Keys for each provider are encrypted separately on this Mac and never uploaded."))
-                if signedIn && model.settings.serviceRoute == .cloud {
+                switch route {
+                case .cloud:
                     securityNote("cloud", l.text(
-                        "使用 HeyType 云端时，录音会发送到 HeyType 服务器和模型供应商处理，处理后不保存。",
-                        "With HeyType Cloud, audio is sent to HeyType and the model provider for processing and is never stored."))
-                } else {
+                        "使用 HeyType 云端时，录音仅在请求期间加密发送至 HeyType 服务器与模型供应商处理，转写完成后立即丢弃，不保存音频或文本。",
+                        "With HeyType Cloud, audio is encrypted in transit to HeyType and the model provider for processing and is never stored."))
+                case .byok:
+                    securityNote("lock", l.text(
+                        "各供应商的密钥分别加密保存在这台 Mac 上，绝不上传。",
+                        "Keys for each provider are encrypted separately on this Mac and never uploaded."))
                     securityNote("arrow.up.right", l.text(
                         "使用自己的 Key 听写时，录音、适用的词条和允许引用的选区会直接发送给 \(provider.title)。",
                         "With your own key, audio, relevant terms and permitted selections go directly to \(provider.title)."))
+                case .offline:
+                    securityNote("lock.shield", l.text(
+                        "语音识别、口水词整理与个人词典匹配全程在此 Mac 本地完成，不产生任何网络请求。",
+                        "Speech recognition, filler cleanup and personal dictionary matching run entirely on this Mac with zero network traffic."))
                 }
             }
         }
