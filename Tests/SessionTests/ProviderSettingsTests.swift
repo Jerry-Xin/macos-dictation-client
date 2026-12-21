@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import DictationContracts
 @testable import AppUI
+@testable import HeyTypeCloud
 import XCTest
 
 final class ProviderSettingsTests: XCTestCase {
@@ -149,5 +150,31 @@ extension ProviderSettingsTests {
         editor.save(.qwen, in: model)
         XCTAssertEqual(writes, 2)
         XCTAssertEqual(model.settings.qwenBaseURL, url)
+    }
+
+    @MainActor func testProviderSettingsHostsCleanlyAcrossCloudByokAndOfflineRoutes() {
+        var settings = DictationSettings()
+        let model = PreferencesModel(settings: settings)
+        model.configuredProviders = [.google]
+        model.offlineCacheBytes = 4_600_000
+
+        let sampleAccount = AccountSummary(StoredSession(
+            userID: "u1",
+            email: "tester@example.com",
+            deviceID: "d1",
+            refreshToken: "rt",
+            refreshExpiresAt: 1_900_000_000
+        ))
+        for signedIn in [false, true] {
+            model.cloud.account = signedIn ? sampleAccount : nil
+            for route in ServiceRoute.allCases {
+                settings.serviceRoute = route
+                model.settings = settings
+                let host = NSHostingView(rootView: ProviderSettings(model: model, editor: .constant(ProviderKeyEditor())))
+                host.frame = NSRect(x: 0, y: 0, width: 580, height: 640)
+                host.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+            }
+        }
     }
 }
