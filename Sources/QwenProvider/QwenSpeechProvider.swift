@@ -25,9 +25,10 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         let wav = asr && !destination.isUS ? request.audio.wav : try InlineAudio.wav(request.audio.wav)
         let uri = "data:audio/wav;base64," + wav.base64EncodedString()
         if asr {
-            let payload = asrPayload(model: route.modelID, uri: uri, terms: terms, hint: request.languageHint, us: destination.isUS)
+            let qwen3 = destination.isUS || route.modelID.lowercased().hasPrefix("qwen3-asr")
+            let payload = asrPayload(model: route.modelID, uri: uri, terms: terms, hint: request.languageHint, us: destination.isUS, qwen3: qwen3)
             let data = try await post(payload, to: destination, key: apiKey, asr: true, trace: request.trace)
-            return try transcript(data, us: destination.isUS)
+            return try transcript(data, qwen3: qwen3)
         }
 
         let prompt: String
@@ -53,14 +54,24 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         return text
     }
 
-    private func asrPayload(model: String, uri: String, terms: [String], hint: String?, us: Bool) -> [String: Any] {
+    private func asrPayload(model: String, uri: String, terms: [String], hint: String?, us: Bool, qwen3: Bool) -> [String: Any] {
         var messages = [[String: Any]]()
         var parameters: [String: Any]
         let language = asrLanguage(hint, us: us)
-        if us {
-            // Virginia offers Qwen3-ASR through DashScope, with contextual text instead of weighted terms.
+        if qwen3 {
+            // Qwen3-ASR accepts contextual text (bounded below DashScope's 10,000-token limit) instead of weighted terms.
             if !terms.isEmpty {
-                messages.append(["role": "system", "content": [["text": terms.joined(separator: ", ")]]])
+                var bounded = [String]()
+                var bytes = 0
+                for term in terms.reversed() {
+                    let cost = term.utf8.count + (bounded.isEmpty ? 0 : 2)
+                    if bytes + cost > 8_000 { break }
+                    bytes += cost
+                    bounded.append(term)
+                }
+                if !bounded.isEmpty {
+                    messages.append(["role": "system", "content": [["text": bounded.reversed().joined(separator: ", ")]]])
+                }
             }
             messages.append(["role": "user", "content": [["audio": uri]]])
             var options: [String: Any] = ["enable_itn": false]
@@ -87,16 +98,16 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         return supported.split(separator: " ").contains(Substring(code)) ? code : nil
     }
 
-    private func transcript(_ data: Data, us: Bool) throws -> String {
+    private func transcript(_ data: Data, qwen3: Bool) throws -> String {
         guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let output = body["output"] as? [String: Any] else { throw DictationError.invalidResponse }
         let result: String
-        if us {
+        if qwen3 {
             guard let choice = (output["choices"] as? [[String: Any]])?.first,
                   choice["finish_reason"] as? String == "stop",
                   let message = choice["message"] as? [String: Any],
                   let parts = message["content"] as? [[String: Any]],
-                  parts.contains(where: { $0["text"] is String }) else { throw DictationError.invalidResponse }
+                  parts.isEmpty || parts.contains(where: { $0["text"] is String }) else { throw DictationError.invalidResponse }
             result = parts.compactMap { $0["text"] as? String }.joined()
         } else {
             // sentence.text may contain only the last sentence.
