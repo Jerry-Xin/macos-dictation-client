@@ -288,6 +288,7 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             syncSharedConsent()
             onAccountChange()
             if let account {
+                _ = await client.account.flushPendingSave(force: true)
                 await isolateAccountIfNeeded(for: account)
                 configureSync(for: account)
                 refresh()
@@ -328,6 +329,7 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
 
     private func foreground() {
         guard cloud.signedIn else { return }
+        Task { _ = await client.account.flushPendingSave() }
         refresh()
         if let engine { Task { await engine.schedule(.foreground, after: 0) } }
     }

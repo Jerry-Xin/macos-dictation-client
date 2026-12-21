@@ -89,6 +89,7 @@ public actor AccountSession {
     private let deviceInfo: @Sendable () -> CloudDeviceInfo
     private let now: @Sendable () -> Date
     private var stored: StoredSession?
+    private var needsPersist = false
     private var accessToken: String?
     private var accessExpiresAt: Int64 = 0
     private var refreshing: Task<String, Error>?
@@ -143,6 +144,7 @@ public actor AccountSession {
                                     consents: consents, historySync: tokens.device?.historySync ?? false)
         try store.save(session)
         stored = session
+        needsPersist = false
         accessToken = tokens.accessToken
         accessExpiresAt = tokens.accessExpiresAt
         let summary = AccountSummary(session)
@@ -159,12 +161,14 @@ public actor AccountSession {
     /// A usable access token, refreshing it when it expires within a minute.
     public func validAccessToken(forceRefresh: Bool = false) async throws -> String {
         guard stored != nil else { throw CloudClientError.signInRequired }
+        flushPendingSave()
         if !forceRefresh, let accessToken, accessExpiresAt - now().cloudMillis > 60_000 { return accessToken }
         return try await refresh()
     }
 
     /// Refreshes unless another caller already replaced `rejected`.
     public func validAccessToken(after rejected: String) async throws -> String {
+        flushPendingSave()
         if let accessToken, accessToken != rejected, accessExpiresAt > now().cloudMillis { return accessToken }
         return try await refresh()
     }
@@ -178,7 +182,7 @@ public actor AccountSession {
             guard let tokens = try? CloudJSON.decoder().decode(TokenResponse.self, from: data) else {
                 throw CloudClientError.invalidResponse
             }
-            try self.rotated(tokens, from: session.refreshToken)
+            self.rotated(tokens, from: session.refreshToken)
             return tokens.accessToken
         }
         refreshing = task
@@ -194,15 +198,38 @@ public actor AccountSession {
         }
     }
 
-    private func rotated(_ tokens: TokenResponse, from old: String) throws {
+    /// Updates in-memory tokens immediately so a rotated refresh token is never lost if disk/Keychain
+    /// storage is temporarily unavailable (e.g. while the screen is locked), then persists best-effort.
+    private func rotated(_ tokens: TokenResponse, from old: String) {
         guard var session = stored, session.refreshToken == old else { return }
         session.refreshToken = tokens.refreshToken
         session.refreshExpiresAt = tokens.refreshExpiresAt
-        try store.save(session)
         stored = session
         accessToken = tokens.accessToken
         accessExpiresAt = tokens.accessExpiresAt
+        saveBestEffort(session)
     }
+
+    private func saveBestEffort(_ session: StoredSession) {
+        do {
+            try store.save(session)
+            needsPersist = false
+        } catch {
+            needsPersist = true
+        }
+    }
+
+    /// Retries persisting the current in-memory session when an earlier save failed (or when `force`
+    /// is set to migrate an existing session entry to the latest storage protection policy).
+    @discardableResult
+    public func flushPendingSave(force: Bool = false) -> Bool {
+        guard (needsPersist || force), let session = stored else { return false }
+        saveBestEffort(session)
+        return !needsPersist
+    }
+
+    /// Whether an in-memory session rotation/update is still waiting to be written to `store`.
+    public var hasPendingSave: Bool { needsPersist }
 
     /// Test hook: replaces the in-memory access token (e.g. with one the server will reject).
     func setAccessTokenForTesting(_ token: String, expiresAt: Int64) {
@@ -231,6 +258,7 @@ public actor AccountSession {
         guard stored != nil else { return }
         try? store.clear()
         stored = nil
+        needsPersist = false
         accessToken = nil
         accessExpiresAt = 0
         emit(.signedOut(reason))
@@ -263,9 +291,12 @@ public actor AccountSession {
     }
 
     private func persist(_ session: StoredSession) {
-        guard session != stored else { return }
-        try? store.save(session)
+        let changed = session != stored
+        guard changed || needsPersist else { return }
         stored = session
-        emit(.updated(AccountSummary(session)))
+        saveBestEffort(session)
+        if changed {
+            emit(.updated(AccountSummary(session)))
+        }
     }
 }

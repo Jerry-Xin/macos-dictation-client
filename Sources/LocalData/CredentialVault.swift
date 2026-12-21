@@ -35,7 +35,7 @@ struct DeviceAgreement {
             key = try PrivateKey(dataRepresentation: representation, authenticationContext: context)
         } else {
             guard let policy = SecAccessControlCreateWithFlags(
-                nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [], nil
+                nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, [], nil
             ) else { throw CredentialError.unavailable }
             key = try PrivateKey(accessControl: policy, authenticationContext: context)
         }

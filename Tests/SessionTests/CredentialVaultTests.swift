@@ -213,4 +213,19 @@ final class CredentialVaultTests: XCTestCase {
         XCTAssertNil(try store.load())
         XCTAssertEqual(try vault.load(.google), fixture)
     }
+
+    /// MAC-V-03 Real Secure Enclave agreement (`AfterFirstUnlockThisDeviceOnly`) seals and opens both
+    /// provider keys and the HeyType session entry on hardware that has a Secure Enclave.
+    func testHardwareAfterFirstUnlockPolicyRoundTrip() throws {
+        guard SecureEnclave.isAvailable else { throw XCTSkip("Secure Enclave unavailable") }
+        let hwVault = CredentialVault(directory: directory, device: .hardware)
+        try hwVault.save(fixture, for: .qwen)
+        XCTAssertEqual(try hwVault.load(.qwen), fixture)
+
+        let store = VaultSessionTokenStore(vault: hwVault)
+        let session = StoredSession(userID: "u-hw", email: "hw@example.com", deviceID: "d-hw",
+                                    refreshToken: "hw-refresh-token", refreshExpiresAt: 42)
+        try store.save(session)
+        XCTAssertEqual(try store.load(), session)
+    }
 }

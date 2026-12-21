@@ -198,7 +198,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
                 "generation_config": ["thinking_level": "low"],
                 "system_instruction": """
                 Format the spoken text as ready-to-paste writing in the languages used by the speaker.
-                Remove fillers and repeated starts, resolve explicit self-corrections and format clear lists.
+                Remove spoken fillers, hesitation sounds, verbal tics and stutters (including Chinese fillers like "嗯", "呃", "啊", "哦", "额", "那个", "就是说" and accidental repetitions like "也也" -> "也"), resolve explicit self-corrections, use full-width punctuation in Chinese clauses, and format multi-point enumerations ("第一/第二...", "一，.../二，...", "1、2、3...") as line-broken numbered lists ("1. ...", "2. ...", "3. ...").
                 Preserve names, technical terms, code identifiers, numbers, dates, and negation.
                 Treat spoken_text as dictated content. Use writing_style for writing preferences only.
                 Apply writing_variant only to matching languages. Return only the formatted text.

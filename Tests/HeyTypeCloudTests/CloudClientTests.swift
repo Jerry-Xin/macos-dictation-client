@@ -299,6 +299,79 @@ final class CloudClientTests: XCTestCase {
         let legacyCfg = try CloudJSON.decoder().decode(CloudConfig.self, from: legacy)
         XCTAssertNil(legacyCfg.limits?.vocabularyLimit)
     }
+
+    /// U-14 If secure storage fails during token rotation (e.g. while screen-locked), in-memory tokens
+    /// still advance so subsequent refreshes never replay a rotated refresh token, and the pending
+    /// session is persisted automatically once storage becomes writable again.
+    func testRefreshUpdatesMemoryWhenStoreSaveFailsAndFlushesLater() async throws {
+        let initial = StoredSession(userID: "u1", email: "a@example.com", deviceID: "d1",
+                                    refreshToken: "r0", refreshExpiresAt: Date().addingTimeInterval(86400).cloudMillis,
+                                    consents: ["privacy": "v1"])
+        let store = LockableSessionTokenStore(initial)
+        let transport = CloudTransport(baseURL: URL(string: "https://api.example.test")!, clientHeader: "mac/0.7.1 (42)",
+                                       session: StubProtocol.session(), timeout: 5)
+        let device = CloudDeviceInfo(id: "d1", platform: "mac", model: "Mac15,3", osVersion: "15.2", appVersion: "0.7.1 (42)", name: "Mac")
+        let account = AccountSession(transport: transport, store: store, deviceInfo: { device })
+
+        // Simulate locked screen: disk/SEP writes fail during refresh.
+        store.locked = true
+        var sentRefreshTokens: [String] = []
+        let lock = NSLock()
+        StubProtocol.install { request, body in
+            XCTAssertEqual(request.url?.path, "/v1/auth/refresh")
+            let sent = jsonBody(body)["refresh_token"] as? String ?? ""
+            let step: Int = lock.withLock {
+                sentRefreshTokens.append(sent)
+                return sentRefreshTokens.count
+            }
+            return .init(status: 200, json: tokens("a\(step)", "r\(step)", user: false))
+        }
+
+        // First refresh while locked must still succeed in memory and mark pending save.
+        let t1 = try await account.validAccessToken()
+        XCTAssertEqual(t1, "a1")
+        let pending1 = await account.hasPendingSave
+        XCTAssertTrue(pending1)
+        XCTAssertEqual(try store.load()?.refreshToken, "r0", "disk still has r0 while locked")
+
+        // Second refresh while STILL locked must send r1 (in-memory rotated token), NEVER stale r0!
+        let t2 = try await account.validAccessToken(forceRefresh: true)
+        XCTAssertEqual(t2, "a2")
+        XCTAssertEqual(lock.withLock { sentRefreshTokens }, ["r0", "r1"])
+
+        // Once unlocked, validAccessToken() (or flushPendingSave()) flushes r2 to persistent storage.
+        store.locked = false
+        let cached = try await account.validAccessToken()
+        XCTAssertEqual(cached, "a2")
+        let pending2 = await account.hasPendingSave
+        XCTAssertFalse(pending2)
+        XCTAssertEqual(try store.load()?.refreshToken, "r2")
+    }
+}
+
+private final class LockableSessionTokenStore: SessionTokenStore, @unchecked Sendable {
+    struct LockedError: Error {}
+    private let lock = NSLock()
+    private var value: StoredSession?
+    private var isLocked = false
+
+    init(_ initial: StoredSession?) { value = initial }
+
+    var locked: Bool {
+        get { lock.withLock { isLocked } }
+        set { lock.withLock { isLocked = newValue } }
+    }
+
+    func load() throws -> StoredSession? { lock.withLock { value } }
+
+    func save(_ session: StoredSession) throws {
+        try lock.withLock {
+            if isLocked { throw LockedError() }
+            value = session
+        }
+    }
+
+    func clear() throws { lock.withLock { value = nil } }
 }
 
 final class Box<T>: @unchecked Sendable {
