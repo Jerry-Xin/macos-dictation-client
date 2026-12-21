@@ -476,7 +476,7 @@ private final class NativeSherpaEngine: ZipformerRuntime.EngineHandle, @unchecke
                                     cfg.model_config.num_threads = numThreads
                                     cfg.model_config.provider = provBuf.baseAddress
                                     cfg.decoding_method = methodBuf.baseAddress
-                                    cfg.max_active_paths = 4
+                                    cfg.max_active_paths = 8
                                     if !hotwordsFilePath.isEmpty {
                                         cfg.hotwords_file = hwBuf.baseAddress
                                         cfg.hotwords_score = hotwordsScore

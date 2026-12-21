@@ -120,8 +120,8 @@ public enum AppleOfflinePolish {
     private static func matchingPatterns(for term: String) -> [String] {
         let startsASCIIWord = term.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false
         let endsASCIIWord = term.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false
-        let left = startsASCIIWord ? #"(?<![A-Za-z0-9])"# : ""
-        let right = endsASCIIWord ? #"(?![A-Za-z0-9])"# : ""
+        let left = startsASCIIWord ? #"(?<![A-Za-z0-9\-])(?<![A-Za-z0-9]\.)"# : ""
+        let right = endsASCIIWord ? #"(?![A-Za-z0-9\-]|\.[A-Za-z0-9])"# : ""
 
         var patterns = [left + NSRegularExpression.escapedPattern(for: term) + right]
 

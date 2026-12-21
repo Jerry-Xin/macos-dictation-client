@@ -172,7 +172,10 @@ struct HistoryDetails: View {
                         Button(l.text("取消", "Cancel"), role: .cancel) {}
                         Button(l.text("重新学习", "Retry")) { model.onRelearn(entry.id) }
                     } message: {
-                        if model.settings.serviceRoute == .cloud && model.cloud.signedIn && model.settings.followsProvider {
+                        if model.settings.serviceRoute == .offline {
+                            Text(l.text("当前为本机离线模式，仅在这台 Mac 上对比原稿和终稿，不会发送网络请求或写回输入框。",
+                                        "Offline mode is active. Both drafts are compared locally on this Mac without sending network requests or inserting text."))
+                        } else if model.settings.serviceRoute == .cloud && model.cloud.signedIn && model.settings.followsProvider {
                             Text(l.text("使用 HeyType 云端对比原稿和终稿片段（各最多 512 字），不计入每周额度，不会发送录音或写回输入框。",
                                         "Compare original and final excerpts (up to 512 characters each) with HeyType Cloud. Does not count against weekly quota, send audio, or insert text."))
                         } else if let provider = model.settings.correction.engine.provider {

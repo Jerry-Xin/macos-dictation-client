@@ -29,6 +29,13 @@ final class ZipformerOfflineSpeechTests: XCTestCase {
     wen 27
     \u{2581}3 28
     \u{2581}8 29
+    \u{2581}C 30
+    \u{2581}c 31
+    la 32
+    u 33
+    de 34
+    o 35
+    \u{2581}co 36
     """
 
     // MARK: - Helpers
@@ -219,6 +226,56 @@ final class ZipformerOfflineSpeechTests: XCTestCase {
             vocabulary: dict
         )
         XCTAssertEqual(verbatim.text, "嗯，打开 cc-sandbox 里的 codex.mlamp.cn")
+    }
+
+    func testEnglishCaseVariantHotwordsAndPhoneticSkeletonDictionaryCorrection() {
+        // 1. Capitalized multi-word English hotwords emit exact, lowercase, and mixed-case BPE subword paths.
+        let compiler = ZipformerHotwordCompiler(tokensText: Self.sampleTokensTxt)
+        let compiled = compiler.compileHotwordsFileContent(vocabulary: ["Claude Code"])
+        XCTAssertEqual(compiled.compiledCount, 1)
+        let lines = compiled.content.components(separatedBy: "\n")
+        XCTAssertTrue(lines.contains("\u{2581}C la u de \u{2581}C o de :4.0"))
+        XCTAssertTrue(lines.contains("\u{2581}c la u de \u{2581}co de :4.0"))
+        XCTAssertTrue(lines.contains("\u{2581}C la u de \u{2581}co de :4.0"))
+
+        // 2. Phonetic skeleton matching rescues near-homophone English dictionary phrases/compounds/dotted files
+        //    without corrupting standalone common English words like "Cloud".
+        XCTAssertEqual(ZipformerPolish.englishPhoneticSkeleton("Claude"), ZipformerPolish.englishPhoneticSkeleton("Cloud"))
+        XCTAssertEqual(ZipformerPolish.englishPhoneticSkeleton("Qwen"), ZipformerPolish.englishPhoneticSkeleton("Queen"))
+
+        let dict = [
+            "Claude Code", "Claude", "claude.md", "Openclaw", "Typeless",
+            "Qwen Omni", "qwen 3.8 flash", "Orca", "Codex", "HeyType",
+        ]
+
+        let claudeSentence = ZipformerPolish.apply(
+            "可以可以，Cloud Code 是我最喜欢的开发工具，Orka 和 Kodeks 也不错。",
+            mode: .dictate,
+            vocabulary: dict
+        )
+        XCTAssertEqual(
+            claudeSentence.text,
+            "可以可以，Claude Code 是我最喜欢的开发工具，Orca 和 Codex 也不错。"
+        )
+
+        // Standalone common word "Cloud" (not followed by "Code") must NEVER be overwritten with "Claude".
+        let standaloneCloud = ZipformerPolish.apply(
+            "看一下 HeyType Cloud 的每周额度。",
+            mode: .dictate,
+            vocabulary: dict
+        )
+        XCTAssertEqual(standaloneCloud.text, "看一下 HeyType Cloud 的每周额度。")
+
+        // Dotted homophones ("cloud 点 md"), compound splits ("Open Cloud", "Type less"), and "Queen Omni".
+        let techSentence = ZipformerPolish.apply(
+            "打开 cloud 点 md，对比 Open Cloud、Type less、Queen Omni 和 Queen 3.8 flash。",
+            mode: .dictate,
+            vocabulary: dict
+        )
+        XCTAssertEqual(
+            techSentence.text,
+            "打开 claude.md，对比 Openclaw、Typeless、Qwen Omni 和 qwen 3.8 flash。"
+        )
     }
 
     func testWAVDecoderParses16BitMonoAndStereoDownmix() throws {
@@ -417,7 +474,7 @@ final class ZipformerOfflineSpeechTests: XCTestCase {
         let loadedAfterFirst = await runtime.isLoaded
         XCTAssertTrue(loadedAfterFirst)
         XCTAssertEqual(state.snapshot().created, 1)
-        XCTAssertTrue(state.snapshot().initialHW.contains("\u{2581}姜 \u{2581}平 :3.5"))
+        XCTAssertTrue(state.snapshot().initialHW.contains("\u{2581}姜 \u{2581}平 :4.0"))
 
         // Second call before idle timeout reuses the loaded engine and dynamically updates hotwords.
         let req2 = ProviderRequest(audio: AudioRecording(wav: wav, duration: 0.1, hasSpeech: true),
@@ -427,7 +484,7 @@ final class ZipformerOfflineSpeechTests: XCTestCase {
         let snap2 = state.snapshot()
         XCTAssertEqual(snap2.created, 1)
         XCTAssertEqual(snap2.updates.count, 1)
-        XCTAssertTrue(snap2.updates[0].contains("\u{2581}Hey Type :3.5"))
+        XCTAssertTrue(snap2.updates[0].contains("\u{2581}Hey Type :4.0"))
 
         // After idle timeout (80 ms), recognizer auto-unloads to free RAM & battery.
         for _ in 0..<40 {

@@ -177,4 +177,20 @@ extension ProviderSettingsTests {
             }
         }
     }
+
+    @MainActor func testCorrectionSettingsViewHostsLocalOnlyWhenOfflineRouteSelected() {
+        var settings = DictationSettings()
+        settings.learnDictionaryCorrections = true
+        settings.provider = .google
+        settings.followsProvider = true
+        settings.serviceRoute = .offline
+        for engine in OfflineEngine.allCases {
+            settings.offlineEngine = engine
+            let model = PreferencesModel(settings: settings)
+            let host = NSHostingView(rootView: VStack { CorrectionSettingsView(model: model) })
+            host.frame = NSRect(x: 0, y: 0, width: 580, height: 640)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+        }
+    }
 }
