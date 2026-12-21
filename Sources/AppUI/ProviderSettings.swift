@@ -75,6 +75,7 @@ import SwiftUI
     var body: some View {
         if cloud.signedIn {
             signedInServiceChoice
+            offlineFallbackSection
             DisclosureGroup(l.text("高级：自己的 API Key", "Advanced: Own API Keys"), isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 22) {
                     byokSections(signedIn: true)
@@ -89,7 +90,11 @@ import SwiftUI
             }
         } else {
             signedOutBanner
-            byokSections(signedIn: false)
+            signedOutServiceChoice
+            offlineFallbackSection
+            if model.settings.serviceRoute != .offline {
+                byokSections(signedIn: false)
+            }
         }
     }
 
@@ -169,6 +174,50 @@ import SwiftUI
                         cloud.onChooseRoute(.byok)
                     }
                 )
+
+                Divider()
+
+                offlineRouteOption
+            }
+        }
+    }
+
+    @ViewBuilder private var signedOutServiceChoice: some View {
+        HTSettingsGroup(l.text("模型服务", "Model service")) {
+            VStack(alignment: .leading, spacing: 10) {
+                routeOption(
+                    selected: model.settings.serviceRoute != .offline,
+                    title: l.text("使用自己的 API Key（\(provider.title)）",
+                                  "Use my own API key (\(provider.title))"),
+                    subtitle: model.configuredProviders.contains(provider)
+                        ? l.text("已配置 \(provider.title) 密钥", "\(provider.title) key configured")
+                        : l.text("尚未保存 \(provider.title) 密钥", "No \(provider.title) key saved yet"),
+                    action: { cloud.onChooseRoute(.byok) }
+                )
+                Divider()
+                offlineRouteOption
+            }
+        }
+    }
+
+    private var offlineRouteOption: some View {
+        routeOption(
+            selected: model.settings.serviceRoute == .offline,
+            title: l.text("Apple 本机离线识别（0 MB 额外体积）", "Apple On-Device Offline (0 MB extra download)"),
+            subtitle: l.text("使用 macOS 系统内置端侧语音引擎与个人词典热词，支持智能听写与逐字转写，录音不出本机。",
+                             "Uses macOS built-in on-device speech engine and your personal dictionary for Dictate and Verbatim. Audio never leaves this Mac."),
+            action: { cloud.onChooseRoute(.offline) }
+        )
+    }
+
+    @ViewBuilder private var offlineFallbackSection: some View {
+        if model.settings.serviceRoute != .offline {
+            HTSettingsGroup(l.text("离线兜底", "Offline fallback")) {
+                Toggle(l.text("断网或飞行模式时自动改用 Apple 本机离线识别",
+                              "Automatically fall back to Apple On-Device Speech when offline"),
+                       isOn: $model.settings.offlineFallback)
+                note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典，无需手动切换服务。",
+                            "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary."))
             }
         }
     }

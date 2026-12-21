@@ -26,5 +26,7 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>HeyType 需要麦克风来录制你主动发起的听写。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>HeyType 在离线或本机识别模式下使用系统语音识别，在设备本地将你的录音转为文字。</string>
 </dict>
 </plist>

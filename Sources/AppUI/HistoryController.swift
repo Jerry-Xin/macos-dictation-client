@@ -379,9 +379,13 @@ private actor HistoryWorker {
                 do {
                     guard request.audio.hasSpeech else { throw DictationError.emptyAudio }
                     let resolved = try await resolver(settings)
-                    recordedRoute = resolved.route == .cloud ? .cloud : nil
+                    recordedRoute = resolved.route == .byok ? nil : resolved.route
                     fallbackProvider = resolved.historyProvider
-                    let serviceLabel = resolved.route == .cloud ? "heytype" : resolved.provider.id.rawValue
+                    let serviceLabel: String = switch resolved.route {
+                    case .cloud: "heytype"
+                    case .offline: "apple-offline"
+                    case .byok: resolved.provider.id.rawValue
+                    }
                     log.notice("retry history id=\(id.uuidString, privacy: .public) provider=\(serviceLabel, privacy: .public) duration=\(request.audio.duration) speech=\(request.audio.hasSpeech)")
                     let result = try await resolved.provider.process(request, apiKey: resolved.credential)
                     let actualProvider = resolved.route == .cloud

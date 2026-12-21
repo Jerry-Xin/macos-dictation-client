@@ -5,6 +5,8 @@ public enum DictionaryVocabulary {
     public static let transcribeLimit = 1_000
     public static let qwenHotwordLimit = 2_000
     public static let defaultCloudLimit = 1_000
+    /// Terms injected per request into Apple on-device recognition (`contextualStrings` / custom LM).
+    public static let appleOfflineInjectedLimit = 128
 
     public static func providerLimit(_ provider: ProviderID) -> Int {
         switch provider {
@@ -21,6 +23,8 @@ public enum DictionaryVocabulary {
             return defaultCloudLimit
         case .byok:
             return providerLimit(provider)
+        case .offline:
+            return capacity
         }
     }
 

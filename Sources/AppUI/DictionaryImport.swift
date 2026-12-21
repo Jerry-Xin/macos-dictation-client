@@ -51,6 +51,9 @@ struct DictionaryCapacity {
         if serviceRoute == .cloud {
             return l.text("HeyType 云端", "HeyType Cloud")
         }
+        if serviceRoute == .offline {
+            return l.text("Apple 本机离线", "Apple On-Device")
+        }
         switch provider {
         case .google: return "Google"
         case .qwen: return "Qwen"
@@ -61,6 +64,9 @@ struct DictionaryCapacity {
     func serviceHeader(_ l: InterfaceLanguage) -> String {
         if serviceRoute == .cloud {
             return l.text("当前服务：HeyType 云端", "Current service: HeyType Cloud")
+        }
+        if serviceRoute == .offline {
+            return l.text("当前服务：Apple 本机离线", "Current service: Apple On-Device")
         }
         let name = serviceName(l)
         return l.text("当前服务：自定义 Key · \(name)", "Current service: Own Key · \(name)")
@@ -78,7 +84,13 @@ struct DictionaryCapacity {
         }
 
         let limitLine: String
-        if serviceRoute == .byok && provider == .openAI {
+        if serviceRoute == .offline {
+            let injected = Self.number(DictionaryVocabulary.appleOfflineInjectedLimit)
+            limitLine = l.text(
+                "词条上限：本机词典最多保存 \(limitText) 个词条（离线语音识别每次优先向系统识别器注入最近 \(injected) 条并对全部启用词条执行专名大小写纠偏；当前 \(activeText) 条\(disabledNote)）。",
+                "Term limit: up to \(limitText) terms stored locally (Apple on-device speech prioritizes the newest \(injected) terms for acoustic hints and normalizes casing across all active terms; \(activeText) active\(disabledNote))."
+            )
+        } else if serviceRoute == .byok && provider == .openAI {
             limitLine = l.text(
                 "词条上限：OpenAI 最多支持 \(limitText) 个词条（逐字转写模式受接口限制最多参考最近 998 条；手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
                 "Term limit: OpenAI supports up to \(limitText) terms (up to the newest 998 in Verbatim mode; shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."

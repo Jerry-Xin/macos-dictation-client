@@ -19,6 +19,7 @@ struct ThinkingSweep {
 @MainActor
 public final class SessionHUDModel: ObservableObject {
     @Published public private(set) var phase: SessionPhase = .idle
+    @Published public private(set) var isOffline = false
     @Published private(set) var sweep: ThinkingSweep?
     private var completion: Task<Void, Never>?
     @Published public var countdown: Int?
@@ -30,6 +31,7 @@ public final class SessionHUDModel: ObservableObject {
     public func transition(to snapshot: SessionSnapshot, reduceMotion: Bool, present: @escaping () -> Void) {
         completion?.cancel()
         completion = nil
+        isOffline = snapshot.isOffline
         let now = ProcessInfo.processInfo.systemUptime
         let next = snapshot.phase
         if next == .processing || next == .delivering {
@@ -129,23 +131,30 @@ public struct SessionHUDView: View {
     }
 
     private var thinkingStatus: some View {
-        Text("Thinking")
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(HUDStyle.primaryText)
-            .frame(width: 96, height: 34)
-            .background {
-                if !reduceMotion, let sweep = model.sweep {
-                    TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
-                        let fraction = sweep.fraction(at: ProcessInfo.processInfo.systemUptime)
-                        HUDStyle.accent.opacity(0.24)
-                            .scaleEffect(x: fraction, y: 1, anchor: .leading)
-                    }
+        HStack(spacing: 5) {
+            if model.isOffline {
+                Image(systemName: "icloud.slash")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HUDStyle.accent)
+            }
+            Text("Thinking")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(HUDStyle.primaryText)
+        }
+        .frame(width: model.isOffline ? 116 : 96, height: 34)
+        .background {
+            if !reduceMotion, let sweep = model.sweep {
+                TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in
+                    let fraction = sweep.fraction(at: ProcessInfo.processInfo.systemUptime)
+                    HUDStyle.accent.opacity(0.24)
+                        .scaleEffect(x: fraction, y: 1, anchor: .leading)
                 }
             }
-            .background(Color(red: 0.10, green: 0.12, blue: 0.15))
-            .clipShape(Capsule())
-            .overlay { Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 1) }
-            .accessibilityLabel(language.text("处理中", "Thinking"))
+        }
+        .background(Color(red: 0.10, green: 0.12, blue: 0.15))
+        .clipShape(Capsule())
+        .overlay { Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 1) }
+        .accessibilityLabel(model.isOffline ? language.text("本机离线处理中", "Offline processing") : language.text("处理中", "Thinking"))
     }
 
     private var clampedLevel: Double {

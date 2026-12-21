@@ -125,6 +125,8 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     /// Device-level model service choice. Older versions ignore these keys and stay on their own key.
     public var serviceRoute: ServiceRoute = .byok
     public var routeChosenByUser = false
+    /// Automatically fall back to Apple's on-device speech recognition when the network is unreachable.
+    public var offlineFallback = true
 
     public init() {}
 
@@ -134,7 +136,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         case qwenBaseURL
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
-        case serviceRoute, routeChosenByUser
+        case serviceRoute, routeChosenByUser, offlineFallback
     }
 
     public init(from decoder: any Decoder) throws {
@@ -201,6 +203,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         historyRetention = try data.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention) ?? historyRetention
         serviceRoute = (try? data.decodeIfPresent(ServiceRoute.self, forKey: .serviceRoute)) ?? .byok
         routeChosenByUser = (try? data.decodeIfPresent(Bool.self, forKey: .routeChosenByUser)) ?? false
+        offlineFallback = (try? data.decodeIfPresent(Bool.self, forKey: .offlineFallback)) ?? true
     }
 
     private mutating func migratePreviousShortcutDefaults() {

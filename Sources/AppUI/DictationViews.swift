@@ -69,6 +69,7 @@ import SwiftUI
     public var onFlag: (UUID) -> Void = { _ in }
     public var onRetryHistory: (UUID, ProviderID, DictationMode) -> Void = { _, _, _ in }
     public var onRetryHistoryCloud: ((UUID, DictationMode) -> Void)?
+    public var onRetryHistoryOffline: ((UUID, DictationMode) -> Void)?
     public var audioData: (UUID) async throws -> Data = { _ in throw CocoaError(.fileNoSuchFile) }
     public var exportData: ([UUID], URL) async throws -> Void = { _, _ in }
 

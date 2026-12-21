@@ -202,8 +202,8 @@ public struct HistorySync: Sendable {
                                  appName: remote.appName, text: remote.text,
                                  audioDuration: TimeInterval(remote.audioMs ?? 0) / 1000, status: status, hasAudio: false)
         if let json = remote.attempts, var attempts = try? attemptsDecoder().decode([HistoryAttempt].self, from: Data(json.utf8)) {
-            if remote.route == ServiceRoute.cloud.rawValue {
-                for i in attempts.indices where attempts[i].route == nil { attempts[i].route = .cloud }
+            if let route = remote.route.flatMap(ServiceRoute.init(rawValue:)), route != .byok {
+                for i in attempts.indices where attempts[i].route == nil { attempts[i].route = route }
             }
             entry.attempts = attempts
         }

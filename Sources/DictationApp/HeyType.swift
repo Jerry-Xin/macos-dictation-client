@@ -1,4 +1,5 @@
 import AppKit
+import AppleProvider
 import AppUI
 import AudioCapture
 import DictationContracts
@@ -72,11 +73,22 @@ import SwiftUI
             preferences?.settings.qwenEndpoint
         }]
     }()
+    private let appleOffline = AppleSpeechProvider()
+    private lazy var offlineService = OfflineSessionService(
+        provider: appleOffline,
+        isOnline: { AppleNetworkReachability.shared.isOnline },
+        canProcessOffline: { [appleOffline] mode in appleOffline.canProcessOffline(mode: mode) },
+        isFallbackEligible: { error in AppleNetworkReachability.isFallbackEligible(error) }
+    )
     private lazy var learning = CorrectionController(
         model: preferences,
         history: history,
         learner: CorrectionLearner(providers: services),
         cloud: { [weak self] in self?.cloudCoordinator.learnerCloud },
+        isOffline: { [weak preferences] in
+            preferences?.settings.serviceRoute == .offline
+                || (preferences?.settings.offlineFallback == true && !AppleNetworkReachability.shared.isOnline)
+        },
         loadKey: { [storage] in try storage.loadKey($0) }
     )
     private var learnedAdditions: [DictionaryAddition] = []
@@ -115,10 +127,12 @@ import SwiftUI
         maximumDuration: MacAudioRecorder.maximumDuration,
         accessibilityAllowed: { MacHotkeyMonitor.isTrusted },
         cloud: cloudCoordinator.sessionService,
+        offline: offlineService,
         keyForProvider: { [storage] provider in try storage.loadKey(provider) }
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppleNetworkReachability.shared.start()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
         logger.notice("launch version=\(version, privacy: .public) microphone=\(MacAudioRecorder.isMicrophoneAuthorized, privacy: .public) accessibility=\(MacHotkeyMonitor.isTrusted, privacy: .public)")
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -145,7 +159,8 @@ import SwiftUI
         permissionTimer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refreshPermissions), userInfo: nil, repeats: true)
 
         let hasCloudSession = (try? storage.sessionStore().load()) != nil
-        openPage((preferences.configuredProviders.isEmpty && !hasCloudSession) ? .connection : .home)
+        let isOfflineChosen = preferences.settings.serviceRoute == .offline
+        openPage((preferences.configuredProviders.isEmpty && !hasCloudSession && !isOfflineChosen) ? .connection : .home)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -244,13 +259,24 @@ import SwiftUI
             let resolver = ServiceResolution.resolver(
                 providers: services,
                 keyForProvider: { [storage] in try storage.loadKey($0) },
-                cloud: cloud
+                cloud: cloud,
+                offline: offlineService
             )
             history.retry(id, mode: mode, resolver: { settings in
                 var cloudSettings = settings
                 cloudSettings.serviceRoute = .cloud
                 return try await resolver(cloudSettings)
             }, cloudService: cloud)
+        }
+        preferences.onRetryHistoryOffline = { [weak self] id, mode in
+            guard let self else { return }
+            guard coordinator.prepareHistoryRetry(for: id) else { return }
+            let offline = offlineService
+            history.retry(id, mode: mode, resolver: { settings in
+                guard offline.canProcessOffline(mode) else { throw DictationError.offlineUnsupportedMode }
+                return SessionCredential(provider: offline.provider, credential: OfflineSessionService.credential,
+                                         route: .offline, historyProvider: settings.provider)
+            })
         }
     }
 

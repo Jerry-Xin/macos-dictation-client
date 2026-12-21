@@ -26,6 +26,31 @@ public struct CloudSessionService: Sendable {
     public var serviceTitle: String { "HeyType" }
 }
 
+/// The Apple on-device offline speech side of service resolution and automatic network fallback.
+public struct OfflineSessionService: Sendable {
+    public static let credential = "apple-on-device"
+
+    public let provider: any SpeechProvider
+    public let isOnline: @Sendable () -> Bool
+    public let canProcessOffline: @Sendable (DictationMode) -> Bool
+    public let isFallbackEligible: @Sendable (Error) -> Bool
+
+    public init(
+        provider: any SpeechProvider,
+        isOnline: @escaping @Sendable () -> Bool = { true },
+        canProcessOffline: @escaping @Sendable (DictationMode) -> Bool = { $0 == .dictate || $0 == .verbatim },
+        isFallbackEligible: @escaping @Sendable (Error) -> Bool = {
+            guard let err = $0 as? DictationError else { return false }
+            return err == .networkUnavailable || err == .requestTimedOut
+        }
+    ) {
+        self.provider = provider
+        self.isOnline = isOnline
+        self.canProcessOffline = canProcessOffline
+        self.isFallbackEligible = isFallbackEligible
+    }
+}
+
 /// One request's provider and credential (own key or HeyType access token).
 public struct SessionCredential: Sendable {
     public let provider: any SpeechProvider
@@ -45,13 +70,20 @@ public struct SessionCredential: Sendable {
 public typealias ServiceResolver = @MainActor (DictationSettings) async throws -> SessionCredential
 
 public enum ServiceResolution {
-    /// BYOK: `providers[settings.provider]` + the saved key; cloud: the cloud provider + access token.
+    /// BYOK: `providers[settings.provider]` + the saved key; cloud: the cloud provider + access token;
+    /// offline (explicit or automatic reachability fallback): Apple on-device speech without network or API key.
     @MainActor public static func resolver(
         providers: [any SpeechProvider], keyForProvider: @escaping (ProviderID) throws -> String?,
-        cloud: CloudSessionService?
+        cloud: CloudSessionService?, offline: OfflineSessionService? = nil
     ) -> ServiceResolver {
         let table = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
         return { settings in
+            if settings.serviceRoute == .offline || (settings.offlineFallback && offline?.isOnline() == false) {
+                guard let offline else { throw DictationError.unsupportedMode }
+                guard offline.canProcessOffline(settings.mode) else { throw DictationError.offlineUnsupportedMode }
+                return SessionCredential(provider: offline.provider, credential: OfflineSessionService.credential,
+                                         route: .offline, historyProvider: settings.provider)
+            }
             if settings.serviceRoute == .cloud {
                 guard let cloud, cloud.isSignedIn() else { throw DictationError.signInRequired }
                 return SessionCredential(provider: cloud.provider, credential: try await cloud.token(),
@@ -79,6 +111,7 @@ public enum ServiceResolution {
         var authorizedKey: String?
         /// HeyType Cloud: the access token fetched while recording (never blocks the start).
         var cloudToken: Task<String, Error>?
+        var usesOffline = false
         var audio: AudioRecording?
     }
 
@@ -87,6 +120,7 @@ public enum ServiceResolution {
     private let providers: [ProviderID: any SpeechProvider]
     private let keyForProvider: (ProviderID) throws -> String?
     private let cloud: CloudSessionService?
+    private let offline: OfflineSessionService?
     private let maximumDuration: TimeInterval
     private let accessibilityAllowed: () -> Bool
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "session")
@@ -123,9 +157,11 @@ public enum ServiceResolution {
         maximumDuration: TimeInterval = SpeechAudio.maximumDuration,
         accessibilityAllowed: @escaping () -> Bool = { true },
         cloud: CloudSessionService? = nil,
+        offline: OfflineSessionService? = nil,
         keyForProvider: @escaping (ProviderID) throws -> String?
     ) {
         self.cloud = cloud
+        self.offline = offline
         self.recorder = recorder
         self.target = target
         self.providers = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
@@ -220,7 +256,22 @@ public enum ServiceResolution {
         }
 
         do {
-            if settings.serviceRoute == .cloud {
+            let wantsOffline = settings.serviceRoute == .offline
+                || (settings.offlineFallback && offline?.isOnline() == false)
+            if wantsOffline {
+                guard let offline else {
+                    releaseAnchor()
+                    snapshot = SessionSnapshot(phase: .failed, message: DictationError.unsupportedMode.description(in: language))
+                    return
+                }
+                guard offline.canProcessOffline(settings.mode) else {
+                    logger.notice("start blocked: mode unsupported offline session=\(id, privacy: .public) mode=\(settings.mode.rawValue, privacy: .public)")
+                    releaseAnchor()
+                    snapshot = SessionSnapshot(phase: .failed, message: DictationError.offlineUnsupportedMode.description(in: language), isOffline: true)
+                    return
+                }
+                session?.usesOffline = true
+            } else if settings.serviceRoute == .cloud {
                 guard let cloud, cloud.isSignedIn() else {
                     logger.notice("start blocked: cloud route without session session=\(id, privacy: .public)")
                     releaseAnchor()
@@ -245,16 +296,20 @@ public enum ServiceResolution {
             }
             try recorder.start()
             recordingStart = ProcessInfo.processInfo.systemUptime
-            logger.notice("recording session=\(id, privacy: .public)")
-            snapshot = SessionSnapshot(phase: .recording, message: "\(settings.mode.title(in: language)) · \(serviceTitle(settings))")
+            logger.notice("recording session=\(id, privacy: .public) offline=\(wantsOffline, privacy: .public)")
+            snapshot = SessionSnapshot(
+                phase: .recording,
+                message: "\(settings.mode.title(in: language)) · \(serviceTitle(settings, offline: wantsOffline))",
+                isOffline: wantsOffline
+            )
             startTimer(for: maximumDuration) { coordinator in
                 guard coordinator.session?.id == pending.id else { return }
                 coordinator.stop(reason: "limit")
             }
         } catch {
             guard session?.id == pending.id else { return }
-            let prepared = self.session?.authorizedKey != nil || self.session?.cloudToken != nil
-            if prepared { beginHistory(pending, audio: nil, failure: error as? DictationError) }
+            let prepared = self.session?.authorizedKey != nil || self.session?.cloudToken != nil || self.session?.usesOffline == true
+            if let snapshotSession = self.session, prepared { beginHistory(snapshotSession, audio: nil, failure: error as? DictationError) }
             logger.error("start failed session=\(id, privacy: .public) credential_prepared=\(prepared, privacy: .public) code=\((error as NSError).code, privacy: .public)")
             clearSession()
             snapshot = SessionSnapshot(phase: .failed, message: (error as? DictationError)?.description(in: language) ?? error.localizedDescription)
@@ -277,7 +332,8 @@ public enum ServiceResolution {
                 language: settings.languageHint, target: settings.targetLanguage,
                 error: audio == nil ? (failure ?? .recordingFailed).description(in: language) : nil,
                 status: audio == nil ? .failed : .silent)
-            if settings.serviceRoute == .cloud { attempt.route = .cloud }
+            if session.usesOffline || settings.serviceRoute == .offline { attempt.route = .offline }
+            else if settings.serviceRoute == .cloud { attempt.route = .cloud }
             archive(.complete(entry.id, attempt), session)
         }
     }
@@ -326,7 +382,8 @@ public enum ServiceResolution {
                 var attempt = HistoryAttempt(provider: session.settings.provider,
                     mode: session.settings.mode, language: session.settings.languageHint, target: session.settings.targetLanguage,
                     error: message, status: .failed)
-                if session.settings.serviceRoute == .cloud { attempt.route = .cloud }
+                if session.usesOffline || session.settings.serviceRoute == .offline { attempt.route = .offline }
+                else if session.settings.serviceRoute == .cloud { attempt.route = .cloud }
                 archive(.complete(session.entryID, attempt), session)
                 snapshot = SessionSnapshot(phase: .failed, message: message, canRetry: true)
                 startTimer(for: 120) {
@@ -350,18 +407,21 @@ public enum ServiceResolution {
         let settings = session.settings
         let sessionID = session.id
         let id = sessionID.uuidString
-        let usesCloud = settings.serviceRoute == .cloud
-        let resolved: (any SpeechProvider)? = usesCloud ? cloud?.provider : providers[settings.provider]
+        let usesOffline = session.usesOffline || settings.serviceRoute == .offline
+            || (settings.offlineFallback && offline?.isOnline() == false && offline?.canProcessOffline(settings.mode) == true)
+        let usesCloud = !usesOffline && settings.serviceRoute == .cloud
+        let resolved: (any SpeechProvider)? = usesOffline ? offline?.provider : (usesCloud ? cloud?.provider : providers[settings.provider])
         guard let provider = resolved else {
             let failure: DictationError = usesCloud ? .signInRequired : .unsupportedMode
             var attempt = HistoryAttempt(provider: settings.provider, mode: settings.mode,
                 error: failure.description(in: language), status: .failed)
-            if usesCloud { attempt.route = .cloud }
+            if usesOffline { attempt.route = .offline }
+            else if usesCloud { attempt.route = .cloud }
             archive(.complete(session.entryID, attempt), session)
             recoverableFailure(failure)
             return
         }
-        let route: ServiceRoute? = usesCloud ? .cloud : nil
+        let initialRoute: ServiceRoute? = usesOffline ? .offline : (usesCloud ? .cloud : nil)
         let style = settings.style.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = ProviderRequest(
             audio: audio, mode: settings.mode, vocabulary: settings.vocabulary,
@@ -373,39 +433,72 @@ public enum ServiceResolution {
             googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint,
             entryID: session.entryID
         )
-        let title = serviceTitle(settings)
-        snapshot = SessionSnapshot(phase: .processing, message: language.text("\(title) 正在处理…", "\(title) is processing…"))
+        let title = serviceTitle(settings, offline: usesOffline)
+        snapshot = SessionSnapshot(
+            phase: .processing,
+            message: language.text("\(title) 正在处理…", "\(title) is processing…"),
+            isOffline: usesOffline
+        )
         task = Task { [weak self] in
             guard let self, !Task.isCancelled, let current = self.session, current.id == sessionID else { return }
+            var effectiveRoute = initialRoute
             do {
                 // Take the prepared key at dispatch time so a queued request
                 // still honors a credential change. A retry reads it fresh.
                 self.session?.authorizedKey = nil
-                let key: String
-                if usesCloud {
-                    // A retry finds no prefetched token and asks for a fresh one.
-                    let pending = current.cloudToken
-                    self.session?.cloudToken = nil
-                    guard let cloud else { throw DictationError.signInRequired }
-                    if let pending { key = try await pending.value } else { key = try await cloud.token() }
-                } else {
-                    guard let saved = try current.authorizedKey ?? keyForProvider(settings.provider), !saved.isEmpty else {
-                        throw DictationError.invalidCredential
+                let text: String
+                do {
+                    let key: String
+                    if usesOffline {
+                        key = OfflineSessionService.credential
+                    } else if usesCloud {
+                        // A retry finds no prefetched token and asks for a fresh one.
+                        let pending = current.cloudToken
+                        self.session?.cloudToken = nil
+                        guard let cloud else { throw DictationError.signInRequired }
+                        if let pending { key = try await pending.value } else { key = try await cloud.token() }
+                    } else {
+                        guard let saved = try current.authorizedKey ?? keyForProvider(settings.provider), !saved.isEmpty else {
+                            throw DictationError.invalidCredential
+                        }
+                        key = saved
                     }
-                    key = saved
+                    guard !Task.isCancelled, self.session?.id == sessionID else { return }
+                    let started = ProcessInfo.processInfo.systemUptime
+                    logger.notice("request started session=\(id, privacy: .public) provider=\(usesOffline ? "apple-offline" : settings.provider.rawValue, privacy: .public) vocabulary_count=\(request.vocabulary.count, privacy: .public)")
+                    text = try await provider.process(request, apiKey: key)
+                    let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+                    logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
+                } catch {
+                    if !usesOffline,
+                       !Task.isCancelled,
+                       self.session?.id == sessionID,
+                       settings.offlineFallback,
+                       let offline = self.offline,
+                       offline.isFallbackEligible(error),
+                       offline.canProcessOffline(settings.mode) {
+                        effectiveRoute = .offline
+                        self.session?.usesOffline = true
+                        logger.notice("network unreachable; falling back to Apple on-device speech session=\(id, privacy: .public)")
+                        self.snapshot = SessionSnapshot(
+                            phase: .processing,
+                            message: language.text("网络不可用，改用本机离线识别…", "Offline — switching to Apple On-Device…"),
+                            isOffline: true
+                        )
+                        let fallbackStart = ProcessInfo.processInfo.systemUptime
+                        text = try await offline.provider.process(request, apiKey: OfflineSessionService.credential)
+                        let duration = Int((ProcessInfo.processInfo.systemUptime - fallbackStart) * 1_000)
+                        logger.notice("offline fallback completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
+                    } else {
+                        throw error
+                    }
                 }
-                guard !Task.isCancelled, self.session?.id == sessionID else { return }
-                let started = ProcessInfo.processInfo.systemUptime
-                logger.notice("request started session=\(id, privacy: .public) provider=\(settings.provider.rawValue, privacy: .public) vocabulary_count=\(request.vocabulary.count, privacy: .public)")
-                let text = try await provider.process(request, apiKey: key)
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { throw DictationError.noTranscript }
-                let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
-                let historyProvider = usesCloud ? (cloud?.providerForEntry(current.entryID) ?? settings.provider) : settings.provider
-                let attempt = HistoryPipeline.attempt(request, provider: historyProvider, text: trimmed, language: language, route: route)
+                let historyProvider = effectiveRoute == .cloud ? (cloud?.providerForEntry(current.entryID) ?? settings.provider) : settings.provider
+                let attempt = HistoryPipeline.attempt(request, provider: historyProvider, text: trimmed, language: language, route: effectiveRoute)
                 logger.notice("result model=\(attempt.models.first ?? "-", privacy: .public) terms=\(attempt.vocabularySent ?? 0)/\(request.vocabulary.count) filter=\(attempt.vocabularyNote ?? "-", privacy: .public)")
-                logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
                 self.session?.audio = nil
                 archive(.complete(current.entryID, attempt), current)
                 onResult?(HistoryEntry(
@@ -416,7 +509,7 @@ public enum ServiceResolution {
             } catch {
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
                 archive(.complete(current.entryID, HistoryPipeline.attempt(request, provider: settings.provider,
-                    error: error, language: language, route: route)), current)
+                    error: error, language: language, route: effectiveRoute)), current)
                 recoverableFailure(error)
             }
         }
@@ -484,8 +577,11 @@ public enum ServiceResolution {
         }
     }
 
-    private func serviceTitle(_ settings: DictationSettings) -> String {
-        settings.serviceRoute == .cloud ? language.text("HeyType 云端", "HeyType Cloud") : settings.provider.title
+    private func serviceTitle(_ settings: DictationSettings, offline: Bool = false) -> String {
+        if offline || settings.serviceRoute == .offline {
+            return language.text("Apple 本机离线", "Apple On-Device")
+        }
+        return settings.serviceRoute == .cloud ? language.text("HeyType 云端", "HeyType Cloud") : settings.provider.title
     }
 
     private func recoverableFailure(_ error: Error) {

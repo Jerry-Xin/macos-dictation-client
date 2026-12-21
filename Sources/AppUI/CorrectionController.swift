@@ -27,6 +27,7 @@ extension HistoryEntry {
     private let history: HistoryController
     private let learner: CorrectionLearner
     private let cloud: @MainActor () -> CorrectionLearner.Cloud?
+    private let isOffline: @MainActor () -> Bool
     private let loadKey: @MainActor @Sendable (ProviderID) throws -> String?
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
     private struct Job {
@@ -43,12 +44,14 @@ extension HistoryEntry {
     public init(
         model: PreferencesModel, history: HistoryController, learner: CorrectionLearner,
         cloud: @escaping @MainActor () -> CorrectionLearner.Cloud? = { nil },
+        isOffline: @escaping @MainActor () -> Bool = { false },
         loadKey: @escaping @MainActor @Sendable (ProviderID) throws -> String?
     ) {
         self.model = model
         self.history = history
         self.learner = learner
         self.cloud = cloud
+        self.isOffline = isOffline
         self.loadKey = loadKey
         model.onRelearn = { [weak self] id in self?.retry(id) }
         model.cancelHistoryLearning = { [weak self] id in self?.cancel(containing: id) }
@@ -122,9 +125,13 @@ extension HistoryEntry {
             }
             guard !Task.isCancelled, model.settings.correction == settings,
                   model.settings.learns(original: before, edited: edited) else { return }
-            let activeCloud = settings.engine == .local ? nil : self.cloud()
+            var effectiveSettings = settings
+            if model.settings.serviceRoute == .offline || isOffline() {
+                effectiveSettings.engine = .local
+            }
+            let activeCloud = effectiveSettings.engine == .local ? nil : self.cloud()
             logger.notice("learning anchor=\(anchor.uuidString, privacy: .public) manual=\(archived != nil, privacy: .public) segments=\(ids.count, privacy: .public)")
-            let result = await learner.identify(original: before, edited: edited, settings: settings,
+            let result = await learner.identify(original: before, edited: edited, settings: effectiveSettings,
                                                 anchor: anchor, cloud: activeCloud, loadKey: loadKey)
             guard !Task.isCancelled, result.route != .cancelled, model.settings.learnDictionaryCorrections,
                   model.settings.correction == settings else { return }
