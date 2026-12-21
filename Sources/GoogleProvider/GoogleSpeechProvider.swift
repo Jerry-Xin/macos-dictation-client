@@ -342,6 +342,11 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 extension GoogleSpeechProvider: CorrectionProvider {
     public func identify(_ edit: CorrectionEdit, model: String, apiKey: String,
                          timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> String? {
+        try await identifyTerms(edit, model: model, apiKey: apiKey, timeoutSeconds: timeoutSeconds).first
+    }
+
+    public func identifyTerms(_ edit: CorrectionEdit, model: String, apiKey: String,
+                              timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> [String] {
         var config: [String: Any] = ["max_output_tokens": 256]
         if let choice = GoogleFlashModel(rawValue: model) {
             config = ["thinking_level": "low", "max_output_tokens": choice == .hydrogen4 ? 32_768 : 1_024]
@@ -353,6 +358,6 @@ extension GoogleSpeechProvider: CorrectionProvider {
             "response_format": ["type": "text", "mime_type": "application/json", "schema": CorrectionEdit.schema]
         ]
         let result = try await interact(with: body, key: apiKey, correctionTimeout: timeoutSeconds)
-        return try edit.validatedTerm(from: result)
+        return try edit.validatedTerms(from: result)
     }
 }

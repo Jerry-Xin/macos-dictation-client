@@ -224,7 +224,7 @@ final class CloudClientTests: XCTestCase {
         let content = try XCTUnwrap(message["content"] as? String)
         let sent = try JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: String]
         XCTAssertEqual(sent, ["original": edit.original, "edited": edit.edited])
-        XCTAssertNil(body["heytype"])
+        XCTAssertEqual(body["heytype"] as? [String: String], ["learn_format": "multi"])
     }
 
     /// U-11 Legal text and consent: 409 conflict surfaces as an API error; success records the version.

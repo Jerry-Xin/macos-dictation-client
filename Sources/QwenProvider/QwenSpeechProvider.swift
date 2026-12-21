@@ -111,15 +111,20 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
 
     public func identify(_ edit: CorrectionEdit, model: String, apiKey: String,
                          timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> String? {
+        try await identifyTerms(edit, model: model, apiKey: apiKey, timeoutSeconds: timeoutSeconds).first
+    }
+
+    public func identifyTerms(_ edit: CorrectionEdit, model: String, apiKey: String,
+                              timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> [String] {
         guard model == CorrectionEngine.qwen.defaultModel, let destination = await endpoint() else { throw DictationError.invalidRequest }
         let body: [String: Any] = [
             "model": model, "enable_thinking": false, "max_tokens": 256,
-            "messages": [["role": "system", "content": CorrectionEdit.instruction + "\nReturn only JSON with keys old and new."],
+            "messages": [["role": "system", "content": CorrectionEdit.instruction + CorrectionEdit.qwenSuffix],
                          ["role": "user", "content": try edit.json()]],
             "response_format": ["type": "json_object"]
         ]
         let data = try await post(body, to: destination, key: apiKey, correctionTimeout: timeoutSeconds)
-        return try edit.validatedTerm(from: completion(data))
+        return try edit.validatedTerms(from: completion(data))
     }
 
     private func completion(_ data: Data) throws -> String {

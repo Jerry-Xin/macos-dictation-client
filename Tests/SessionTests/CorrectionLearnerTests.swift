@@ -337,4 +337,66 @@ extension CorrectionLearnerTests {
         XCTAssertEqual(result.route, .model)
         XCTAssertEqual(result.term, "mininglamp-oss")
     }
+
+    func testMultiTermReplyValidatesEachPairDeduplicatesAndCaps() throws {
+        let edit = try XCTUnwrap(CorrectionEdit(
+            original: "请 Polly 看一下 minilab-oss 仓库和林宇辰的账号，还有 cloud code 的配置。",
+            edited: "请 Pauly 看一下 mininglamp-oss 仓库和林雨辰的账号，还有 Claude Code 的配置。"))
+        let reply = #"{"corrections":[{"old":"minilab-oss","new":"mininglamp-oss"},{"old":"林宇辰","new":"林雨辰"},{"old":"Polly","new":"@Pauly"},{"old":"cloud code","new":"Claude Code"},{"old":"林宇辰","new":"林雨辰"},{"old":"看一下","new":"Invented"},{"old":"","new":""}]}"#
+        XCTAssertEqual(try edit.validatedTerms(from: reply), ["mininglamp-oss", "林雨辰", "Pauly", "Claude Code"])
+        XCTAssertEqual(try edit.validatedTerm(from: reply), "mininglamp-oss")
+        // Legacy single-pair replies (older servers) still work.
+        XCTAssertEqual(try edit.validatedTerms(from: #"{"old":"林宇辰","new":"林雨辰"}"#), ["林雨辰"])
+        XCTAssertEqual(try edit.validatedTerms(from: #"{"corrections":[]}"#), [])
+        XCTAssertEqual(try edit.validatedTerms(from: #"{"old":"","new":""}"#), [])
+        for bad in [#"{"corrections":"x"}"#, #"{"corrections":[{"old":"a"}]}"#, #"{"corrections":[],"old":"a"}"#, "not json"] {
+            XCTAssertThrowsError(try edit.validatedTerms(from: bad), bad)
+        }
+        // At most `maxTerms` terms are kept.
+        let words = (1...7).map { "Alpha\($0)x" }
+        let many = try XCTUnwrap(CorrectionEdit(original: words.map { $0.lowercased() }.joined(separator: " "),
+                                                edited: words.joined(separator: " ")))
+        let items = words.map { #"{"old":"\#($0.lowercased())","new":"\#($0)"}"# }.joined(separator: ",")
+        XCTAssertEqual(try many.validatedTerms(from: #"{"corrections":["# + items + "]}").count, CorrectionEdit.maxTerms)
+        XCTAssertEqual(CorrectionEdit.schema["required"] as? [String], ["corrections"])
+    }
+
+    func testEveryWindowIsAskedAndTermsAreMergedWithoutDuplicates() async throws {
+        actor Recorder { var count = 0; func hit() { count += 1 } }
+        struct MultiDetector: CorrectionProvider {
+            let id: ProviderID = .google
+            let recorder: Recorder
+            func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
+                try await identifyTerms(edit, model: model, apiKey: apiKey, timeoutSeconds: timeoutSeconds).first
+            }
+            func identifyTerms(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> [String] {
+                await recorder.hit()
+                var pairs: [String] = []
+                if edit.edited.contains("林雨辰") { pairs.append(#"{"old":"林宇辰","new":"林雨辰"}"#) }
+                if edit.edited.contains("mininglamp-oss") { pairs.append(#"{"old":"minilab-oss","new":"mininglamp-oss"}"#) }
+                return try edit.validatedTerms(from: #"{"corrections":["# + pairs.joined(separator: ",") + "]}")
+            }
+        }
+        var origParts: [String] = ["开头请林宇辰确认一下。"]
+        var editParts: [String] = ["开头请林雨辰确认一下。"]
+        for idx in 1...14 {
+            let pad = "第\(idx)段保持完全不变的上下文说明文字用于分隔不同位置的编辑内容。"
+            origParts.append(pad + "这里先临时看一下初步方案细节和执行排期安排说明。")
+            editParts.append(pad + "这里先仔细核对一下最终落地实施方案细节和详细排期说明。")
+        }
+        origParts.append("最后一段固定背景说明文字保持不变。请林宇辰检查 minilab-oss 仓库配置。")
+        editParts.append("最后一段固定背景说明文字保持不变。请林雨辰检查 mininglamp-oss 仓库配置。")
+        let windows = CorrectionEdit.windows(original: origParts.joined(), edited: editParts.joined())
+        XCTAssertEqual(windows.count, 2)
+        var settings = CorrectionSettings()
+        settings.engine = .google
+        let recorder = Recorder()
+        let result = await CorrectionLearner(providers: [MultiDetector(recorder: recorder)]).identify(
+            original: origParts.joined(), edited: editParts.joined(), settings: settings
+        ) { _ in "test-key" }
+        let asked = await recorder.count
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(result.route, .model)
+        XCTAssertEqual(result.terms, ["林雨辰", "mininglamp-oss"])
+    }
 }

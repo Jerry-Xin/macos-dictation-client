@@ -257,7 +257,7 @@ final class PromptConsistencyTests: XCTestCase {
         let endpoint = try XCTUnwrap(QwenEndpoint("https://ws-test.cn-beijing.maas.aliyuncs.com"))
         let qwen = QwenSpeechProvider(session: mockSession(), endpoint: { endpoint })
         _ = try await qwen.identify(edit, model: CorrectionEngine.qwen.defaultModel, apiKey: "test-key", timeoutSeconds: 15)
-        XCTAssertEqual(qwenSystemPrompt, CorrectionEdit.instruction + "\nReturn only JSON with keys old and new.")
+        XCTAssertEqual(qwenSystemPrompt, CorrectionEdit.instruction + CorrectionEdit.qwenSuffix)
 
         exported.append(GoldenCase(
             name: "learn_input", builder: "learn_input", provider: "google",

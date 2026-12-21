@@ -203,8 +203,8 @@ extension HistoryPagingTests {
         history.enqueue()
         await wait(history)
         var additions = 0
-        learning.onAdded = { change, group in
-            XCTAssertEqual(change.term, "邵熙琳")
+        learning.onAdded = { changes, group in
+            XCTAssertEqual(changes.map(\.term), ["邵熙琳"])
             XCTAssertEqual(group, ids)
             additions += 1
         }

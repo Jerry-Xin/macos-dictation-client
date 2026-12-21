@@ -35,7 +35,8 @@ extension HistoryEntry {
         let task: Task<Void, Never>
     }
     private var jobs: [UUID: Job] = [:]
-    public var onAdded: (DictionaryAddition, [UUID]) -> Void = { _, _ in }
+    /// Every term added by one learning job (one undo notice covers them all).
+    public var onAdded: ([DictionaryAddition], [UUID]) -> Void = { _, _ in }
     /// Duration (<= 10 s) the learned term is held from cloud push while the undo notice is active (Mac design 6.4).
     public var undoHoldSeconds: TimeInterval = 8
 
@@ -135,16 +136,26 @@ extension HistoryEntry {
             let usedModel = result.route == .model || result.route == .requestFailed
             let modelLabel = activeCloud != nil ? CloudSpeechProvider.learnModel : settings.model
             var status = result.route.rawValue
-            if let term = result.term.flatMap(DictionaryVocabulary.term) {
-                if let addition = model.dictionary.add(term, source: .auto, hold: undoHoldSeconds) {
+            let terms = result.terms.compactMap(DictionaryVocabulary.term)
+            if !terms.isEmpty {
+                var additions: [DictionaryAddition] = []
+                var duplicate = false
+                for term in terms {
+                    if let addition = model.dictionary.add(term, source: .auto, hold: undoHoldSeconds) {
+                        additions.append(addition)
+                    } else if model.dictionary.entry(term: term) != nil {
+                        duplicate = true
+                    }
+                }
+                if !additions.isEmpty {
                     model.syncDictionaryFromStore()
                     status = result.route == .requestFailed ? "addedFallback" : "added"
-                    onAdded(addition, ids)
+                    onAdded(additions, ids)
                 } else {
-                    status = model.dictionary.entry(term: term) != nil ? "duplicate" : "full"
+                    status = duplicate ? "duplicate" : "full"
                 }
             }
-            logger.notice("correction checked anchor=\(anchor.uuidString, privacy: .public) engine=\(settings.engine.rawValue, privacy: .public) route=\(result.route.rawValue, privacy: .public) duration_ms=\(ms, privacy: .public) candidate=\(result.term != nil, privacy: .public) outcome=\(status, privacy: .public)")
+            logger.notice("correction checked anchor=\(anchor.uuidString, privacy: .public) engine=\(settings.engine.rawValue, privacy: .public) route=\(result.route.rawValue, privacy: .public) duration_ms=\(ms, privacy: .public) candidate=\(!terms.isEmpty, privacy: .public) terms=\(terms.count, privacy: .public) outcome=\(status, privacy: .public)")
             switch result.route {
             case .model: model.correctionStatus = l.text("上次识别用时 \(ms) 毫秒", "Last analysis took \(ms) ms")
             case .local: model.correctionStatus = nil

@@ -167,7 +167,7 @@ public struct SessionHUDView: View {
 public struct DictionaryLearnedHUD: View {
     public static let size = CGSize(width: 308, height: 40)
 
-    private let term: String
+    private let terms: [String]
     private let language: InterfaceLanguage
     private let onUndo: () -> Void
     private let onDismiss: () -> Void
@@ -176,11 +176,21 @@ public struct DictionaryLearnedHUD: View {
         term: String, language: InterfaceLanguage = .chinese,
         onUndo: @escaping () -> Void, onDismiss: @escaping () -> Void
     ) {
-        self.term = term
+        self.init(terms: [term], language: language, onUndo: onUndo, onDismiss: onDismiss)
+    }
+
+    /// One notice (and one undo) for every term learned from the same submission.
+    public init(
+        terms: [String], language: InterfaceLanguage = .chinese,
+        onUndo: @escaping () -> Void, onDismiss: @escaping () -> Void
+    ) {
+        self.terms = terms
         self.language = language
         self.onUndo = onUndo
         self.onDismiss = onDismiss
     }
+
+    private var label: String { terms.joined(separator: language.text("、", ", ")) }
 
     public var body: some View {
         HStack(spacing: 8) {
@@ -190,18 +200,20 @@ public struct DictionaryLearnedHUD: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(language.text("已加入词典", "Added to dictionary"))
+                Text(terms.count > 1
+                     ? language.text("已加入词典 \(terms.count) 个词", "Added \(terms.count) terms to dictionary")
+                     : language.text("已加入词典", "Added to dictionary"))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(HUDStyle.secondaryText)
                     .lineLimit(1)
-                Text(term)
+                Text(label)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(HUDStyle.primaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             .accessibilityElement(children: .combine)
-            .help(term)
+            .help(label)
 
             Spacer(minLength: 0)
             HUDActionButton(language.text("撤销", "Undo"), emphasized: true, action: onUndo)

@@ -84,11 +84,19 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
 
     /// Dictionary learning through `heytype-learn`; the model's raw reply is validated locally.
     public func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
-        let body = ChatRequest(model: Self.learnModel, messages: [ChatMessage(content: .text(try edit.json()))])
+        try await identifyTerms(edit, model: model, apiKey: apiKey, timeoutSeconds: timeoutSeconds).first
+    }
+
+    /// Asks the server for every corrected term (`heytype.learn_format = multi`).
+    public func identifyTerms(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> [String] {
+        let body = ChatRequest(model: Self.learnModel, messages: [ChatMessage(content: .text(try edit.json()))],
+                               heytype: HeyTypeExtension(learnFormat: Self.learnFormat))
         let response = try await send(body, token: apiKey, timeout: TimeInterval(timeoutSeconds))
         guard let reply = response.text else { throw DictationError.invalidResponse }
-        return try edit.validatedTerm(from: reply)
+        return try edit.validatedTerms(from: reply)
     }
+
+    public static let learnFormat = "multi"
 
     /// One attempt ID per request; a network resend reuses it so the server never bills twice.
     private func send(_ body: ChatRequest, token: String, timeout: TimeInterval) async throws -> ChatResponse {

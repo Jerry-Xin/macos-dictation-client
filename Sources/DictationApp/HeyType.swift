@@ -79,8 +79,8 @@ import SwiftUI
         cloud: { [weak self] in self?.cloudCoordinator.learnerCloud },
         loadKey: { [storage] in try storage.loadKey($0) }
     )
-    private var learnedAddition: DictionaryAddition?
-    private var learnedTerm: String? { learnedAddition?.term }
+    private var learnedAdditions: [DictionaryAddition] = []
+    private var learnedTerms: [String] { learnedAdditions.map(\.term) }
     private var dismissLearnedTermTask: Task<Void, Never>?
     private var hotkeyStarted = false
     private var hotkeyStartFailureReported = false
@@ -278,7 +278,7 @@ import SwiftUI
             if !settings.learnDictionaryCorrections { dismissLearnedTerm() }
             dictionaryLogger.notice("correction learning enabled=\(settings.learnDictionaryCorrections, privacy: .public)")
         }
-        if let learnedTerm, !settings.vocabulary.contains(learnedTerm) { dismissLearnedTerm() }
+        if learnedTerms.contains(where: { !settings.vocabulary.contains($0) }) { dismissLearnedTerm() }
         previousSettings = settings
     }
 
@@ -287,15 +287,16 @@ import SwiftUI
         learning.cancel()
     }
 
-    private func showLearnedTerm(_ addition: DictionaryAddition, ids: [UUID]) {
+    private func showLearnedTerm(_ additions: [DictionaryAddition], ids: [UUID]) {
+        guard !additions.isEmpty else { return }
         guard coordinator.snapshot.phase == .idle else {
-            dictionary.releaseHold(addition.localID)
+            for addition in additions { dictionary.releaseHold(addition.localID) }
             cloudCoordinator.scheduleSync()
             return
         }
         dismissLearnedTerm()
         learnedIDs = ids
-        learnedAddition = addition
+        learnedAdditions = additions
         showPanel(coordinator.snapshot)
         dismissLearnedTermTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(8)) } catch { return }
@@ -303,10 +304,11 @@ import SwiftUI
         }
     }
 
-    private func undoLearnedTerm(_ term: String) {
-        guard let addition = learnedAddition, addition.term == term else { return }
+    private func undoLearnedTerm(_ terms: [String]) {
+        let additions = learnedAdditions
+        guard !additions.isEmpty, additions.map(\.term) == terms else { return }
         dismissLearnedTerm(releasingHold: false)
-        dictionary.undo(addition)
+        for addition in additions.reversed() { dictionary.undo(addition) }
         preferences.syncDictionaryFromStore()
         if preferences.settings.savesSubmission { history.enqueue(.learning(learnedIDs, "undone", nil)) }
         dictionaryLogger.notice("learned correction undone")
@@ -315,11 +317,12 @@ import SwiftUI
     private func dismissLearnedTerm(releasingHold: Bool = true) {
         dismissLearnedTermTask?.cancel()
         dismissLearnedTermTask = nil
-        guard let addition = learnedAddition else { return }
-        learnedAddition = nil
+        let additions = learnedAdditions
+        guard !additions.isEmpty else { return }
+        learnedAdditions = []
         statusPanel?.orderOut(nil)
         if releasingHold {
-            dictionary.releaseHold(addition.localID)
+            for addition in additions { dictionary.releaseHold(addition.localID) }
             cloudCoordinator.scheduleSync()
         }
     }
@@ -782,10 +785,11 @@ import SwiftUI
             guard let hudContent else { return }
             content = hudContent
             size = SessionHUDView.size
-        } else if let learnedTerm {
+        } else if !learnedTerms.isEmpty {
+            let terms = learnedTerms
             content = HUDHostingView(rootView: DictionaryLearnedHUD(
-                term: learnedTerm, language: language,
-                onUndo: { [weak self] in self?.undoLearnedTerm(learnedTerm) },
+                terms: terms, language: language,
+                onUndo: { [weak self] in self?.undoLearnedTerm(terms) },
                 onDismiss: { [weak self] in self?.dismissLearnedTerm() }
             ))
             size = DictionaryLearnedHUD.size

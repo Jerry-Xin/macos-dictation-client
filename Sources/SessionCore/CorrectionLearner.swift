@@ -8,8 +8,20 @@ public struct CorrectionLearner: Sendable {
     }
 
     public struct Result: Sendable {
-        public let term: String?
+        /// Every learned term, deduplicated (at most `CorrectionEdit.maxTerms`).
+        public let terms: [String]
         public let route: Route
+        public var term: String? { terms.first }
+
+        public init(term: String?, route: Route) {
+            terms = term.map { [$0] } ?? []
+            self.route = route
+        }
+
+        public init(terms: [String], route: Route) {
+            self.terms = terms
+            self.route = route
+        }
     }
 
     /// HeyType Cloud learning (`heytype-learn`): used when the device route is the cloud and the
@@ -69,16 +81,25 @@ public struct CorrectionLearner: Sendable {
         _ edits: [CorrectionEdit], provider: any CorrectionProvider, key: String, label: String,
         settings: CorrectionSettings, anchor: UUID, local: (Route) -> Result
     ) async -> Result {
-        var lastOutcome = Result(term: nil, route: .model)
+        var terms: [String] = []
+        var keys = Set<String>()
+        var failure: Result?
         for edit in edits {
             let outcome = await request(edit, provider: provider, key: key, label: label,
                                         settings: settings, anchor: anchor, local: local)
-            if outcome.route != .model || outcome.term != nil {
-                return outcome
+            if outcome.route == .cancelled { return outcome }
+            if outcome.route == .model {
+                for term in outcome.terms where keys.insert(DictionaryVocabulary.matchKey(term)).inserted {
+                    terms.append(term)
+                }
+            } else if failure == nil {
+                failure = outcome
             }
-            lastOutcome = outcome
+            if terms.count >= CorrectionEdit.maxTerms { break }
         }
-        return lastOutcome
+        // Terms from any window win over a failed or fragmentary window.
+        if !terms.isEmpty { return Result(terms: Array(terms.prefix(CorrectionEdit.maxTerms)), route: .model) }
+        return failure ?? Result(terms: [], route: .model)
     }
 
     private func request(
@@ -92,10 +113,10 @@ public struct CorrectionLearner: Sendable {
             let start = ProcessInfo.processInfo.systemUptime
             Self.log.notice("request anchor=\(anchor.uuidString, privacy: .public) provider=\(label, privacy: .public) model=\(settings.model, privacy: .public) attempt=\(attempt, privacy: .public) timeout_s=\(settings.timeoutSeconds, privacy: .public)")
             do {
-                let term = try await provider.identify(edit, model: settings.model, apiKey: key,
-                                                       timeoutSeconds: settings.timeoutSeconds)
+                let terms = try await provider.identifyTerms(edit, model: settings.model, apiKey: key,
+                                                             timeoutSeconds: settings.timeoutSeconds)
                 // A valid negative answer must not turn into a local false positive.
-                return Task.isCancelled ? cancelled : Result(term: term, route: .model)
+                return Task.isCancelled ? cancelled : Result(terms: terms, route: .model)
             } catch is CancellationError {
                 return cancelled
             } catch {

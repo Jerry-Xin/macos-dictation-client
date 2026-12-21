@@ -279,6 +279,11 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, Sendable 
 extension OpenAISpeechProvider: CorrectionProvider {
     public func identify(_ edit: CorrectionEdit, model: String, apiKey: String,
                          timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> String? {
+        try await identifyTerms(edit, model: model, apiKey: apiKey, timeoutSeconds: timeoutSeconds).first
+    }
+
+    public func identifyTerms(_ edit: CorrectionEdit, model: String, apiKey: String,
+                              timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> [String] {
         var body: [String: Any] = [
             "model": model, "store": false, "max_completion_tokens": 256,
             "messages": [["role": "system", "content": CorrectionEdit.instruction],
@@ -294,6 +299,6 @@ extension OpenAISpeechProvider: CorrectionProvider {
               first.finishReason == "stop", first.message.refusal == nil, let text = first.message.content else {
             throw DictationError.invalidResponse
         }
-        return try edit.validatedTerm(from: text)
+        return try edit.validatedTerms(from: text)
     }
 }

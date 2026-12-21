@@ -732,7 +732,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
             loadKey: { _ in XCTFail("Cloud learning must not read BYOK key"); return nil }
         )
         var addedAddition: DictionaryAddition?
-        learner.onAdded = { addition, _ in addedAddition = addition }
+        learner.onAdded = { additions, _ in addedAddition = additions.first }
         learner.submitted(original: "试用 Cloud Code", edited: "试用 Claude Code", ids: [localRecent.id], action: "send")
         await waitUntil { addedAddition != nil && model.learningIDs.isEmpty }
         XCTAssertEqual(addedAddition?.term, "Claude Code")

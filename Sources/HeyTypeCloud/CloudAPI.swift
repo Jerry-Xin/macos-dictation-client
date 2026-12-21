@@ -386,14 +386,20 @@ public struct HeyTypeExtension: Encodable, Sendable {
     public var style: String?
     public var whisper = false
     public var vocabulary: VocabularySource?
+    /// `heytype-learn` only: the reply shape the client accepts. When set, nothing else is sent.
+    public var learnFormat: String?
 
     private enum Keys: String, CodingKey {
-        case entryId, languageHint, writingVariant, targetLanguage, style, whisper, vocabulary
+        case entryId, languageHint, writingVariant, targetLanguage, style, whisper, vocabulary, learnFormat
     }
 
     // Explicit nulls keep the request shape identical to the backend documentation.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
+        if let learnFormat {
+            try c.encode(learnFormat, forKey: .learnFormat)
+            return
+        }
         try c.encode(entryId, forKey: .entryId)
         try c.encode(languageHint, forKey: .languageHint)
         try c.encode(writingVariant, forKey: .writingVariant)
