@@ -1,5 +1,6 @@
 import DictationContracts
 import Foundation
+import HeyTypeCloud
 @testable import AppUI
 import XCTest
 
@@ -176,47 +177,73 @@ final class DictionaryCapacityTests: XCTestCase {
         settings.provider = .openAI
         XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 5_000)
 
-        // Counter and over-limit reminder vary with N.
-        let withinQwen = DictionaryCapacity(count: 34, totalCount: 34, providerLimit: 2_000)
+        // Counter, full-gating, and over-limit reminder vary with N (blocking new additions once count >= N).
+        let withinQwen = DictionaryCapacity(count: 34, totalCount: 34, providerLimit: 2_000, serviceRoute: .byok, provider: .qwen)
         XCTAssertEqual(withinQwen.counter, "34 / 2,000")
         XCTAssertNil(withinQwen.notice(.chinese))
         XCTAssertFalse(withinQwen.isFull)
+        XCTAssertEqual(withinQwen.remaining, 1_966)
 
-        let overGoogle = DictionaryCapacity(count: 1_205, totalCount: 1_205, providerLimit: 1_000)
+        let exactQwenFull = DictionaryCapacity(count: 2_000, totalCount: 2_000, providerLimit: 2_000, serviceRoute: .byok, provider: .qwen)
+        XCTAssertTrue(exactQwenFull.isFull)
+        XCTAssertEqual(exactQwenFull.remaining, 0)
+        XCTAssertEqual(exactQwenFull.notice(.chinese), "词典已满。删除部分词条后可继续添加。")
+
+        let overGoogle = DictionaryCapacity(count: 1_205, totalCount: 1_205, providerLimit: 1_000, serviceRoute: .byok, provider: .google)
         XCTAssertEqual(overGoogle.counter, "1,205 / 1,000")
-        XCTAssertFalse(overGoogle.isFull)
+        XCTAssertTrue(overGoogle.isFull, "Over-limit dictionary after provider switch must forbid adding new terms")
+        XCTAssertEqual(overGoogle.remaining, 0)
         XCTAssertEqual(
             overGoogle.notice(.chinese),
-            "当前词条总数（1,205）已超过当前服务支持的最大值（1,000），只使用最近添加的 1,000 个词条。"
+            "当前词条总数（1,205）已超过 Google 支持的 1,000 条上限，只使用最近添加的 1,000 个词条，且不能再新增（删除至 1,000 条以下后可继续添加）。"
         )
         XCTAssertTrue(overGoogle.notice(.english)?.contains("1,000 most recently added terms") == true)
+        XCTAssertTrue(overGoogle.notice(.english)?.contains("cannot be added") == true)
 
-        let overQwen = DictionaryCapacity(count: 2_300, totalCount: 2_300, providerLimit: 2_000)
+        let overQwen = DictionaryCapacity(count: 2_300, totalCount: 2_300, providerLimit: 2_000, serviceRoute: .cloud, provider: .qwen)
         XCTAssertEqual(overQwen.counter, "2,300 / 2,000")
+        XCTAssertTrue(overQwen.isFull)
         XCTAssertEqual(
             overQwen.notice(.chinese),
-            "当前词条总数（2,300）已超过当前服务支持的最大值（2,000），只使用最近添加的 2,000 个词条。"
+            "当前词条总数（2,300）已超过 HeyType 云端 支持的 2,000 条上限，只使用最近添加的 2,000 个词条，且不能再新增（删除至 2,000 条以下后可继续添加）。"
         )
 
-        // Detailed info prompt explains active service/provider, limit, and over-limit behavior for Cloud, Google, Qwen, and OpenAI.
+        // Store & CSV import also enforce the active provider limit N, while keeping existing over-limit terms intact.
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dict-limit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = DictionaryStore(url: tmp.appendingPathComponent("dictionary.json"), deviceID: UUID())
+        for i in 0..<5 {
+            XCTAssertNotNil(store.add("Word\(i)", source: .manual, limit: 5))
+        }
+        XCTAssertNil(store.add("Word5", source: .manual, limit: 5), "Cannot add past active provider limit")
+        XCTAssertThrowsError(try TermEditor.save("Word6", in: store, limit: 5)) { err in
+            XCTAssertEqual(err as? TermEditor.Issue, .full)
+        }
+        let blockedImport = DictionaryImport(["Extra1", "Extra2"], store: store, limit: 5)
+        XCTAssertEqual(blockedImport.additions, [])
+        XCTAssertEqual(blockedImport.overflow, 2)
+
+        // Detailed info prompt explains active service/provider, limit, and over-limit behavior WITHOUT confusing 5,000 text on 1,000/2,000 providers.
         settings.serviceRoute = .cloud
         settings.provider = .qwen
         let cloudInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings, cloudLimit: 2_000)
         XCTAssertEqual(cloudInfo.serviceHeader(.chinese), "当前服务：HeyType 云端")
+        XCTAssertEqual(cloudInfo.infoLines(.chinese).count, 2)
         XCTAssertFalse(cloudInfo.explanation(.chinese).contains("Qwen"), "Cloud explanation must not leak underlying provider")
+        XCTAssertFalse(cloudInfo.explanation(.chinese).contains("5,000"), "2,000-limit explanation must not confuse user with 5,000")
         XCTAssertTrue(cloudInfo.explanation(.chinese).contains("2,000"))
-        XCTAssertTrue(cloudInfo.explanation(.chinese).contains("只使用最近添加的 2,000 个词条"))
 
         settings.serviceRoute = .byok
         settings.provider = .google
         let googleInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
         XCTAssertEqual(googleInfo.serviceHeader(.chinese), "当前服务：自定义 Key · Google")
+        XCTAssertFalse(googleInfo.explanation(.chinese).contains("5,000"))
         XCTAssertTrue(googleInfo.explanation(.chinese).contains("1,000"))
-        XCTAssertTrue(googleInfo.explanation(.chinese).contains("只使用最近添加的 1,000 个词条"))
 
         settings.provider = .qwen
         let qwenInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
         XCTAssertEqual(qwenInfo.serviceHeader(.chinese), "当前服务：自定义 Key · Qwen")
+        XCTAssertFalse(qwenInfo.explanation(.chinese).contains("5,000"))
         XCTAssertTrue(qwenInfo.explanation(.chinese).contains("2,000"))
 
         settings.provider = .openAI

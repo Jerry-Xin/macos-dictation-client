@@ -140,8 +140,12 @@ extension HistoryEntry {
             if !terms.isEmpty {
                 var additions: [DictionaryAddition] = []
                 var duplicate = false
+                let activeLimit = DictionaryCapacity.effectiveLimit(
+                    for: model.settings,
+                    cloudLimit: model.cloud.vocabularyLimit
+                )
                 for term in terms {
-                    if let addition = model.dictionary.add(term, source: .auto, hold: undoHoldSeconds) {
+                    if let addition = model.dictionary.add(term, source: .auto, hold: undoHoldSeconds, limit: activeLimit) {
                         additions.append(addition)
                     } else if model.dictionary.entry(term: term) != nil {
                         duplicate = true

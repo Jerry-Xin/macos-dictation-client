@@ -25,8 +25,8 @@ public enum DictionaryVocabulary {
     }
 
     /// Existing over-capacity dictionaries stay intact until the user removes terms.
-    public static func remainingSlots(count: Int) -> Int {
-        max(0, capacity - count)
+    public static func remainingSlots(count: Int, limit: Int = capacity) -> Int {
+        max(0, limit - count)
     }
 
     public static func term(_ raw: String) -> String? {

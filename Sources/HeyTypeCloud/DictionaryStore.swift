@@ -190,7 +190,8 @@ public final class DictionaryStore: @unchecked Sendable {
     /// (a different spelling replaces the current one, as the dictionary editor always did).
     /// Returns `nil` when the term is invalid, unchanged, or the dictionary is full.
     @discardableResult
-    public func add(_ raw: String, source: TermSourceKind, at date: Date? = nil, hold: TimeInterval? = nil) -> DictionaryAddition? {
+    public func add(_ raw: String, source: TermSourceKind, at date: Date? = nil, hold: TimeInterval? = nil,
+                    limit: Int = DictionaryVocabulary.capacity) -> DictionaryAddition? {
         guard let term = DictionaryVocabulary.term(raw) else { return nil }
         let at = date ?? now()
         let key = DictionaryVocabulary.matchKey(term)
@@ -214,7 +215,8 @@ public final class DictionaryStore: @unchecked Sendable {
                 file.entries[index] = entry
                 return DictionaryAddition(localID: entry.localID, term: term, created: false, previous: previous)
             }
-            guard file.entries.filter(\.enabled).count < DictionaryVocabulary.capacity else { return nil }
+            let effectiveCap = min(max(0, limit), DictionaryVocabulary.capacity)
+            guard file.entries.filter(\.enabled).count < effectiveCap else { return nil }
             let entry = DictionaryEntry(term: term, createdAt: at, updatedAt: at,
                                         sources: [TermSource(deviceID: deviceID, kind: source, firstAddedAt: at, lastAddedAt: at)],
                                         holdUntil: hold.map { at.addingTimeInterval(min($0, 10)) })

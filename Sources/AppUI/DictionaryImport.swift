@@ -8,7 +8,7 @@ struct DictionaryCapacity {
     var providerLimit: Int = DictionaryVocabulary.capacity
     var serviceRoute: ServiceRoute = .byok
     var provider: ProviderID = .openAI
-    var remaining: Int { DictionaryVocabulary.remainingSlots(count: count) }
+    var remaining: Int { DictionaryVocabulary.remainingSlots(count: count, limit: providerLimit) }
     var isFull: Bool { remaining == 0 }
     var isOverProviderLimit: Bool { count > providerLimit }
 
@@ -69,46 +69,32 @@ struct DictionaryCapacity {
     func infoLines(_ l: InterfaceLanguage) -> [String] {
         let name = serviceName(l)
         let activeText = Self.number(count)
+        let disabledNote: String
+        if let totalCount, totalCount > count {
+            let disabled = Self.number(totalCount - count)
+            disabledNote = l.text("；另有 \(disabled) 条未启用", "; \(disabled) disabled")
+        } else {
+            disabledNote = ""
+        }
+
         let limitLine: String
         if serviceRoute == .byok && provider == .openAI {
             limitLine = l.text(
-                "词条上限：OpenAI 最多支持 \(limitText) 个词条（逐字转写模式受接口限制最多参考最近 998 条；当前已启用 \(activeText) 条）。",
-                "Term limit: OpenAI supports up to \(limitText) terms (up to the newest 998 in Verbatim mode; \(activeText) currently active)."
+                "词条上限：OpenAI 最多支持 \(limitText) 个词条（逐字转写模式受接口限制最多参考最近 998 条；手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
+                "Term limit: OpenAI supports up to \(limitText) terms (up to the newest 998 in Verbatim mode; shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."
             )
         } else {
             limitLine = l.text(
-                "词条上限：\(name) 每次最多支持 \(limitText) 个词条（当前已启用 \(activeText) 条）。",
-                "Term limit: \(name) supports up to \(limitText) terms per request (\(activeText) currently active)."
+                "词条上限：\(name) 最多支持 \(limitText) 个词条（手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
+                "Term limit: \(name) supports up to \(limitText) terms (shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."
             )
         }
 
-        let overflowLine: String
-        if providerLimit < DictionaryVocabulary.capacity {
-            overflowLine = l.text(
-                "超出规则：词条数超过 \(limitText) 条时不会删除已有词条，识别时将自动只使用最近添加的 \(limitText) 个词条。",
-                "When exceeded: existing terms are preserved; recognition automatically uses only the \(limitText) most recently added terms."
-            )
-        } else {
-            overflowLine = l.text(
-                "超出规则：达到 \(Self.maximum) 条上限后需删除或停用部分词条才能继续添加；若切换至上限更低的服务，已有词条仍完整保留，自动只使用最近添加的对应数量词条。",
-                "When exceeded: remove or disable terms at \(Self.maximum) to add more; switching to a lower-limit service preserves all terms and uses only the newest matching limit."
-            )
-        }
-
-        let storageLine: String
-        if let totalCount, totalCount > count {
-            let disabled = totalCount - count
-            storageLine = l.text(
-                "词典总容量：最多同时启用 \(Self.maximum) 条（手动、导入与自动学习共用）；当前共保存 \(Self.number(totalCount)) 条，其中 \(Self.number(disabled)) 条未启用（灰色显示）。",
-                "Storage capacity: up to \(Self.maximum) active terms (shared across manual, imported, and auto-learned); \(Self.number(totalCount)) stored, \(Self.number(disabled)) disabled in gray."
-            )
-        } else {
-            storageLine = l.text(
-                "词典总容量：最多可保存 \(Self.maximum) 个词条（手动添加、导入与自动学习共用容量）。",
-                "Storage capacity: up to \(Self.maximum) terms can be stored (shared across manual, imported, and auto-learned terms)."
-            )
-        }
-        return [limitLine, overflowLine, storageLine]
+        let overflowLine = l.text(
+            "超出规则：达到 \(limitText) 条上限后不能继续新增；若从上限更高的服务切换过来导致词条超过 \(limitText) 条，已有词条不会丢失，识别时只使用最近添加的 \(limitText) 个词条（删除至 \(limitText) 条以下后可继续新增）。",
+            "When exceeded: new terms cannot be added once \(limitText) is reached. If switching from a higher-limit service leaves more than \(limitText) terms, existing terms are kept and only the \(limitText) most recently added terms are used until you remove terms below \(limitText)."
+        )
+        return [limitLine, overflowLine]
     }
 
     func explanation(_ l: InterfaceLanguage) -> String {
@@ -121,27 +107,17 @@ struct DictionaryCapacity {
             var text = l.text("词典共有 \(Self.number(totalCount)) 个词条，当前已启用 \(Self.number(count)) 条（\(Self.number(disabled)) 条未启用，以灰色显示，可切换启用）。",
                               "\(Self.number(totalCount)) terms stored: \(Self.number(count)) active and \(Self.number(disabled)) disabled (shown in gray; toggleable).")
             if count > providerLimit {
-                text += l.text("当前服务只使用最近添加的 \(limitText) 个词条。",
-                               " Only the \(limitText) most recently added terms will be used.")
+                text += l.text("已超过 \(serviceName(l)) 支持的 \(limitText) 条上限，只使用最近添加的 \(limitText) 个词条，且不能再新增。",
+                               " Exceeds \(serviceName(l))'s \(limitText)-term limit; only the \(limitText) most recently added terms are used and new terms cannot be added.")
             }
             return text
         }
-        if count > DictionaryVocabulary.capacity {
-            return l.text("已保留全部 \(Self.number(count)) 个旧词条，当前服务只使用最近添加的 \(limitText) 个词条。删除至 \(Self.maximum) 条以下可继续添加。",
-                          "All \(Self.number(count)) terms are preserved. Only the newest \(limitText) are used. Reduce the total below \(Self.maximum) to add more.")
-        }
-        if isFull {
-            if count > providerLimit {
-                return l.text("词典已满（\(Self.maximum) 条），且已超过当前服务支持的最大值（\(limitText)），只使用最近添加的 \(limitText) 个词条。删除部分词条后可继续添加。",
-                              "Dictionary full (\(Self.maximum) terms) and exceeds the \(limitText)-term provider limit; only the \(limitText) most recently added terms will be used. Remove some terms before adding more.")
-            }
-            return TermEditor.Issue.full.message(l)
-        }
         if count > providerLimit {
-            return l.text("当前词条总数（\(Self.number(count))）已超过当前服务支持的最大值（\(limitText)），只使用最近添加的 \(limitText) 个词条。",
-                          "Your \(Self.number(count)) terms exceed the \(limitText)-term limit for the current service; only the \(limitText) most recently added terms will be used.")
+            return l.text("当前词条总数（\(Self.number(count))）已超过 \(serviceName(l)) 支持的 \(limitText) 条上限，只使用最近添加的 \(limitText) 个词条，且不能再新增（删除至 \(limitText) 条以下后可继续添加）。",
+                          "Your \(Self.number(count)) terms exceed \(serviceName(l))'s \(limitText)-term limit. Only the \(limitText) most recently added terms will be used, and new terms cannot be added until you reduce below \(limitText).")
         }
-        return nil
+        guard isFull else { return nil }
+        return TermEditor.Issue.full.message(l)
     }
 }
 
@@ -150,15 +126,17 @@ struct DictionaryCapacity {
 struct DictionaryImport {
     let rows: [String]
     private let snapshot: [String]
+    private let limit: Int
     private(set) var additions: [String] = []
     private(set) var duplicates = 0
     private(set) var invalid = 0
     private(set) var overflow = 0
 
-    init(_ rows: [String], current: [String], activeCount: Int? = nil) {
+    init(_ rows: [String], current: [String], activeCount: Int? = nil, limit: Int = DictionaryVocabulary.capacity) {
         self.rows = rows
+        self.limit = limit
         snapshot = current
-        let slots = DictionaryVocabulary.remainingSlots(count: activeCount ?? current.count)
+        let slots = DictionaryVocabulary.remainingSlots(count: activeCount ?? current.count, limit: limit)
         var seen = Set(current.compactMap(DictionaryVocabulary.term).map(DictionaryVocabulary.matchKey))
         for raw in rows {
             guard let term = DictionaryVocabulary.term(raw) else { invalid += 1; continue }
@@ -168,9 +146,9 @@ struct DictionaryImport {
         }
     }
 
-    init(_ rows: [String], store: DictionaryStore) {
+    init(_ rows: [String], store: DictionaryStore, limit: Int = DictionaryVocabulary.capacity) {
         let entries = store.entries
-        self.init(rows, current: entries.map(\.term), activeCount: entries.filter(\.enabled).count)
+        self.init(rows, current: entries.map(\.term), activeCount: entries.filter(\.enabled).count, limit: limit)
     }
 
     /// Called synchronously against the latest main-actor settings, with no await
@@ -189,7 +167,7 @@ struct DictionaryImport {
     func apply(to store: DictionaryStore, allowPartial: Bool = false, now: Date = Date()) -> Bool {
         guard snapshot == store.entries.map(\.term), overflow == 0 || allowPartial else { return false }
         for term in additions {
-            _ = store.add(term, source: .imported, at: now)
+            _ = store.add(term, source: .imported, at: now, limit: limit)
         }
         return true
     }

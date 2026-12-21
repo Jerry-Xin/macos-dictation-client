@@ -155,12 +155,12 @@ enum TermEditor {
     struct StoreRemoval {
         let entry: DictionaryEntry
 
-        func restore(in store: DictionaryStore) throws {
+        func restore(in store: DictionaryStore, limit: Int = DictionaryVocabulary.capacity) throws {
             guard store.entry(term: entry.term) == nil else { throw Issue.duplicate }
-            if entry.enabled, store.enabledCount >= DictionaryVocabulary.capacity { throw Issue.full }
+            if entry.enabled, store.enabledCount >= limit { throw Issue.full }
             let primary = entry.sources.last { $0.deviceID == store.deviceID }?.kind
                 ?? entry.sources.first?.kind ?? .manual
-            guard let added = store.add(entry.term, source: primary, at: entry.createdAt ?? entry.updatedAt) else {
+            guard let added = store.add(entry.term, source: primary, at: entry.createdAt ?? entry.updatedAt, limit: limit) else {
                 throw Issue.full
             }
             if !entry.enabled {
@@ -198,7 +198,8 @@ enum TermEditor {
     }
 
     /// Saves or renames a term through `DictionaryStore` (the single editing entry point, Mac design 6.2 & 6.4).
-    static func save(_ raw: String, replacingID: UUID? = nil, in store: DictionaryStore, now: Date = Date()) throws {
+    static func save(_ raw: String, replacingID: UUID? = nil, in store: DictionaryStore,
+                     limit: Int = DictionaryVocabulary.capacity, now: Date = Date()) throws {
         guard let term = DictionaryVocabulary.term(raw) else { throw Issue.invalid }
         if let replacingID {
             guard store.entry(replacingID) != nil else { throw Issue.stale }
@@ -209,8 +210,8 @@ enum TermEditor {
             }
         } else {
             if store.entry(term: term) != nil { throw Issue.duplicate }
-            guard store.enabledCount < DictionaryVocabulary.capacity else { throw Issue.full }
-            guard store.add(term, source: .manual, at: now) != nil else { throw Issue.full }
+            guard store.enabledCount < limit else { throw Issue.full }
+            guard store.add(term, source: .manual, at: now, limit: limit) != nil else { throw Issue.full }
         }
     }
 
@@ -609,11 +610,16 @@ enum TermEditor {
     }
 
     private func toggleEnabled(_ entry: DictionaryEntry) {
+        if !entry.enabled && entries.filter(\.enabled).count >= capacity.providerLimit {
+            feedback = Feedback(message: l.text("已启用词条已达 \(capacity.limitText) 上限，请先停用或删除部分词条。",
+                                                "\(capacity.limitText) terms are already active. Disable or remove some terms first."))
+            return
+        }
         if model.dictionary.setEnabled(entry.localID, !entry.enabled) {
             model.syncDictionaryFromStore()
         } else if !entry.enabled {
-            feedback = Feedback(message: l.text("已启用词条已达 5,000 上限，请先停用或删除部分词条。",
-                                                "5,000 terms are already active. Disable or remove some terms first."))
+            feedback = Feedback(message: l.text("已启用词条已达 \(capacity.limitText) 上限，请先停用或删除部分词条。",
+                                                "\(capacity.limitText) terms are already active. Disable or remove some terms first."))
         }
     }
 
@@ -629,7 +635,7 @@ enum TermEditor {
 
     private func restore(_ removal: TermEditor.StoreRemoval) {
         do {
-            try removal.restore(in: model.dictionary)
+            try removal.restore(in: model.dictionary, limit: capacity.providerLimit)
             model.syncDictionaryFromStore()
             feedback = nil
         } catch {
@@ -799,15 +805,19 @@ private struct TermCell: View {
             .onSubmit(save)
 
         if let entry = currentEntry {
-            if !entry.enabled || model.dictionaryEntries.count > DictionaryVocabulary.capacity {
+            let activeLimit = DictionaryCapacity.effectiveLimit(for: model.settings, cloudLimit: model.cloud.vocabularyLimit)
+            let limitLabel = activeLimit.formatted(.number.locale(Locale(identifier: "en_US")))
+            if !entry.enabled || model.dictionaryEntries.count > activeLimit {
                 Toggle(l.text("启用此词条", "Enable this word"), isOn: Binding(
                     get: { entry.enabled },
                     set: { wantEnabled in
-                        if model.dictionary.setEnabled(entry.localID, wantEnabled) {
+                        if wantEnabled && model.dictionaryEntries.filter(\.enabled).count >= activeLimit {
+                            issue = l.text("已启用词条已达 \(limitLabel) 上限。", "\(limitLabel) terms are already active.")
+                        } else if model.dictionary.setEnabled(entry.localID, wantEnabled) {
                             model.syncDictionaryFromStore()
                             issue = nil
                         } else if wantEnabled {
-                            issue = l.text("已启用词条已达 5,000 上限。", "5,000 terms are already active.")
+                            issue = l.text("已启用词条已达 \(limitLabel) 上限。", "\(limitLabel) terms are already active.")
                         }
                     }
                 ))
@@ -907,9 +917,13 @@ private struct TermCell: View {
         }
     }
 
+    private var activeLimit: Int {
+        DictionaryCapacity.effectiveLimit(for: model.settings, cloudLimit: model.cloud.vocabularyLimit)
+    }
+
     private func commit(_ plan: DictionaryImport, allowPartial: Bool = false) {
         guard plan.apply(to: model.dictionary, allowPartial: allowPartial) else {
-            preview = DictionaryImport(plan.rows, store: model.dictionary)
+            preview = DictionaryImport(plan.rows, store: model.dictionary, limit: activeLimit)
             issue = l.text("词典有变化，已更新预览，请重新确认。", "The dictionary changed. Please review the updated preview.")
             return
         }
@@ -919,7 +933,7 @@ private struct TermCell: View {
 
     private func save() {
         do {
-            try TermEditor.save(draft, replacingID: editingID, in: model.dictionary)
+            try TermEditor.save(draft, replacingID: editingID, in: model.dictionary, limit: activeLimit)
             model.syncDictionaryFromStore()
             onSaved(nil)
         } catch {
@@ -930,7 +944,7 @@ private struct TermCell: View {
     private func importTerms(_ result: Result<URL, any Error>) {
         do {
             let imported = try DictionaryCSV.read(result.get())
-            let plan = DictionaryImport(imported, store: model.dictionary)
+            let plan = DictionaryImport(imported, store: model.dictionary, limit: activeLimit)
             issue = nil
             if plan.overflow > 0 { preview = plan }
             else { commit(plan) }
