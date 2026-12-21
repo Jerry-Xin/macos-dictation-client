@@ -439,7 +439,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         // Usage summary & input/output details (MAC-BB-ROUTE-008)
         let usageLine = try XCTUnwrap(model.cloud.usageLine(.chinese))
         XCTAssertTrue(usageLine.contains("标准"))
-        XCTAssertTrue(usageLine.contains("36%"))
+        XCTAssertTrue(usageLine.contains("36.70%"))
         let details = model.cloud.usageDetails(.chinese)
         XCTAssertEqual(details.count, 3)
         XCTAssertTrue(details[0].contains("712,000") && details[0].contains("22,000"))

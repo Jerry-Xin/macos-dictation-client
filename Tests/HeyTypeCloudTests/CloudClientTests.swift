@@ -79,6 +79,7 @@ final class CloudClientTests: XCTestCase {
         XCTAssertEqual(quota.tokens.input, 713840)
         XCTAssertEqual(quota.tokens.output, 22036)
         XCTAssertEqual(quota.percent, 36)
+        XCTAssertEqual(quota.percentText, "36.79")
         let sent = try XCTUnwrap(StubProtocol.requests.last?.request)
         XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer token-1")
         XCTAssertEqual(sent.value(forHTTPHeaderField: "X-HeyType-Client"), "mac/0.7.0 (41)")

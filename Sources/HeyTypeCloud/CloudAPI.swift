@@ -225,10 +225,21 @@ public struct CloudUsage: Codable, Sendable, Equatable {
         self.resetsAt = resetsAt
     }
 
-    /// The displayed percentage uses the higher of the token and audio fractions (0...100, rounded down).
-    public var percent: Int {
+    /// The higher of the token and audio usage percentages (0...999.99).
+    public var percentValue: Double {
         let fraction = max(tokens.fraction ?? 0, audioSeconds.fraction ?? 0)
-        return Int((min(max(fraction, 0), 9.99) * 100).rounded(.down))
+        return min(max(fraction, 0), 9.9999) * 100
+    }
+
+    /// Percentage formatted with two decimal places (e.g. `"0.05"`, `"36.79"`).
+    public var percentText: String {
+        let hundredths = Int((percentValue * 100).rounded())
+        return "\(hundredths / 100).\(String(format: "%02d", hundredths % 100))"
+    }
+
+    /// The displayed integer percentage (0...999, rounded down).
+    public var percent: Int {
+        Int(percentValue.rounded(.down))
     }
 }
 

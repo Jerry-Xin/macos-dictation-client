@@ -197,8 +197,8 @@ extension ConsentKind {
             }
 
             if let usage = cloud.usage {
-                ProgressView(value: min(1.0, Double(usage.percent) / 100.0))
-                    .tint(usage.percent >= 90 ? .orange : HTTheme.accent)
+                ProgressView(value: min(1.0, usage.percentValue / 100.0))
+                    .tint(usage.percentValue >= 90 ? .orange : HTTheme.accent)
                 DisclosureGroup(l.text("本周用量明细", "Weekly usage details"), isExpanded: $showUsageDetails) {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(cloud.usageDetails(l), id: \.self) { line in

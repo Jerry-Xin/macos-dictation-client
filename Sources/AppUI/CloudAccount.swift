@@ -101,11 +101,11 @@ import SessionCore
         return devices.first { UUID(uuidString: $0.id) == id }?.name ?? l.text("其他设备", "Another device")
     }
 
-    /// "标准 · 本周已用 37%（12月21日 重置）"
+    /// "标准 · 本周已用 36.70%（12月21日 重置）"
     public func usageLine(_ l: InterfaceLanguage) -> String? {
         guard let usage else { return nil }
         var line = (profileTitle.map { l.text("档位：\($0) · ", "\($0) · ") } ?? "")
-            + l.text("本周已用 \(usage.percent)%", "\(usage.percent)% used this week")
+            + l.text("本周已用 \(usage.percentText)%", "\(usage.percentText)% used this week")
         if let reset = usage.resetsAt {
             line += l.text("（\(CloudDate.text(Date(cloudMillis: reset), l)) 重置）",
                            " (resets \(CloudDate.text(Date(cloudMillis: reset), l)))")
