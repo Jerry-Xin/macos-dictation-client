@@ -7,6 +7,7 @@ struct DictionaryCapacity {
     var totalCount: Int?
     var providerLimit: Int = DictionaryVocabulary.capacity
     var serviceRoute: ServiceRoute = .byok
+    var offlineEngine: OfflineEngine = .apple
     var provider: ProviderID = .openAI
     var remaining: Int { DictionaryVocabulary.remainingSlots(count: count, limit: providerLimit) }
     var isFull: Bool { remaining == 0 }
@@ -34,6 +35,7 @@ struct DictionaryCapacity {
             totalCount: totalCount,
             providerLimit: effectiveLimit(for: settings, cloudLimit: cloudLimit),
             serviceRoute: settings.serviceRoute,
+            offlineEngine: settings.offlineEngine,
             provider: settings.provider
         )
     }
@@ -52,7 +54,9 @@ struct DictionaryCapacity {
             return l.text("HeyType 云端", "HeyType Cloud")
         }
         if serviceRoute == .offline {
-            return l.text("Apple 本机离线", "Apple On-Device")
+            return offlineEngine == .zipformer
+                ? l.text("Zipformer 中英离线", "Zipformer Offline")
+                : l.text("Apple 本机离线", "Apple On-Device")
         }
         switch provider {
         case .google: return "Google"
@@ -66,7 +70,9 @@ struct DictionaryCapacity {
             return l.text("当前服务：HeyType 云端", "Current service: HeyType Cloud")
         }
         if serviceRoute == .offline {
-            return l.text("当前服务：Apple 本机离线", "Current service: Apple On-Device")
+            return offlineEngine == .zipformer
+                ? l.text("当前服务：Zipformer 中英离线", "Current service: Zipformer Offline")
+                : l.text("当前服务：Apple 本机离线", "Current service: Apple On-Device")
         }
         let name = serviceName(l)
         return l.text("当前服务：自定义 Key · \(name)", "Current service: Own Key · \(name)")

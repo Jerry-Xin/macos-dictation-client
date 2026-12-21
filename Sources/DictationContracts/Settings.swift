@@ -129,8 +129,10 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     /// Device-level model service choice. Older versions ignore these keys and stay on their own key.
     public var serviceRoute: ServiceRoute = .byok
     public var routeChosenByUser = false
-    /// Automatically fall back to Apple's on-device speech recognition when the network is unreachable.
+    /// Automatically fall back to on-device speech recognition when the network is unreachable.
     public var offlineFallback = true
+    /// Which local speech recognition engine (`apple` vs `zipformer`) handles offline requests.
+    public var offlineEngine: OfflineEngine = .apple
 
     public init() {}
 
@@ -140,7 +142,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         case qwenBaseURL, qwenModel, qwenAskModel, qwenTranslationModel, qwenRewriteModel
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
-        case serviceRoute, routeChosenByUser, offlineFallback
+        case serviceRoute, routeChosenByUser, offlineFallback, offlineEngine
     }
 
     public init(from decoder: any Decoder) throws {
@@ -212,6 +214,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         serviceRoute = (try? data.decodeIfPresent(ServiceRoute.self, forKey: .serviceRoute)) ?? .byok
         routeChosenByUser = (try? data.decodeIfPresent(Bool.self, forKey: .routeChosenByUser)) ?? false
         offlineFallback = (try? data.decodeIfPresent(Bool.self, forKey: .offlineFallback)) ?? true
+        offlineEngine = (try? data.decodeIfPresent(OfflineEngine.self, forKey: .offlineEngine)) ?? .apple
     }
 
     private mutating func migratePreviousShortcutDefaults() {

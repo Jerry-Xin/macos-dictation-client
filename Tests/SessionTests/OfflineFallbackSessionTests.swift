@@ -1,6 +1,7 @@
 import AppleProvider
 import DictationContracts
 import Foundation
+import ZipformerProvider
 @testable import AppUI
 @testable import HeyTypeCloud
 @testable import SessionCore
@@ -47,6 +48,26 @@ final class OfflineFallbackSessionTests: XCTestCase {
         }
     }
 
+    private struct StubZipformerBackend: ZipformerBackend {
+        let installed: @Sendable () -> Bool
+        let reply: String
+        func isModelInstalled() -> Bool { installed() }
+        func transcribe(wav: Data, vocabulary: [String]) async throws -> String {
+            guard installed() else { throw DictationError.offlineModelNotInstalled }
+            return reply
+        }
+    }
+
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var state: Bool
+        init(_ initial: Bool) { state = initial }
+        var value: Bool {
+            get { lock.withLock { state } }
+            set { lock.withLock { state = newValue } }
+        }
+    }
+
     private func waitUntil(_ predicate: @escaping @MainActor () -> Bool) async {
         for _ in 0..<200 {
             if predicate() { return }
@@ -63,7 +84,7 @@ final class OfflineFallbackSessionTests: XCTestCase {
             provider: apple,
             isOnline: { true },
             canProcessOffline: { apple.canProcessOffline(mode: $0) },
-            isFallbackEligible: AppleNetworkReachability.isFallbackEligible
+            isFallbackEligible: { AppleNetworkReachability.isFallbackEligible($0) }
         )
         var events: [HistoryEvent] = []
         let coordinator = SessionCoordinator(
@@ -98,12 +119,12 @@ final class OfflineFallbackSessionTests: XCTestCase {
         let recorder = StubRecorder()
         let target = StubTarget()
         let apple = AppleSpeechProvider(backend: StubOfflineBackend(reply: "离线兜底成功。", tier: .sfSpeechOnDevice))
-        var online = false
+        let online = AtomicFlag(false)
         let offline = OfflineSessionService(
             provider: apple,
-            isOnline: { online },
+            isOnline: { online.value },
             canProcessOffline: { apple.canProcessOffline(mode: $0) },
-            isFallbackEligible: AppleNetworkReachability.isFallbackEligible
+            isFallbackEligible: { AppleNetworkReachability.isFallbackEligible($0) }
         )
         let remote = FailingRemoteProvider(id: .google, failure: .networkUnavailable)
         var events: [HistoryEvent] = []
@@ -129,7 +150,7 @@ final class OfflineFallbackSessionTests: XCTestCase {
         XCTAssertEqual(target.delivered.last, "离线兜底成功。")
 
         // 2. Reactive fallback (isOnline == true, e.g. captive airplane Wi-Fi, but remote throws .networkUnavailable).
-        online = true
+        online.value = true
         coordinator.toggle(settings: settings)
         XCTAssertFalse(coordinator.snapshot.isOffline)
         coordinator.toggle(settings: settings)
@@ -152,7 +173,7 @@ final class OfflineFallbackSessionTests: XCTestCase {
             provider: apple,
             isOnline: { true },
             canProcessOffline: { apple.canProcessOffline(mode: $0) },
-            isFallbackEligible: AppleNetworkReachability.isFallbackEligible
+            isFallbackEligible: { AppleNetworkReachability.isFallbackEligible($0) }
         )
         let cloudStub = CloudSessionService(
             provider: FailingRemoteProvider(id: .qwen, failure: .cloudQuotaExceeded(resetsAt: nil)),
@@ -189,5 +210,80 @@ final class OfflineFallbackSessionTests: XCTestCase {
         XCTAssertEqual(remote.route, "offline")
         let roundTripped = HistorySync.local(remote, fallbackProvider: .google)
         XCTAssertEqual(roundTripped?.original?.route, .offline)
+    }
+
+    func testZipformerExplicitSelectionAndGracefulDegradeToAppleOnUninstalledFallback() async {
+        let recorder = StubRecorder()
+        let target = StubTarget()
+        let packInstalled = AtomicFlag(false)
+        let online = AtomicFlag(true)
+
+        let apple = AppleSpeechProvider(backend: StubOfflineBackend(reply: "Apple 原生兜底输出。", tier: .sfSpeechOnDevice))
+        let zipformer = ZipformerSpeechProvider(backend: StubZipformerBackend(
+            installed: { packInstalled.value },
+            reply: "嗯，飞机上用 hi type 给 C E O 发消息。"
+        ))
+        let offline = OfflineSessionService(
+            provider: apple,
+            zipformerProvider: zipformer,
+            isZipformerInstalled: { packInstalled.value },
+            isOnline: { online.value },
+            canProcessOffline: { apple.canProcessOffline(mode: $0) },
+            canProcessZipformerOffline: { zipformer.canProcessOffline(mode: $0) },
+            isFallbackEligible: { AppleNetworkReachability.isFallbackEligible($0) }
+        )
+        let remote = FailingRemoteProvider(id: .google, failure: .networkUnavailable)
+        var events: [HistoryEvent] = []
+        let coordinator = SessionCoordinator(
+            recorder: recorder,
+            target: target,
+            providers: [remote],
+            offline: offline,
+            keyForProvider: { _ in "test-api-key" }
+        )
+        coordinator.onArchive = { events.append($0) }
+
+        // 1. Explicit `.offline` + `.zipformer` when pack is NOT installed fails clearly with .offlineModelNotInstalled.
+        var explicitSettings = DictationSettings()
+        explicitSettings.serviceRoute = .offline
+        explicitSettings.offlineEngine = .zipformer
+        explicitSettings.vocabulary = ["HeyType"]
+
+        coordinator.toggle(settings: explicitSettings)
+        await waitUntil { coordinator.snapshot.phase == .failed }
+        XCTAssertTrue(target.delivered.isEmpty)
+
+        // 2. Automatic `offlineFallback` with `offlineEngine == .zipformer` when pack is NOT installed
+        // seamlessly degrades to Apple native offline recognition so emergency airplane dictation still succeeds!
+        online.value = false
+        var fallbackSettings = DictationSettings()
+        fallbackSettings.serviceRoute = .byok
+        fallbackSettings.provider = .google
+        fallbackSettings.offlineFallback = true
+        fallbackSettings.offlineEngine = .zipformer
+        fallbackSettings.vocabulary = ["HeyType"]
+
+        coordinator.toggle(settings: fallbackSettings)
+        coordinator.toggle(settings: fallbackSettings)
+        await waitUntil { target.delivered.count == 1 && coordinator.snapshot.phase == .idle }
+        XCTAssertEqual(target.delivered.last, "Apple 原生兜底输出。")
+
+        // 3. Once Zipformer pack is installed, both automatic fallback and explicit `.offline` run Zipformer!
+        packInstalled.value = true
+        coordinator.toggle(settings: fallbackSettings)
+        coordinator.toggle(settings: fallbackSettings)
+        await waitUntil { target.delivered.count == 2 && coordinator.snapshot.phase == .idle }
+        XCTAssertEqual(target.delivered.last, "飞机上用 HeyType 给 CEO 发消息。")
+
+        online.value = true
+        coordinator.toggle(settings: explicitSettings)
+        coordinator.toggle(settings: explicitSettings)
+        await waitUntil { target.delivered.count == 3 && coordinator.snapshot.phase == .idle }
+        XCTAssertEqual(target.delivered.last, "飞机上用 HeyType 给 CEO 发消息。")
+
+        var entries: [HistoryEntry] = []
+        for event in events { _ = event.apply(to: &entries) }
+        XCTAssertEqual(entries.first?.original?.route, .offline)
+        XCTAssertEqual(entries.first?.original?.models, ["zipformer-zh-en-int8", "zipformer-dict-polish"])
     }
 }

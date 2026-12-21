@@ -2,6 +2,7 @@ import AppKit
 import AppleProvider
 import AppUI
 import AudioCapture
+import Combine
 import DictationContracts
 import GoogleProvider
 import HeyTypeCloud
@@ -13,6 +14,7 @@ import OSLog
 import SessionCore
 import ServiceManagement
 import SwiftUI
+import ZipformerProvider
 
 @main enum HeyType {
     @MainActor static func main() {
@@ -74,10 +76,16 @@ import SwiftUI
         }]
     }()
     private let appleOffline = AppleSpeechProvider()
+    private let zipformerOffline = ZipformerSpeechProvider()
+    private let zipformerManager = ZipformerModelManager.shared
+    private var zipformerCancellable: AnyCancellable?
     private lazy var offlineService = OfflineSessionService(
         provider: appleOffline,
+        zipformerProvider: zipformerOffline,
+        isZipformerInstalled: { ZipformerModelStore.isInstalled() },
         isOnline: { AppleNetworkReachability.shared.isOnline },
         canProcessOffline: { [appleOffline] mode in appleOffline.canProcessOffline(mode: mode) },
+        canProcessZipformerOffline: { [zipformerOffline] mode in zipformerOffline.canProcessOffline(mode: mode) },
         isFallbackEligible: { error in AppleNetworkReachability.isFallbackEligible(error) }
     )
     private lazy var learning = CorrectionController(
@@ -151,6 +159,10 @@ import SwiftUI
         cloudCoordinator.onServerChanged = { [weak self] in self?.relaunch() }
         applySettings(preferences.settings)
         refreshOfflineCacheSize()
+        preferences.zipformerState = zipformerManager.state
+        zipformerCancellable = zipformerManager.$state.sink { [weak self] newState in
+            self?.preferences.zipformerState = newState
+        }
         history.enqueue()
         refreshPermissions()
         refreshCredentials()
@@ -253,6 +265,15 @@ import SwiftUI
                 await MainActor.run { self?.refreshOfflineCacheSize() }
             }
         }
+        preferences.onDownloadZipformer = { [weak self] in
+            self?.zipformerManager.startDownload()
+        }
+        preferences.onCancelZipformerDownload = { [weak self] in
+            self?.zipformerManager.cancelDownload()
+        }
+        preferences.onDeleteZipformer = { [weak self] in
+            Task { await self?.zipformerManager.deleteModel() }
+        }
         preferences.onRetryHistory = { [weak self] id, provider, mode in
             guard let self else { return }
             guard coordinator.prepareHistoryRetry(for: id) else { return }
@@ -278,10 +299,21 @@ import SwiftUI
         preferences.onRetryHistoryOffline = { [weak self] id, mode in
             guard let self else { return }
             guard coordinator.prepareHistoryRetry(for: id) else { return }
-            let offline = offlineService
+            let apple = appleOffline
             history.retry(id, mode: mode, resolver: { settings in
-                guard offline.canProcessOffline(mode) else { throw DictationError.offlineUnsupportedMode }
-                return SessionCredential(provider: offline.provider, credential: OfflineSessionService.credential,
+                guard apple.canProcessOffline(mode: mode) else { throw DictationError.offlineUnsupportedMode }
+                return SessionCredential(provider: apple, credential: OfflineSessionService.credential,
+                                         route: .offline, historyProvider: settings.provider)
+            })
+        }
+        preferences.onRetryHistoryZipformer = { [weak self] id, mode in
+            guard let self else { return }
+            guard coordinator.prepareHistoryRetry(for: id) else { return }
+            let zf = zipformerOffline
+            history.retry(id, mode: mode, resolver: { settings in
+                guard zf.canProcessOffline(mode: mode) else { throw DictationError.offlineUnsupportedMode }
+                guard ZipformerModelStore.isInstalled() else { throw DictationError.offlineModelNotInstalled }
+                return SessionCredential(provider: zf, credential: ZipformerSpeechProvider.sentinelCredential,
                                          route: .offline, historyProvider: settings.provider)
             })
         }
@@ -318,6 +350,11 @@ import SwiftUI
                 await AppleOfflineCacheStore.purgeAll()
                 await MainActor.run { [weak self] in self?.refreshOfflineCacheSize() }
             }
+        }
+        let zipformerMayRun = (settings.serviceRoute == .offline && settings.offlineEngine == .zipformer)
+            || (settings.offlineFallback && settings.offlineEngine == .zipformer)
+        if !zipformerMayRun {
+            Task { await ZipformerRuntime.shared.unloadNow(reason: "settings_disabled") }
         }
         previousSettings = settings
     }
@@ -465,7 +502,10 @@ import SwiftUI
             if preferences.availableMicrophones != devices { preferences.availableMicrophones = devices }
         }
         if preferences.settingsPage == .general { refreshLoginStatus() }
-        if preferences.settingsPage == .connection { refreshOfflineCacheSize() }
+        if preferences.settingsPage == .connection {
+            refreshOfflineCacheSize()
+            zipformerManager.refreshState()
+        }
     }
 
     private func updateMeterSampling(recording: Bool) {

@@ -174,14 +174,39 @@ import SwiftUI
                 Divider()
 
                 routeOption(
-                    selected: effectiveRoute == .offline,
-                    title: l.text("Apple 本机离线识别", "Apple On-Device Offline"),
-                    subtitle: l.text("使用 macOS 系统内置端侧语音引擎与个人词典热词，0 MB 额外体积，录音不出本机。",
-                                     "Uses macOS built-in on-device speech engine and your personal dictionary. 0 MB extra download; audio never leaves this Mac."),
-                    action: { cloud.onChooseRoute(.offline) }
+                    selected: effectiveRoute == .offline && model.settings.offlineEngine == .apple,
+                    title: l.text("Apple 系统原生离线", "Apple Native On-Device"),
+                    subtitle: l.text("0 MB 下载 · 极低耗电与内存 · 使用 macOS 系统内置语音引擎与个人词典，录音不出本机。",
+                                     "0 MB download · Minimal power & RAM · Uses macOS built-in speech engine and personal dictionary."),
+                    action: {
+                        model.settings.offlineEngine = .apple
+                        cloud.onChooseRoute(.offline)
+                    }
+                )
+
+                Divider()
+
+                routeOption(
+                    selected: effectiveRoute == .offline && model.settings.offlineEngine == .zipformer,
+                    title: l.text("Zipformer 中英双语离线", "Zipformer Bilingual Offline"),
+                    subtitle: zipformerOptionSubtitle,
+                    action: {
+                        model.settings.offlineEngine = .zipformer
+                        cloud.onChooseRoute(.offline)
+                    }
                 )
             }
         }
+    }
+
+    private var zipformerOptionSubtitle: String {
+        if case let .installed(bytes) = model.zipformerState {
+            let size = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            return l.text("中英混说增强 · 自动标点 + 个人词典热词（已安装离线语音包 \(size)），录音不出本机。",
+                          "Enhanced zh-en code-switching · Auto punctuation & dictionary hotwords (installed: \(size)).")
+        }
+        return l.text("中英混说增强 · 自动标点 + 个人词典热词（需按需下载约 130 MB 离线语音包），录音不出本机。",
+                      "Enhanced zh-en code-switching · Auto punctuation & dictionary hotwords (~130 MB optional pack).")
     }
 
     private var byokOptionSubtitle: String {
@@ -204,21 +229,145 @@ import SwiftUI
 
     private var offlineFallbackSection: some View {
         HTSettingsGroup(l.text("离线兜底", "Offline fallback")) {
-            Toggle(l.text("断网或飞行模式时自动改用 Apple 本机离线识别",
-                          "Automatically fall back to Apple On-Device Speech when offline"),
+            Toggle(l.text("断网或飞行模式时自动改用本机离线识别",
+                          "Automatically fall back to on-device speech when offline"),
                    isOn: $model.settings.offlineFallback)
-            note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典（按需编译，关闭后自动卸载缓存）。",
-                        "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary (compiled on demand and unloaded automatically when disabled)."))
-            if model.offlineCacheBytes > 0 {
+            if model.settings.offlineFallback {
+                row(l.text("兜底引擎", "Fallback engine")) {
+                    Picker(l.text("兜底引擎", "Fallback engine"), selection: $model.settings.offlineEngine) {
+                        Text(l.text("Apple 系统原生（0 MB · 省电）", "Apple Native (0 MB)")).tag(OfflineEngine.apple)
+                        Text(l.text("Zipformer 中英双语（增强）", "Zipformer Bilingual")).tag(OfflineEngine.zipformer)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+            }
+            if model.settings.offlineFallback, model.settings.offlineEngine == .zipformer {
+                note(l.text("断网时优先使用 Zipformer 中英双语引擎（无需手动切换中英文，闲置 3 分钟自动释放内存）；若语音包尚未下载完成，会自动回退至 Apple 系统原生离线兜底。",
+                            "Prefers Zipformer bilingual offline engine when disconnected (auto-unloads RAM after 3 min idle); falls back to Apple Native if the pack is not downloaded yet."))
                 Divider()
-                offlineCacheRow
+                zipformerPackRow
+            } else {
+                note(l.text("开启后，在飞机上、无网或无法连接云端接口时，智能听写与逐字转写会自动切换至系统端侧语音引擎并注入个人词典（按需编译，关闭后自动卸载缓存）。",
+                            "When offline or unable to reach the server, Dictate and Verbatim automatically run on Apple's built-in on-device speech engine with your personal dictionary (compiled on demand and unloaded automatically when disabled)."))
+                if model.offlineCacheBytes > 0 {
+                    Divider()
+                    offlineCacheRow
+                }
             }
         }
     }
 
-    private var offlineEngineSection: some View {
+    @ViewBuilder private var offlineEngineSection: some View {
+        if model.settings.offlineEngine == .zipformer {
+            zipformerEngineSection
+        } else {
+            appleOfflineEngineSection
+        }
+    }
+
+    private var zipformerEngineSection: some View {
+        HTSettingsGroup(l.text("Zipformer 离线增强包", "Zipformer offline pack")) {
+            row(l.text("支持模式", "Supported modes")) {
+                Text(l.text("智能听写、逐字转写（中英混说自动识别 + 自动标点，无需手动切语种）",
+                            "Smart Dictation & Verbatim (automatic zh-en code-switching + punctuation)"))
+                    .foregroundStyle(HTTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            row(l.text("词典与内存", "Dictionary & RAM")) {
+                Text(l.text("BPE 热词束搜索 + 拼音同音词典纠偏 · 闲置 3 分钟自动卸载推理内存",
+                            "BPE hotword beam search + Pinyin homophone matching · Auto-unloads RAM after 3 min idle"))
+                    .foregroundStyle(HTTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            zipformerPackRow
+        }
+    }
+
+    @ViewBuilder private var zipformerPackRow: some View {
+        switch model.zipformerState {
+        case .notInstalled:
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l.text("Zipformer 中英双语语音包（约 130 MB 下载）",
+                                "Zipformer Bilingual Speech Pack (~130 MB download)"))
+                        .font(.system(size: 13, weight: .medium))
+                    Text(l.text("按需下载并经 SHA-256 校验后保存在本机，可随时一键删除释放空间。",
+                                "Downloaded on demand, SHA-256 verified, and removable anytime."))
+                        .font(.caption)
+                        .foregroundStyle(HTTheme.muted)
+                }
+                Spacer(minLength: 8)
+                Button(l.text("下载语音包", "Download Pack")) {
+                    model.onDownloadZipformer()
+                }
+                .buttonStyle(HTButtonStyle(primary: true))
+            }
+        case let .downloading(done, total):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    let doneText = ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
+                    let totalText = ByteCountFormatter.string(fromByteCount: max(done, total), countStyle: .file)
+                    let pctText = String(format: "%.2f%%", total > 0 ? min(100, Double(done) / Double(total) * 100) : 0)
+                    Text(l.text("正在下载离线语音包… \(doneText) / \(totalText)（\(pctText)）",
+                                "Downloading speech pack… \(doneText) / \(totalText) (\(pctText))"))
+                        .font(.callout)
+                        .monospacedDigit()
+                    Spacer()
+                    Button(l.text("取消", "Cancel")) {
+                        model.onCancelZipformerDownload()
+                    }
+                    .buttonStyle(HTButtonStyle())
+                    .controlSize(.small)
+                }
+                ProgressView(value: Double(done), total: Double(max(1, max(done, total))))
+            }
+        case .extracting:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(l.text("正在解压离线语音包…", "Extracting speech pack…"))
+                    .font(.callout)
+                    .foregroundStyle(HTTheme.muted)
+            }
+        case .verifying:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(l.text("正在进行 SHA-256 完整性校验…", "Verifying SHA-256 integrity…"))
+                    .font(.callout)
+                    .foregroundStyle(HTTheme.muted)
+            }
+        case let .installed(bytes):
+            let sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            HStack(spacing: 10) {
+                Label(l.text("语音包已就绪（占用 \(sizeText)）", "Speech pack ready (\(sizeText) on disk)"),
+                      systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(HTTheme.accent)
+                Spacer(minLength: 8)
+                Button(l.text("删除语音包", "Delete Pack")) {
+                    model.onDeleteZipformer()
+                }
+                .buttonStyle(HTButtonStyle())
+                .controlSize(.small)
+            }
+        case let .failed(message):
+            HStack(spacing: 12) {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(l.text("重新下载", "Retry Download")) {
+                    model.onDownloadZipformer()
+                }
+                .buttonStyle(HTButtonStyle(primary: true))
+            }
+        }
+    }
+
+    private var appleOfflineEngineSection: some View {
         let sizeText = ByteCountFormatter.string(fromByteCount: model.offlineCacheBytes, countStyle: .file)
-        return HTSettingsGroup(l.text("离线引擎与缓存", "On-device engine & cache")) {
+        return HTSettingsGroup(l.text("Apple 原生离线引擎与缓存", "Apple on-device engine & cache")) {
             row(l.text("支持模式", "Supported modes")) {
                 Text(offlineSupportedModesText)
                     .foregroundStyle(HTTheme.muted)

@@ -58,6 +58,7 @@ import SwiftUI
     @Published public var addingTerm = false
     @Published public var storageBytes: Int64 = 0
     @Published public var offlineCacheBytes: Int64 = 0
+    @Published public var zipformerState: ZipformerPackState = .notInstalled
     @Published public var updateMessage: String?
     @Published public var checkingUpdates = false
     @Published public var exporting = false
@@ -67,11 +68,15 @@ import SwiftUI
     public var onCheckUpdates: () -> Void = {}
     public var onClearHistory: () -> Void = {}
     public var onClearOfflineCache: () -> Void = {}
+    public var onDownloadZipformer: () -> Void = {}
+    public var onCancelZipformerDownload: () -> Void = {}
+    public var onDeleteZipformer: () -> Void = {}
     public var onShowExport: () -> Void = {}
     public var onFlag: (UUID) -> Void = { _ in }
     public var onRetryHistory: (UUID, ProviderID, DictationMode) -> Void = { _, _, _ in }
     public var onRetryHistoryCloud: ((UUID, DictationMode) -> Void)?
     public var onRetryHistoryOffline: ((UUID, DictationMode) -> Void)?
+    public var onRetryHistoryZipformer: ((UUID, DictationMode) -> Void)?
     public var audioData: (UUID) async throws -> Data = { _ in throw CocoaError(.fileNoSuchFile) }
     public var exportData: ([UUID], URL) async throws -> Void = { _, _ in }
 

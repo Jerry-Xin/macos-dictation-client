@@ -7,7 +7,10 @@ public enum HistoryPresentation {
     public static func serviceTitle(for attempt: HistoryAttempt?, fallback: ProviderID, language l: InterfaceLanguage) -> String {
         switch attempt?.route {
         case .cloud: l.text("HeyType 云端", "HeyType Cloud")
-        case .offline: l.text("Apple 本机离线", "Apple On-Device")
+        case .offline:
+            attempt?.models.contains(where: { $0.hasPrefix("zipformer") }) == true
+                ? l.text("Zipformer 中英离线", "Zipformer Offline")
+                : l.text("Apple 本机离线", "Apple On-Device")
         case .byok, nil: (attempt?.provider ?? fallback).title
         }
     }
@@ -260,6 +263,7 @@ struct RetryView: View {
     @ObservedObject var model: PreferencesModel
     @Environment(\.dismiss) private var dismiss
     @State private var routeChoice: ServiceRoute
+    @State private var offlineEngineChoice: OfflineEngine
     @State private var provider: ProviderID
     @State private var verbatim = false
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
@@ -273,6 +277,10 @@ struct RetryView: View {
         let defaultOffline = !defaultCloud && model.onRetryHistoryOffline != nil
             && (model.settings.serviceRoute == .offline || entry.original?.route == .offline)
         _routeChoice = State(initialValue: defaultCloud ? .cloud : (defaultOffline ? .offline : .byok))
+        let defaultZipformer = model.zipformerState.isInstalled && model.onRetryHistoryZipformer != nil
+            && (model.settings.offlineEngine == .zipformer
+                || entry.original?.models.contains(where: { $0.hasPrefix("zipformer") }) == true)
+        _offlineEngineChoice = State(initialValue: defaultZipformer ? .zipformer : .apple)
     }
 
     private var canOfferCloud: Bool {
@@ -291,6 +299,14 @@ struct RetryView: View {
         canOfferOffline && routeChoice == .offline
     }
 
+    private var canOfferZipformerRetry: Bool {
+        model.zipformerState.isInstalled && model.onRetryHistoryZipformer != nil
+    }
+
+    private var usingZipformerOffline: Bool {
+        usingOffline && canOfferZipformerRetry && offlineEngineChoice == .zipformer
+    }
+
     private var requestSummary: some View {
         let chosen: DictationMode = verbatim ? .verbatim : entry.mode
         let settings = model.settings
@@ -300,8 +316,12 @@ struct RetryView: View {
                 Text(l.text("预计参考本机或云端词典（共 \(settings.vocabulary.count) 条启用词条）",
                             "Uses your dictionary (\(settings.vocabulary.count) active terms)"))
             } else if usingOffline {
-                Text([chosen.title(in: l), l.text("Apple 本机离线", "Apple On-Device")].joined(separator: " · "))
-                Text(l.text("完全在设备本地识别，不连接网络、不消耗额度（参考最近 \(min(settings.vocabulary.count, DictionaryVocabulary.appleOfflineInjectedLimit)) 条词典热词）",
+                let engineTitle = usingZipformerOffline
+                    ? l.text("Zipformer 中英离线", "Zipformer Offline")
+                    : l.text("Apple 本机离线", "Apple On-Device")
+                let termCap = usingZipformerOffline ? 256 : DictionaryVocabulary.appleOfflineInjectedLimit
+                Text([chosen.title(in: l), engineTitle].joined(separator: " · "))
+                Text(l.text("完全在设备本地识别，不连接网络、不消耗额度（参考最近 \(min(settings.vocabulary.count, termCap)) 条词典热词）",
                             "Processed locally on this Mac with zero network or quota usage"))
             } else {
                 let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
@@ -345,6 +365,13 @@ struct RetryView: View {
                 }
                 .pickerStyle(.segmented)
             }
+            if usingOffline && canOfferZipformerRetry {
+                Picker(l.text("离线引擎", "Offline engine"), selection: $offlineEngineChoice) {
+                    Text(l.text("Apple 系统原生", "Apple Native")).tag(OfflineEngine.apple)
+                    Text(l.text("Zipformer 中英双语", "Zipformer Bilingual")).tag(OfflineEngine.zipformer)
+                }
+                .pickerStyle(.segmented)
+            }
             if !usingCloud && !usingOffline {
                 Picker(l.text("模型服务", "Provider"), selection: $provider) {
                     ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
@@ -362,11 +389,14 @@ struct RetryView: View {
             } else if !usingCloud && !usingOffline && !model.configuredProviders.contains(provider) {
                 Text(l.text("请先配置 \(provider.title) 的 API Key。", "Configure a \(provider.title) key first.")).foregroundStyle(.orange)
             }
+            let offlineTargetTitle = usingZipformerOffline
+                ? l.text("Zipformer 中英双语离线引擎", "Zipformer Bilingual Offline")
+                : l.text("Apple 系统原生离线引擎", "Apple On-Device Speech")
             let targetName = usingCloud ? l.text("HeyType 云端", "HeyType Cloud")
-                : (usingOffline ? l.text("Apple 本机离线识别", "Apple On-Device Speech") : provider.title)
+                : (usingOffline ? offlineTargetTitle : provider.title)
             Text(usingOffline
-                 ? l.text("录音仅在本机通过 Apple 系统离线模型识别，不上传任何服务器。保留原稿，不会粘贴到输入框。",
-                          "Audio is processed locally on this Mac and never uploaded. Keeps the original and never pastes.")
+                 ? l.text("录音仅在本机通过 \(offlineTargetTitle) 识别，不上传任何服务器。保留原稿，不会粘贴到输入框。",
+                          "Audio is processed locally on this Mac via \(offlineTargetTitle) and never uploaded. Keeps the original and never pastes.")
                  : l.text("检测到人声后才会发送到 \(targetName)，可能消耗额度或产生费用。保留原稿，不会粘贴到输入框。",
                           "Only audio with detected speech goes to \(targetName). Quota or API fees may apply. Keeps the original and never pastes."))
                 .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
@@ -377,6 +407,8 @@ struct RetryView: View {
                     let chosen: DictationMode = verbatim ? .verbatim : entry.mode
                     if usingCloud {
                         model.onRetryHistoryCloud?(entry.id, chosen)
+                    } else if usingZipformerOffline {
+                        model.onRetryHistoryZipformer?(entry.id, chosen)
                     } else if usingOffline {
                         model.onRetryHistoryOffline?(entry.id, chosen)
                     } else {

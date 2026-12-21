@@ -197,6 +197,7 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
     case consentRequired(kind: String)
     case offlineUnavailable(locale: String)
     case offlineUnsupportedMode
+    case offlineModelNotInstalled
 
     public var errorDescription: String? { description(in: .chinese) }
 
@@ -251,6 +252,9 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
         case .offlineUnsupportedMode:
             language.text("本机离线模式当前支持智能听写与逐字转写；该模式请联网后使用。",
                           "Offline mode supports Dictate and Verbatim on this system. Connect to the internet for this mode.")
+        case .offlineModelNotInstalled:
+            language.text("尚未下载 Zipformer 中英离线语音包，请先在「设置 → 模型服务」中下载，或改用 Apple 系统原生离线。",
+                          "The Zipformer bilingual offline speech pack is not downloaded yet. Download it in Settings → Model Service, or switch to Apple On-Device Speech.")
         }
     }
 }

@@ -7,6 +7,7 @@ other=$(cd "${1:?usage: $0 <other-repo>}" && pwd)
 status=0
 digest() { (cd "$1" && find "$2" -type f ! -name Platform.swift 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 2>/dev/null || true); }
 for path in Sources/HeyTypeCloud Tests/HeyTypeCloudTests Tests/HeyTypeCloudIntegrationTests \
+            Sources/AppleProvider Sources/ZipformerProvider \
             Sources/DictationContracts/History.swift Sources/DictationContracts/CloudContracts.swift; do
   if [ "$(digest "$here" "$path")" != "$(digest "$other" "$path")" ]; then
     echo "DIFFERS: $path"; status=1

@@ -26,28 +26,77 @@ public struct CloudSessionService: Sendable {
     public var serviceTitle: String { "HeyType" }
 }
 
-/// The Apple on-device offline speech side of service resolution and automatic network fallback.
+/// The on-device offline speech side of service resolution (`Apple` native vs. `Zipformer` bilingual pack)
+/// and automatic network fallback.
 public struct OfflineSessionService: Sendable {
     public static let credential = "apple-on-device"
 
     public let provider: any SpeechProvider
+    public let zipformerProvider: (any SpeechProvider)?
+    public let isZipformerInstalled: @Sendable () -> Bool
     public let isOnline: @Sendable () -> Bool
     public let canProcessOffline: @Sendable (DictationMode) -> Bool
+    public let canProcessZipformerOffline: @Sendable (DictationMode) -> Bool
     public let isFallbackEligible: @Sendable (Error) -> Bool
 
     public init(
         provider: any SpeechProvider,
+        zipformerProvider: (any SpeechProvider)? = nil,
+        isZipformerInstalled: @escaping @Sendable () -> Bool = { false },
         isOnline: @escaping @Sendable () -> Bool = { true },
         canProcessOffline: @escaping @Sendable (DictationMode) -> Bool = { $0 == .dictate || $0 == .verbatim },
+        canProcessZipformerOffline: @escaping @Sendable (DictationMode) -> Bool = { $0 == .dictate || $0 == .verbatim },
         isFallbackEligible: @escaping @Sendable (Error) -> Bool = {
             guard let err = $0 as? DictationError else { return false }
             return err == .networkUnavailable || err == .requestTimedOut
         }
     ) {
         self.provider = provider
+        self.zipformerProvider = zipformerProvider
+        self.isZipformerInstalled = isZipformerInstalled
         self.isOnline = isOnline
         self.canProcessOffline = canProcessOffline
+        self.canProcessZipformerOffline = canProcessZipformerOffline
         self.isFallbackEligible = isFallbackEligible
+    }
+
+    /// Resolves which offline engine runs `settings`:
+    /// - Explicit `.offline` + `.zipformer`: requires a compatible mode and an installed Zipformer pack.
+    /// - Automatic fallback + `.zipformer`: uses Zipformer when installed and mode-compatible, else seamlessly
+    ///   degrades to Apple's built-in on-device recognizer so emergency offline dictation never breaks.
+    public func resolveProvider(
+        for settings: DictationSettings,
+        isFallback: Bool
+    ) throws -> (provider: any SpeechProvider, engine: OfflineEngine) {
+        if settings.offlineEngine == .zipformer {
+            if isFallback {
+                if isZipformerInstalled(),
+                   let zf = zipformerProvider,
+                   canProcessZipformerOffline(settings.mode) {
+                    return (zf, .zipformer)
+                }
+                guard canProcessOffline(settings.mode) else {
+                    throw DictationError.offlineUnsupportedMode
+                }
+                return (provider, .apple)
+            } else {
+                guard canProcessZipformerOffline(settings.mode) else {
+                    throw DictationError.offlineUnsupportedMode
+                }
+                guard isZipformerInstalled(), let zf = zipformerProvider else {
+                    throw DictationError.offlineModelNotInstalled
+                }
+                return (zf, .zipformer)
+            }
+        }
+        guard canProcessOffline(settings.mode) else {
+            throw DictationError.offlineUnsupportedMode
+        }
+        return (provider, .apple)
+    }
+
+    public func canFallback(for settings: DictationSettings) -> Bool {
+        (try? resolveProvider(for: settings, isFallback: true)) != nil
     }
 }
 
@@ -80,8 +129,9 @@ public enum ServiceResolution {
         return { settings in
             if settings.serviceRoute == .offline || (settings.offlineFallback && offline?.isOnline() == false) {
                 guard let offline else { throw DictationError.unsupportedMode }
-                guard offline.canProcessOffline(settings.mode) else { throw DictationError.offlineUnsupportedMode }
-                return SessionCredential(provider: offline.provider, credential: OfflineSessionService.credential,
+                let isFallback = settings.serviceRoute != .offline
+                let resolved = try offline.resolveProvider(for: settings, isFallback: isFallback)
+                return SessionCredential(provider: resolved.provider, credential: OfflineSessionService.credential,
                                          route: .offline, historyProvider: settings.provider)
             }
             if settings.serviceRoute == .cloud {
@@ -258,16 +308,20 @@ public enum ServiceResolution {
         do {
             let wantsOffline = settings.serviceRoute == .offline
                 || (settings.offlineFallback && offline?.isOnline() == false)
+            var activeOfflineEngine: OfflineEngine?
             if wantsOffline {
                 guard let offline else {
                     releaseAnchor()
                     snapshot = SessionSnapshot(phase: .failed, message: DictationError.unsupportedMode.description(in: language))
                     return
                 }
-                guard offline.canProcessOffline(settings.mode) else {
-                    logger.notice("start blocked: mode unsupported offline session=\(id, privacy: .public) mode=\(settings.mode.rawValue, privacy: .public)")
+                do {
+                    let resolved = try offline.resolveProvider(for: settings, isFallback: settings.serviceRoute != .offline)
+                    activeOfflineEngine = resolved.engine
+                } catch let err as DictationError {
+                    logger.notice("start blocked: offline preflight failed session=\(id, privacy: .public) mode=\(settings.mode.rawValue, privacy: .public)")
                     releaseAnchor()
-                    snapshot = SessionSnapshot(phase: .failed, message: DictationError.offlineUnsupportedMode.description(in: language), isOffline: true)
+                    snapshot = SessionSnapshot(phase: .failed, message: err.description(in: language), isOffline: true)
                     return
                 }
                 session?.usesOffline = true
@@ -299,7 +353,7 @@ public enum ServiceResolution {
             logger.notice("recording session=\(id, privacy: .public) offline=\(wantsOffline, privacy: .public)")
             snapshot = SessionSnapshot(
                 phase: .recording,
-                message: "\(settings.mode.title(in: language)) · \(serviceTitle(settings, offline: wantsOffline))",
+                message: "\(settings.mode.title(in: language)) · \(serviceTitle(settings, offline: wantsOffline, engine: activeOfflineEngine))",
                 isOffline: wantsOffline
             )
             startTimer(for: maximumDuration) { coordinator in
@@ -408,9 +462,32 @@ public enum ServiceResolution {
         let sessionID = session.id
         let id = sessionID.uuidString
         let usesOffline = session.usesOffline || settings.serviceRoute == .offline
-            || (settings.offlineFallback && offline?.isOnline() == false && offline?.canProcessOffline(settings.mode) == true)
+            || (settings.offlineFallback && offline?.isOnline() == false && offline?.canFallback(for: settings) == true)
         let usesCloud = !usesOffline && settings.serviceRoute == .cloud
-        let resolved: (any SpeechProvider)? = usesOffline ? offline?.provider : (usesCloud ? cloud?.provider : providers[settings.provider])
+        var resolvedOfflineEngine: OfflineEngine?
+        let resolved: (any SpeechProvider)?
+        if usesOffline {
+            if let offline {
+                do {
+                    let pair = try offline.resolveProvider(for: settings, isFallback: settings.serviceRoute != .offline)
+                    resolved = pair.provider
+                    resolvedOfflineEngine = pair.engine
+                } catch let failure as DictationError {
+                    var attempt = HistoryAttempt(provider: settings.provider, mode: settings.mode,
+                        error: failure.description(in: language), status: .failed)
+                    attempt.route = .offline
+                    archive(.complete(session.entryID, attempt), session)
+                    recoverableFailure(failure)
+                    return
+                } catch {
+                    resolved = nil
+                }
+            } else {
+                resolved = nil
+            }
+        } else {
+            resolved = usesCloud ? cloud?.provider : providers[settings.provider]
+        }
         guard let provider = resolved else {
             let failure: DictationError = usesCloud ? .signInRequired : .unsupportedMode
             var attempt = HistoryAttempt(provider: settings.provider, mode: settings.mode,
@@ -436,7 +513,7 @@ public enum ServiceResolution {
             qwenEndpoint: settings.qwenEndpoint,
             entryID: session.entryID
         )
-        let title = serviceTitle(settings, offline: usesOffline)
+        let title = serviceTitle(settings, offline: usesOffline, engine: resolvedOfflineEngine)
         snapshot = SessionSnapshot(
             phase: .processing,
             message: language.text("\(title) 正在处理…", "\(title) is processing…"),
@@ -468,7 +545,10 @@ public enum ServiceResolution {
                     }
                     guard !Task.isCancelled, self.session?.id == sessionID else { return }
                     let started = ProcessInfo.processInfo.systemUptime
-                    logger.notice("request started session=\(id, privacy: .public) provider=\(usesOffline ? "apple-offline" : settings.provider.rawValue, privacy: .public) vocabulary_count=\(request.vocabulary.count, privacy: .public)")
+                    let logProvider = usesOffline
+                        ? (resolvedOfflineEngine == .zipformer ? "zipformer-offline" : "apple-offline")
+                        : settings.provider.rawValue
+                    logger.notice("request started session=\(id, privacy: .public) provider=\(logProvider, privacy: .public) vocabulary_count=\(request.vocabulary.count, privacy: .public)")
                     text = try await provider.process(request, apiKey: key)
                     let duration = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
                     logger.notice("request completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
@@ -479,17 +559,18 @@ public enum ServiceResolution {
                        settings.offlineFallback,
                        let offline = self.offline,
                        offline.isFallbackEligible(error),
-                       offline.canProcessOffline(settings.mode) {
+                       let fallbackPair = try? offline.resolveProvider(for: settings, isFallback: true) {
                         effectiveRoute = .offline
                         self.session?.usesOffline = true
-                        logger.notice("network unreachable; falling back to Apple on-device speech session=\(id, privacy: .public)")
+                        let fallbackTitle = self.serviceTitle(settings, offline: true, engine: fallbackPair.engine)
+                        logger.notice("network unreachable; falling back to \(fallbackPair.engine.rawValue, privacy: .public) offline speech session=\(id, privacy: .public)")
                         self.snapshot = SessionSnapshot(
                             phase: .processing,
-                            message: language.text("网络不可用，改用本机离线识别…", "Offline — switching to Apple On-Device…"),
+                            message: language.text("网络不可用，改用 \(fallbackTitle)…", "Offline — switching to \(fallbackTitle)…"),
                             isOffline: true
                         )
                         let fallbackStart = ProcessInfo.processInfo.systemUptime
-                        text = try await offline.provider.process(request, apiKey: OfflineSessionService.credential)
+                        text = try await fallbackPair.provider.process(request, apiKey: OfflineSessionService.credential)
                         let duration = Int((ProcessInfo.processInfo.systemUptime - fallbackStart) * 1_000)
                         logger.notice("offline fallback completed session=\(id, privacy: .public) duration_ms=\(duration, privacy: .public)")
                     } else {
@@ -580,9 +661,12 @@ public enum ServiceResolution {
         }
     }
 
-    private func serviceTitle(_ settings: DictationSettings, offline: Bool = false) -> String {
+    private func serviceTitle(_ settings: DictationSettings, offline: Bool = false, engine: OfflineEngine? = nil) -> String {
         if offline || settings.serviceRoute == .offline {
-            return language.text("Apple 本机离线", "Apple On-Device")
+            let chosen = engine ?? settings.offlineEngine
+            return chosen == .zipformer
+                ? language.text("Zipformer 本机离线", "Zipformer Offline")
+                : language.text("Apple 本机离线", "Apple On-Device")
         }
         return settings.serviceRoute == .cloud ? language.text("HeyType 云端", "HeyType Cloud") : settings.provider.title
     }

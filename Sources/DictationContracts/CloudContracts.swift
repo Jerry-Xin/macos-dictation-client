@@ -4,9 +4,44 @@ import Foundation
 
 /// Which model service handles requests on this device.
 /// `byok` keeps using `DictationSettings.provider` and the user's own API key.
-/// `offline` runs locally on the device using Apple's built-in speech recognition.
+/// `offline` runs locally on the device using the chosen `OfflineEngine`.
 public enum ServiceRoute: String, Codable, CaseIterable, Sendable {
     case byok, cloud, offline
+}
+
+/// Which local speech recognition engine powers offline dictation and automatic offline fallback.
+/// - `apple`: System built-in `Speech` framework (0 MB extra download, minimal battery & background RAM).
+/// - `zipformer`: Optional on-demand bilingual zh-en `sherpa-onnx` int8 Zipformer pack (strong code-switching & punctuation, higher CPU/battery consumption on mobile).
+public enum OfflineEngine: String, Codable, CaseIterable, Sendable {
+    case apple
+    case zipformer
+}
+
+/// Download, verification, and disk installation state of the optional Zipformer offline model pack.
+public enum ZipformerPackState: Equatable, Sendable {
+    case notInstalled
+    case downloading(downloadedBytes: Int64, totalBytes: Int64)
+    case extracting
+    case verifying
+    case installed(bytesOnDisk: Int64)
+    case failed(String)
+
+    public var isInstalled: Bool {
+        if case .installed = self { return true }
+        return false
+    }
+
+    public var isBusy: Bool {
+        switch self {
+        case .downloading, .extracting, .verifying: return true
+        default: return false
+        }
+    }
+
+    public var progressFraction: Double? {
+        guard case let .downloading(done, total) = self, total > 0 else { return nil }
+        return min(1, max(0, Double(done) / Double(total)))
+    }
 }
 
 /// The period a site-wide HeyType Cloud limit applies to (`details.period`).
