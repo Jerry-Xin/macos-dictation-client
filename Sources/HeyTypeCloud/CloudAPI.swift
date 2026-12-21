@@ -300,6 +300,9 @@ public struct UsageReport: Decodable, Sendable, Equatable {
     public let period: String
     public let timezone: String?
     public let items: [UsageItem]
+
+    /// Periods with at least one recorded request, token, or audio second.
+    public var activeItems: [UsageItem] { items.filter(\.hasUsage) }
 }
 
 public struct UsageItem: Decodable, Sendable, Equatable {
@@ -309,6 +312,10 @@ public struct UsageItem: Decodable, Sendable, Equatable {
     public let outputTokens: Int64
     public let totalTokens: Int64
     public let audioSeconds: Int64
+
+    public var hasUsage: Bool {
+        requests > 0 || inputTokens > 0 || outputTokens > 0 || totalTokens > 0 || audioSeconds > 0
+    }
 }
 
 // MARK: - Chat Completions

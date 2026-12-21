@@ -263,4 +263,23 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(info.cloudDevice(first).id, first.id.uuidString.lowercased())
         XCTAssertEqual(info.cloudDevice(first, name: String(repeating: "长", count: 60)).name.count, 40)
     }
+
+    func testUsageReportFiltersZeroItems() throws {
+        let raw = """
+        {
+          "period": "day",
+          "timezone": "Asia/Shanghai",
+          "items": [
+            {"period": "2026-12-17", "requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "audio_seconds": 0},
+            {"period": "2026-12-18", "requests": 2, "input_tokens": 832, "output_tokens": 48, "total_tokens": 880, "audio_seconds": 0},
+            {"period": "2026-12-19", "requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "audio_seconds": 5}
+          ]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let report = try decoder.decode(UsageReport.self, from: Data(raw.utf8))
+        XCTAssertEqual(report.items.count, 3)
+        XCTAssertEqual(report.activeItems.map(\.period), ["2026-12-18", "2026-12-19"])
+    }
 }

@@ -859,7 +859,7 @@ struct MarkdownDocumentView: View {
                         .buttonStyle(HTButtonStyle())
                 }
                 .frame(maxWidth: .infinity, minHeight: 240)
-            } else if let items = cloud.usageReport?.items, !items.isEmpty {
+            } else if let items = cloud.usageReport?.activeItems, !items.isEmpty {
                 usageBarChart(items)
                 usageTable(items)
             } else {
@@ -867,65 +867,70 @@ struct MarkdownDocumentView: View {
                     l.text("暂无用量记录", "No usage yet"),
                     systemImage: "chart.bar"
                 )
-                .frame(minHeight: 220)
+                .frame(maxWidth: .infinity, minHeight: 220)
             }
         }
         .padding(24)
-        .frame(width: 600, height: 470)
+        .frame(width: 680, height: 480)
         .background(HTTheme.paper)
     }
 
     private func usageBarChart(_ items: [UsageItem]) -> some View {
-        let peak = max(1, items.map(\.totalTokens).max() ?? 1)
-        let recent = Array(items.suffix(14))
-        return HStack(alignment: .bottom, spacing: 8) {
+        let recent = Array(items.suffix(10))
+        let peak = max(1, recent.map(\.totalTokens).max() ?? 1)
+        return HStack(alignment: .bottom, spacing: 12) {
             ForEach(recent, id: \.period) { item in
-                VStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 4)
+                VStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    RoundedRectangle(cornerRadius: 5)
                         .fill(HTTheme.accent)
-                        .frame(height: max(4, CGFloat(item.totalTokens) / CGFloat(peak) * 86))
+                        .frame(maxWidth: 42)
+                        .frame(height: max(6, CGFloat(item.totalTokens) / CGFloat(peak) * 84))
                         .help("\(item.period): \(num(item.totalTokens)) tokens")
                     Text(shortPeriod(item.period))
-                        .font(.system(size: 10).monospacedDigit())
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(HTTheme.muted)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .frame(maxWidth: .infinity)
             }
         }
-        .frame(height: 112)
-        .padding(12)
+        .frame(maxWidth: .infinity)
+        .frame(height: 116)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .background(HTTheme.rail, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func usageTable(_ items: [UsageItem]) -> some View {
         ScrollView {
             VStack(spacing: 0) {
-                HStack {
-                    Text(l.text("周期", "Period")).frame(width: 110, alignment: .leading)
-                    Spacer()
-                    Text(l.text("请求数", "Requests")).frame(width: 66, alignment: .trailing)
-                    Text(l.text("输入 Token", "Input")).frame(width: 96, alignment: .trailing)
-                    Text(l.text("输出 Token", "Output")).frame(width: 96, alignment: .trailing)
-                    Text(l.text("合计 Token", "Total")).frame(width: 104, alignment: .trailing)
-                    Text(l.text("音频（秒）", "Audio (s)")).frame(width: 76, alignment: .trailing)
+                HStack(spacing: 8) {
+                    Text(l.text("周期", "Period")).frame(width: 108, alignment: .leading)
+                    Spacer(minLength: 8)
+                    Text(l.text("请求数", "Requests")).frame(width: 64, alignment: .trailing)
+                    Text(l.text("输入 Token", "Input")).frame(width: 92, alignment: .trailing)
+                    Text(l.text("输出 Token", "Output")).frame(width: 92, alignment: .trailing)
+                    Text(l.text("合计 Token", "Total")).frame(width: 98, alignment: .trailing)
+                    Text(l.text("音频（秒）", "Audio (s)")).frame(width: 74, alignment: .trailing)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(HTTheme.muted)
-                .padding(.vertical, 7).padding(.horizontal, 10)
+                .padding(.vertical, 8).padding(.horizontal, 12)
                 Divider()
-                ForEach(items, id: \.period) { item in
-                    HStack {
-                        Text(item.period).frame(width: 110, alignment: .leading)
-                        Spacer()
-                        Text(num(item.requests)).frame(width: 66, alignment: .trailing)
-                        Text(num(item.inputTokens)).frame(width: 96, alignment: .trailing)
-                        Text(num(item.outputTokens)).frame(width: 96, alignment: .trailing)
-                        Text(num(item.totalTokens)).fontWeight(.medium).frame(width: 104, alignment: .trailing)
-                        Text(num(item.audioSeconds)).frame(width: 76, alignment: .trailing)
+                ForEach(Array(items.reversed()), id: \.period) { item in
+                    HStack(spacing: 8) {
+                        Text(item.period).frame(width: 108, alignment: .leading)
+                        Spacer(minLength: 8)
+                        Text(num(item.requests)).frame(width: 64, alignment: .trailing)
+                        Text(num(item.inputTokens)).frame(width: 92, alignment: .trailing)
+                        Text(num(item.outputTokens)).frame(width: 92, alignment: .trailing)
+                        Text(num(item.totalTokens)).fontWeight(.medium).frame(width: 98, alignment: .trailing)
+                        Text(num(item.audioSeconds)).frame(width: 74, alignment: .trailing)
                     }
                     .font(.system(size: 12).monospacedDigit())
-                    .padding(.vertical, 6).padding(.horizontal, 10)
+                    .padding(.vertical, 7).padding(.horizontal, 12)
                     Divider()
                 }
             }
@@ -938,6 +943,9 @@ struct MarkdownDocumentView: View {
     }
 
     private func shortPeriod(_ value: String) -> String {
-        value.count > 5 ? String(value.suffix(5)) : value
+        let parts = value.split(separator: "-")
+        if parts.count == 3 { return "\(parts[1])-\(parts[2])" }
+        if parts.count == 2, parts[1].hasPrefix("W") { return String(parts[1]) }
+        return value
     }
 }
