@@ -131,7 +131,35 @@ public enum AppleOfflinePolish {
             let joined = split.map(NSRegularExpression.escapedPattern(for:)).joined(separator: #"[\s\-]+"#)
             patterns.append(left + joined + right)
         }
+
+        // Hyphenated dictionary terms (e.g. "cc-sandbox", "mininglamp-oss") are transcribed by ASR as space-separated tokens.
+        if term.contains("-") {
+            let parts = term.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+            if parts.count >= 2, parts.count <= 5 {
+                let joined = parts.map(NSRegularExpression.escapedPattern(for:)).joined(separator: #"[\s\-]+"#)
+                patterns.append(left + joined + right)
+            }
+        }
+
+        // Dotted filenames/domains (e.g. "claude.md", "codex.mlamp.cn") spoken as "点" or "dot".
+        if term.contains("."), let dotPattern = spokenDotPattern(for: term) {
+            patterns.append(left + dotPattern + right)
+        }
         return patterns
+    }
+
+    private static func spokenDotPattern(for term: String) -> String? {
+        let parts = term.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, parts.count <= 5,
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) }),
+              parts.dropLast().enumerated().allSatisfy({ idx, seg in
+                  (seg.last?.isLetter == true) && (parts[idx + 1].first?.isLetter == true)
+              })
+        else {
+            return nil
+        }
+        return parts.map(NSRegularExpression.escapedPattern(for:))
+            .joined(separator: #"(?:\.|\s*(?:点|dot)\s*)"#)
     }
 
     private static func camelParts(_ term: String) -> [String]? {

@@ -57,6 +57,7 @@ import SwiftUI
     @Published public var settingsPage: WorkspacePage?
     @Published public var addingTerm = false
     @Published public var storageBytes: Int64 = 0
+    @Published public var offlineCacheBytes: Int64 = 0
     @Published public var updateMessage: String?
     @Published public var checkingUpdates = false
     @Published public var exporting = false
@@ -65,6 +66,7 @@ import SwiftUI
     public var onStartMode: (DictationMode) -> Void = { _ in }
     public var onCheckUpdates: () -> Void = {}
     public var onClearHistory: () -> Void = {}
+    public var onClearOfflineCache: () -> Void = {}
     public var onShowExport: () -> Void = {}
     public var onFlag: (UUID) -> Void = { _ in }
     public var onRetryHistory: (UUID, ProviderID, DictationMode) -> Void = { _, _, _ in }

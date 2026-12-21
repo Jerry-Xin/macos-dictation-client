@@ -178,4 +178,129 @@ final class AppleOfflineSpeechTests: XCTestCase {
         XCTAssertEqual(f1, f2)
         XCTAssertNotEqual(f1, f3)
     }
+
+    func testOfflinePolishNormalizesHyphenatedAndSpokenDotDictionaryTerms() {
+        let dict = ["cc-sandbox", "mininglamp-oss", "claude.md", "codex.mlamp.cn", "qwen 3.8 flash"]
+        let raw = "看一下 cc sandbox 和 mininglamp oss 里 claude 点 md 以及 codex 点 mlamp 点 cn 的配置"
+        let polished = AppleOfflinePolish.apply(raw, mode: .dictate, vocabulary: dict, writingVariant: nil)
+        XCTAssertTrue(polished.changed)
+        XCTAssertEqual(
+            polished.text,
+            "看一下 cc-sandbox 和 mininglamp-oss 里 claude.md 以及 codex.mlamp.cn 的配置"
+        )
+
+        let englishRaw = "Open claude dot md in cc sandbox."
+        let englishPolished = AppleOfflinePolish.apply(englishRaw, mode: .dictate, vocabulary: dict, writingVariant: nil)
+        XCTAssertEqual(englishPolished.text, "Open claude.md in cc-sandbox.")
+    }
+
+    func testContextualTemplatesAndSpokenPhraseExpansionMatchLocaleRules() {
+        guard #available(macOS 15.0, iOS 18.0, *) else { return }
+        let terms = ["孔誉乾", "cc-sandbox", "codex.mlamp.cn", "qwen 3.8 flash"]
+
+        let zhPhrases = AppleCustomLanguageModelCache.expandedPhrases(for: terms, localeIdentifier: "zh-CN")
+        XCTAssertTrue(zhPhrases.contains("孔誉乾"))
+        XCTAssertTrue(zhPhrases.contains("cc-sandbox"))
+        XCTAssertTrue(zhPhrases.contains("cc sandbox"))
+        XCTAssertTrue(zhPhrases.contains("codex点mlamp点cn"))
+        // Decimal numbers like 3.8 must not be converted into "3点8" domain expansions.
+        XCTAssertFalse(zhPhrases.contains(where: { $0.contains("3点8") }))
+
+        let enPhrases = AppleCustomLanguageModelCache.expandedPhrases(for: terms, localeIdentifier: "en-US")
+        XCTAssertTrue(enPhrases.contains("codex dot mlamp dot cn"))
+
+        let zhTemplates = AppleCustomLanguageModelCache.contextualTemplates(for: "zh-CN")
+        XCTAssertTrue(zhTemplates.contains("看一下<term>"))
+        XCTAssertTrue(zhTemplates.contains("<term>的"))
+
+        let enTemplates = AppleCustomLanguageModelCache.contextualTemplates(for: "en-US")
+        XCTAssertTrue(enTemplates.contains("use <term>"))
+        XCTAssertTrue(enTemplates.contains("<term> is"))
+    }
+
+    func testOnDemandCustomLMWaitsOnFirstCallCoalescesAndSupportsUnloading() async throws {
+        guard #available(macOS 15.0, iOS 18.0, *) else { return }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("heytype-lm-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        actor BuildCounter {
+            var count = 0
+            var delayNanos: UInt64 = 40_000_000
+            func recordAndDelay() async -> Int {
+                count += 1
+                let current = count
+                let wait = delayNanos
+                try? await Task.sleep(nanoseconds: wait)
+                return current
+            }
+            func setDelay(_ nanos: UInt64) { delayNanos = nanos }
+            func value() -> Int { count }
+        }
+
+        let counter = BuildCounter()
+        let cache = AppleCustomLanguageModelCache(rootDirectory: root) { _, terms, dir, _ in
+            _ = await counter.recordAndDelay()
+            let payload = Data(repeating: 0x41, count: 2048 + terms.count)
+            try payload.write(to: dir.appendingPathComponent("lm.bin"))
+            try Data("vocab".utf8).write(to: dir.appendingPathComponent("vocab.bin"))
+        }
+
+        // Before first offline call: 0 bytes on disk.
+        XCTAssertEqual(cache.cachedBytes(), 0)
+
+        // Two concurrent first-time offline requests coalesce into 1 compile and both receive the ready LM.
+        async let c1 = cache.configuration(
+            locale: Locale(identifier: "zh-CN"),
+            vocabulary: ["孔誉乾", "HeyType"],
+            clientIdentifier: "test.client",
+            maxWait: 1.0
+        )
+        async let c2 = cache.configuration(
+            locale: Locale(identifier: "zh-CN"),
+            vocabulary: ["孔誉乾", "HeyType"],
+            clientIdentifier: "test.client",
+            maxWait: 1.0
+        )
+        let (r1, r2) = await (c1, c2)
+        XCTAssertNotNil(r1)
+        XCTAssertNotNil(r2)
+        let buildCount1 = await counter.value()
+        XCTAssertEqual(buildCount1, 1)
+        XCTAssertGreaterThan(cache.cachedBytes(), 2000)
+
+        // If compilation exceeds maxWait on a slow device, returns nil promptly without hanging,
+        // finishes in background, and subsequent call hits disk immediately.
+        await counter.setDelay(250_000_000) // 250 ms
+        let timedOut = await cache.configuration(
+            locale: Locale(identifier: "en-US"),
+            vocabulary: ["HeyType", "Antigravity"],
+            clientIdentifier: "test.client",
+            maxWait: 0.03
+        )
+        XCTAssertNil(timedOut)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let cachedAfter = await cache.configuration(
+            locale: Locale(identifier: "en-US"),
+            vocabulary: ["HeyType", "Antigravity"],
+            clientIdentifier: "test.client",
+            maxWait: 0
+        )
+        XCTAssertNotNil(cachedAfter)
+
+        // Unloading purges all disk files back to 0 bytes and allows clean re-build later.
+        await cache.purgeAll()
+        XCTAssertEqual(cache.cachedBytes(), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+
+        await counter.setDelay(10_000_000)
+        let rebuilt = await cache.configuration(
+            locale: Locale(identifier: "zh-CN"),
+            vocabulary: ["孔誉乾", "HeyType"],
+            clientIdentifier: "test.client",
+            maxWait: 1.0
+        )
+        XCTAssertNotNil(rebuilt)
+        XCTAssertGreaterThan(cache.cachedBytes(), 2000)
+    }
 }
