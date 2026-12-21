@@ -5,8 +5,10 @@ import HeyTypeCloud
 struct DictionaryCapacity {
     let count: Int
     var totalCount: Int?
+    var providerLimit: Int = DictionaryVocabulary.capacity
     var remaining: Int { DictionaryVocabulary.remainingSlots(count: count) }
     var isFull: Bool { remaining == 0 }
+    var isOverProviderLimit: Bool { count > providerLimit }
 
     private static func number(_ value: Int) -> String {
         value.formatted(.number.locale(Locale(identifier: "en_US")))
@@ -16,34 +18,32 @@ struct DictionaryCapacity {
     static let transcribe = number(DictionaryVocabulary.transcribeLimit)
     static let qwenHotwords = number(DictionaryVocabulary.qwenHotwordLimit)
 
-    static func verbatimHint(for settings: DictationSettings, language l: InterfaceLanguage) -> String? {
-        if settings.serviceRoute == .cloud {
-            return l.text("逐字转写最多参考最近添加的 \(qwenHotwords) 个词条。",
-                          "Verbatim transcription uses up to the \(qwenHotwords) most recently added terms.")
-        }
-        switch settings.provider {
-        case .google:
-            return l.text("Google 逐字转写最多参考最近添加的 \(transcribe) 个词条。",
-                          "Google verbatim transcription uses up to the \(transcribe) most recently added terms.")
-        case .qwen:
-            return l.text("Qwen 逐字转写最多参考最近添加的 \(qwenHotwords) 个词条。",
-                          "Qwen verbatim transcription uses up to the \(qwenHotwords) most recently added terms.")
-        case .openAI:
-            return nil
-        }
+    static func effectiveLimit(for settings: DictationSettings, cloudLimit: Int? = nil) -> Int {
+        DictionaryVocabulary.effectiveLimit(
+            route: settings.serviceRoute,
+            provider: settings.provider,
+            cloudLimit: cloudLimit
+        )
     }
+
+    var limitText: String { Self.number(providerLimit) }
+
     var counter: String {
         if let totalCount, totalCount > count {
-            return "\(Self.number(count)) / \(Self.maximum) (\(Self.number(totalCount)))"
+            return "\(Self.number(count)) / \(limitText) (\(Self.number(totalCount)))"
         }
-        return "\(Self.number(count)) / \(Self.maximum)"
+        return "\(Self.number(count)) / \(limitText)"
     }
 
     func explanation(_ l: InterfaceLanguage) -> String {
         if let totalCount, totalCount > count {
             let disabled = totalCount - count
-            return l.text("最多同时启用 \(Self.maximum) 个词条；当前共有 \(Self.number(totalCount)) 条，其中 \(Self.number(disabled)) 条未启用（灰色显示）。",
-                          "Up to \(Self.maximum) terms can be active at once. \(Self.number(totalCount)) total terms stored, \(Self.number(disabled)) disabled (shown in gray).")
+            return l.text("当前服务最多支持 \(limitText) 个词条（词典最多同时启用 \(Self.maximum) 条；当前共有 \(Self.number(totalCount)) 条，其中 \(Self.number(disabled)) 条未启用，灰色显示）。",
+                          "The current service supports up to \(limitText) terms (up to \(Self.maximum) terms can be active; \(Self.number(totalCount)) stored, \(Self.number(disabled)) disabled in gray).")
+        }
+        if providerLimit < DictionaryVocabulary.capacity {
+            return l.text("当前服务每次最多使用最近添加的 \(limitText) 个词条（本机词典最多可保存 \(Self.maximum) 个词条，手动添加和自动学习共用容量）。",
+                          "The current service uses up to the \(limitText) most recently added terms (your dictionary can store up to \(Self.maximum) terms, shared between manual and learned entries).")
         }
         return l.text("本机最多保存 \(Self.maximum) 个词条，手动添加和自动学习共用容量。",
                       "The \(Self.maximum)-term limit includes both manually added and automatically learned terms.")
@@ -52,15 +52,30 @@ struct DictionaryCapacity {
     func notice(_ l: InterfaceLanguage) -> String? {
         if let totalCount, totalCount > DictionaryVocabulary.capacity {
             let disabled = max(0, totalCount - count)
-            return l.text("词典共有 \(Self.number(totalCount)) 个词条，当前已启用 \(Self.number(count)) 条（\(Self.number(disabled)) 条未启用，以灰色显示，可切换启用）。",
-                          "\(Self.number(totalCount)) terms stored: \(Self.number(count)) active and \(Self.number(disabled)) disabled (shown in gray; toggleable).")
+            var text = l.text("词典共有 \(Self.number(totalCount)) 个词条，当前已启用 \(Self.number(count)) 条（\(Self.number(disabled)) 条未启用，以灰色显示，可切换启用）。",
+                              "\(Self.number(totalCount)) terms stored: \(Self.number(count)) active and \(Self.number(disabled)) disabled (shown in gray; toggleable).")
+            if count > providerLimit {
+                text += l.text("当前服务只使用最近添加的 \(limitText) 个词条。",
+                               " Only the \(limitText) most recently added terms will be used.")
+            }
+            return text
         }
-        guard isFull else { return nil }
         if count > DictionaryVocabulary.capacity {
-            return l.text("已保留全部 \(Self.number(count)) 个旧词条，仅启用最近添加的 \(Self.maximum) 条。删除至上限以下可继续添加。",
-                          "All \(Self.number(count)) terms are preserved. Only the newest \(Self.maximum) are active. Reduce the total below the limit to add more.")
+            return l.text("已保留全部 \(Self.number(count)) 个旧词条，当前服务只使用最近添加的 \(limitText) 个词条。删除至 \(Self.maximum) 条以下可继续添加。",
+                          "All \(Self.number(count)) terms are preserved. Only the newest \(limitText) are used. Reduce the total below \(Self.maximum) to add more.")
         }
-        return TermEditor.Issue.full.message(l)
+        if isFull {
+            if count > providerLimit {
+                return l.text("词典已满（\(Self.maximum) 条），且已超过当前服务支持的最大值（\(limitText)），只使用最近添加的 \(limitText) 个词条。删除部分词条后可继续添加。",
+                              "Dictionary full (\(Self.maximum) terms) and exceeds the \(limitText)-term provider limit; only the \(limitText) most recently added terms will be used. Remove some terms before adding more.")
+            }
+            return TermEditor.Issue.full.message(l)
+        }
+        if count > providerLimit {
+            return l.text("当前词条总数（\(Self.number(count))）已超过当前服务支持的最大值（\(limitText)），只使用最近添加的 \(limitText) 个词条。",
+                          "Your \(Self.number(count)) terms exceed the \(limitText)-term limit for the current service; only the \(limitText) most recently added terms will be used.")
+        }
+        return nil
     }
 }
 

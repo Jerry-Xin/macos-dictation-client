@@ -273,7 +273,7 @@ final class ProviderTests: XCTestCase {
                     XCTAssertEqual(parts.last?["data"], "UklGRg==")
                     let input = try XCTUnwrap(parts.first?["text"])
                     let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any])
-                    XCTAssertEqual(context["preferred_spellings"] as? [String], words)
+                    XCTAssertEqual(context["preferred_spellings"] as? [String], Array(words.suffix(1000)))
                     XCTAssertEqual(context["target_language"] as? String, translating ? "Japanese" : nil)
                     XCTAssertEqual(context["writing_style"] as? String, translating ? "formal" : nil)
                     XCTAssertEqual(context["selected_text"] as? String, translating ? nil : "private selection")
@@ -1001,7 +1001,7 @@ extension ProviderTests {
                         return (200, Self.interactionText("测试"))
                     }
                     let fields = try Self.reference(in: XCTUnwrap(parts.first?["text"]))
-                    XCTAssertTrue(fields["preferred_spellings"] as? [String] == words)
+                    XCTAssertTrue(fields["preferred_spellings"] as? [String] == Array(words.suffix(1000)))
                     return (200, try Self.flashResponse(expected))
                 }
                 if mode == .verbatim {

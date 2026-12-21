@@ -54,7 +54,7 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
         var parts: [ContentPart] = [.inputAudio(data: request.audio.wav.base64EncodedString(), format: "wav")]
         let selection = request.selectedText.flatMap { $0.isEmpty ? nil : $0 }
         if let selection, request.mode == .rewrite || request.mode == .ask { parts.append(.text(selection)) }
-        let terms = Array(request.vocabulary.prefix(DictionaryVocabulary.capacity))
+        let terms = Array(request.vocabulary.suffix(DictionaryVocabulary.capacity))
         let vocabulary: VocabularySource = cloudVocabulary() ? .cloud : (terms.isEmpty ? .none : .inline(terms))
         let style = request.mode == .dictate || request.mode == .translate ? request.style : nil
         let ext = HeyTypeExtension(

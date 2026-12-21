@@ -251,7 +251,16 @@ public struct CloudProfile: Codable, Sendable, Equatable {
 public struct CloudLimits: Codable, Sendable, Equatable {
     public let maxAudioSeconds: Int?
     public let dictionaryCapacity: Int?
+    public let vocabularyLimit: Int?
     public let maxSelectedText: Int?
+
+    public init(maxAudioSeconds: Int? = nil, dictionaryCapacity: Int? = nil,
+                vocabularyLimit: Int? = nil, maxSelectedText: Int? = nil) {
+        self.maxAudioSeconds = maxAudioSeconds
+        self.dictionaryCapacity = dictionaryCapacity
+        self.vocabularyLimit = vocabularyLimit
+        self.maxSelectedText = maxSelectedText
+    }
 }
 
 public struct CloudFeatures: Codable, Sendable, Equatable {

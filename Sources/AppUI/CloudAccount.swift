@@ -30,6 +30,7 @@ import SessionCore
     @Published public internal(set) var account: AccountSummary?
     @Published public internal(set) var usage: CloudUsage?
     @Published public internal(set) var profileTitle: String?
+    @Published public internal(set) var vocabularyLimit: Int?
     @Published public internal(set) var devices: [CloudDevice] = []
     @Published public internal(set) var syncStatus = SyncStatus()
     @Published public internal(set) var consentVersions: [String: String] = [:]
@@ -368,6 +369,8 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             cloud.account = nil
             cloud.devices = []
             cloud.usage = nil
+            cloud.profileTitle = nil
+            cloud.vocabularyLimit = nil
             cloud.usageReport = nil
             cloud.showMergeWizard = false
             cloud.overCapacityCount = nil
@@ -544,6 +547,7 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     private func applyConfig(_ config: CloudConfig) {
         cloud.usage = config.usage
         cloud.profileTitle = config.profile?.title
+        cloud.vocabularyLimit = config.limits?.vocabularyLimit
         cloud.consentVersions = config.consentVersions
         cloud.upgradeRequired = false
         var status = cloud.syncStatus

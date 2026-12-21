@@ -263,18 +263,21 @@ struct HistoryPage: View {
                  : l.text("录音和文字仅保存在此 Mac，按所选期限自动清理。",
                           "Recordings and text stay on this Mac until they expire."))
                 .foregroundStyle(HTTheme.muted).font(.callout)
-            HStack(spacing: 2) {
-                ForEach(HistoryFilter.allCases, id: \.self) { item in
-                    Button { filter = item } label: {
-                        Text(item.title(l)).padding(.horizontal, 10).frame(height: 29)
-                            .foregroundStyle(item == filter ? HTTheme.ink : HTTheme.muted)
-                            .background(item == filter ? HTTheme.paper : Color.clear, in: Capsule())
-                            .contentShape(Capsule())
-                    }.buttonStyle(.plain).accessibilityAddTraits(item == filter ? .isSelected : [])
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    ForEach(HistoryFilter.allCases, id: \.self) { item in
+                        Button { filter = item } label: {
+                            Text(item.title(l)).padding(.horizontal, 10).frame(height: 29)
+                                .foregroundStyle(item == filter ? HTTheme.ink : HTTheme.muted)
+                                .background(item == filter ? HTTheme.paper : Color.clear, in: Capsule())
+                                .contentShape(Capsule())
+                        }.buttonStyle(.plain).accessibilityAddTraits(item == filter ? .isSelected : [])
+                    }
+                }.padding(4).background(HTTheme.rail, in: Capsule())
+                Spacer(minLength: 0)
+                if showDeviceFilter {
+                    deviceFilterMenu
                 }
-            }.padding(4).background(HTTheme.rail, in: Capsule())
-            if showDeviceFilter {
-                deviceFilterBar
             }
             if let error = model.historyError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             records
@@ -320,38 +323,64 @@ struct HistoryPage: View {
         }
     }
 
-    private var deviceFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                deviceButton(.local, l.text("本机", "This Mac"))
-                deviceButton(.all, l.text("全部设备", "All devices"))
-                ForEach(model.cloud.activeDevices.filter { !model.cloud.isCurrentDevice($0) }) { device in
-                    if let uuid = UUID(uuidString: device.id) {
-                        deviceButton(.device(uuid), device.name)
-                    }
-                }
-            }
-            .padding(3)
-            .background(HTTheme.rail, in: Capsule())
+    private var deviceFilterTitle: String {
+        let raw: String = switch effectiveDeviceFilter {
+        case .local: l.text("本机", "This Mac")
+        case .all: l.text("全部设备", "All devices")
+        case .device(let id): model.cloud.deviceName(id, l)
         }
+        return raw.count > 16 ? String(raw.prefix(15)) + "…" : raw
     }
 
-    private func deviceButton(_ choice: HistoryDeviceFilter, _ title: String) -> some View {
-        let selected = effectiveDeviceFilter == choice
-        return Button {
+    private var deviceFilterMenu: some View {
+        let filtered = effectiveDeviceFilter != .local
+        return Menu {
+            deviceMenuItem(.local, l.text("本机", "This Mac"))
+            deviceMenuItem(.all, l.text("全部设备", "All devices"))
+            ForEach(model.cloud.activeDevices.filter { !model.cloud.isCurrentDevice($0) }) { device in
+                if let uuid = UUID(uuidString: device.id) {
+                    deviceMenuItem(.device(uuid), device.name)
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 12))
+                    .foregroundStyle(filtered ? HTTheme.accent : HTTheme.muted)
+                Text(deviceFilterTitle)
+                    .font(.system(size: 13, weight: filtered ? .medium : .regular))
+                    .foregroundStyle(filtered ? HTTheme.accent : HTTheme.ink)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(filtered ? HTTheme.accent : HTTheme.muted)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(filtered ? HTTheme.mint : HTTheme.paper, in: RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(filtered ? HTTheme.accent.opacity(0.45) : HTTheme.muted.opacity(0.45), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(l.text("来源设备：\(deviceFilterTitle)", "Source device: \(deviceFilterTitle)"))
+    }
+
+    @ViewBuilder private func deviceMenuItem(_ choice: HistoryDeviceFilter, _ title: String) -> some View {
+        Button {
             deviceFilter = choice
             choice.save()
         } label: {
-            Text(title)
-                .font(.system(size: 12, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected ? HTTheme.ink : HTTheme.muted)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(HTTheme.paper.opacity(selected ? 1 : 0), in: Capsule())
-                .contentShape(Capsule())
+            if effectiveDeviceFilter == choice {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder private var records: some View {

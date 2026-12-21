@@ -273,6 +273,32 @@ final class CloudClientTests: XCTestCase {
         XCTAssertEqual(try store.load()?.refreshToken, "r")
         XCTAssertEqual(jsonBody(StubProtocol.requests.last?.body)["code"] as? String, "123456")
     }
+
+    /// U-13 /v1/config limits decode optional vocabulary_limit for cloud dictionary display.
+    func testConfigDecodesVocabularyLimit() throws {
+        let withLimit = Data(#"""
+        {
+          "models": ["heytype-dictate"],
+          "profile": {"id": "standard", "title": "标准"},
+          "limits": {"max_audio_seconds": 300, "dictionary_capacity": 5000, "vocabulary_limit": 2000, "max_selected_text": 4000},
+          "features": {"history_sync": true, "dictionary_sync": true},
+          "consent_versions": {"privacy": "2026-12-16.1"}
+        }
+        """#.utf8)
+        let cfg = try CloudJSON.decoder().decode(CloudConfig.self, from: withLimit)
+        XCTAssertEqual(cfg.limits?.dictionaryCapacity, 5000)
+        XCTAssertEqual(cfg.limits?.vocabularyLimit, 2000)
+
+        let legacy = Data(#"""
+        {
+          "limits": {"max_audio_seconds": 300, "dictionary_capacity": 5000},
+          "features": {"history_sync": true, "dictionary_sync": true},
+          "consent_versions": {}
+        }
+        """#.utf8)
+        let legacyCfg = try CloudJSON.decoder().decode(CloudConfig.self, from: legacy)
+        XCTAssertNil(legacyCfg.limits?.vocabularyLimit)
+    }
 }
 
 final class Box<T>: @unchecked Sendable {

@@ -276,24 +276,13 @@ enum TermEditor {
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(capacity.isFull)
             }
-            let verbatimHint = DictionaryCapacity.verbatimHint(for: model.settings, language: l)
-            let capacityNotice = capacity.notice(l)
-            if verbatimHint != nil || capacityNotice != nil {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let verbatimHint {
-                        Text(verbatimHint)
-                    }
-                    if let capacityNotice {
-                        Text(capacityNotice).foregroundStyle(HTTheme.accent)
-                    }
-                }
-                .font(.system(size: 12)).foregroundStyle(HTTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
+            if let capacityNotice = capacity.notice(l) {
+                Text(capacityNotice)
+                    .font(.system(size: 12))
+                    .foregroundStyle(HTTheme.accent)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             toolbar
-            if model.cloud.hasSeveralDevices {
-                deviceFilterBar
-            }
             if matches.isEmpty {
                 ContentUnavailableView(
                     entries.isEmpty ? l.text("还没有词条", "No words yet") : l.text("没有匹配的词条", "No matches"),
@@ -384,11 +373,17 @@ enum TermEditor {
                 feedback = Feedback(message: l.text("无法保存词典文件。", "The dictionary file could not be saved."))
             }
         }
+        .onAppear {
+            if model.cloud.signedIn && model.cloud.vocabularyLimit == nil {
+                model.cloud.onRefresh()
+            }
+        }
     }
 
     private var capacity: DictionaryCapacity {
         let enabledCount = entries.filter(\.enabled).count
-        return DictionaryCapacity(count: enabledCount, totalCount: entries.count)
+        let limit = DictionaryCapacity.effectiveLimit(for: model.settings, cloudLimit: model.cloud.vocabularyLimit)
+        return DictionaryCapacity(count: enabledCount, totalCount: entries.count, providerLimit: limit)
     }
 
     private var toolbar: some View {
@@ -418,6 +413,9 @@ enum TermEditor {
             .padding(3)
             .background(HTTheme.rail, in: Capsule())
             Spacer(minLength: 0)
+            if model.cloud.hasSeveralDevices {
+                deviceFilterMenu
+            }
             BorderedEntry(prompt: l.text("搜索词条", "Search words"), text: $query, symbol: "magnifyingglass")
                 .frame(maxWidth: 180)
             Menu {
@@ -438,36 +436,63 @@ enum TermEditor {
         }
     }
 
-    private var deviceFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                devicePill(.all, l.text("全部设备", "All devices"))
-                devicePill(.local, l.text("本机", "This Mac"))
-                ForEach(model.cloud.activeDevices.filter { !model.cloud.isCurrentDevice($0) }) { device in
-                    if let uuid = UUID(uuidString: device.id) {
-                        devicePill(.device(uuid), device.name)
-                    }
-                }
-                devicePill(.shared, l.text("多台设备共有", "Shared by multiple devices"))
-            }
-            .padding(3)
-            .background(HTTheme.rail, in: Capsule())
+    private var deviceFilterTitle: String {
+        let raw: String = switch effectiveDeviceFilter {
+        case .all: l.text("全部设备", "All devices")
+        case .local: l.text("本机", "This Mac")
+        case .device(let id): model.cloud.deviceName(id, l)
+        case .shared: l.text("多台设备共有", "Shared")
         }
+        return raw.count > 16 ? String(raw.prefix(15)) + "…" : raw
     }
 
-    private func devicePill(_ item: DictionaryDeviceFilter, _ title: String) -> some View {
-        let selected = effectiveDeviceFilter == item
-        return Button { deviceFilter = item } label: {
-            Text(title)
-                .font(.system(size: 12, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected ? HTTheme.ink : HTTheme.muted)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(HTTheme.paper.opacity(selected ? 1 : 0), in: Capsule())
-                .contentShape(Capsule())
+    private var deviceFilterMenu: some View {
+        let filtered = effectiveDeviceFilter != .all
+        return Menu {
+            deviceMenuItem(.all, l.text("全部设备", "All devices"))
+            deviceMenuItem(.local, l.text("本机", "This Mac"))
+            ForEach(model.cloud.activeDevices.filter { !model.cloud.isCurrentDevice($0) }) { device in
+                if let uuid = UUID(uuidString: device.id) {
+                    deviceMenuItem(.device(uuid), device.name)
+                }
+            }
+            deviceMenuItem(.shared, l.text("多台设备共有", "Shared by multiple devices"))
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 12))
+                    .foregroundStyle(filtered ? HTTheme.accent : HTTheme.muted)
+                Text(deviceFilterTitle)
+                    .font(.system(size: 13, weight: filtered ? .medium : .regular))
+                    .foregroundStyle(filtered ? HTTheme.accent : HTTheme.ink)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(filtered ? HTTheme.accent : HTTheme.muted)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(filtered ? HTTheme.mint : HTTheme.paper, in: RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(filtered ? HTTheme.accent.opacity(0.45) : HTTheme.muted.opacity(0.45), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel(l.text("来源设备：\(deviceFilterTitle)", "Source device: \(deviceFilterTitle)"))
+    }
+
+    @ViewBuilder private func deviceMenuItem(_ item: DictionaryDeviceFilter, _ title: String) -> some View {
+        Button { deviceFilter = item } label: {
+            if effectiveDeviceFilter == item {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
     }
 
     private struct Feedback {
@@ -609,7 +634,11 @@ private struct TermCell: View {
     var body: some View {
         let capacity = DictionaryCapacity(
             count: model.dictionaryEntries.filter(\.enabled).count,
-            totalCount: model.dictionaryEntries.count
+            totalCount: model.dictionaryEntries.count,
+            providerLimit: DictionaryCapacity.effectiveLimit(
+                for: model.settings,
+                cloudLimit: model.cloud.vocabularyLimit
+            )
         )
         VStack(alignment: .leading, spacing: 16) {
             if let preview {

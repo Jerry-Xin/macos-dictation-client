@@ -4,6 +4,25 @@ public enum DictionaryVocabulary {
     public static let capacity = 5_000
     public static let transcribeLimit = 1_000
     public static let qwenHotwordLimit = 2_000
+    public static let defaultCloudLimit = 1_000
+
+    public static func providerLimit(_ provider: ProviderID) -> Int {
+        switch provider {
+        case .openAI: capacity
+        case .qwen: qwenHotwordLimit
+        case .google: transcribeLimit
+        }
+    }
+
+    public static func effectiveLimit(route: ServiceRoute, provider: ProviderID, cloudLimit: Int? = nil) -> Int {
+        switch route {
+        case .cloud:
+            if let cloudLimit, cloudLimit > 0 { return min(cloudLimit, capacity) }
+            return defaultCloudLimit
+        case .byok:
+            return providerLimit(provider)
+        }
+    }
 
     /// Existing over-capacity dictionaries stay intact until the user removes terms.
     public static func remainingSlots(count: Int) -> Int {

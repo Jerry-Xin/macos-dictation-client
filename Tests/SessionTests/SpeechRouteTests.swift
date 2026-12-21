@@ -43,15 +43,17 @@ final class SpeechRouteTests: XCTestCase {
             let input = Array(terms.prefix(n))
             for engine in GoogleDictationModel.allCases {
                 let route = SpeechRoute(provider: .google, mode: .dictate, googleModel: engine)
-                XCTAssertEqual(route.terms(input), Array(input.suffix(engine == .transcribe ? 1000 : 5000)))
+                XCTAssertEqual(route.terms(input), Array(input.suffix(1000)))
                 XCTAssertEqual(route.modelID, engine.modelID)
             }
         }
         for mode in DictationMode.allCases {
             let route = SpeechRoute(provider: .google, mode: mode, googleModel: .flash38)
             let flash = mode != .verbatim
-            XCTAssertEqual(route.terms(terms), Array(terms.suffix(flash ? 5000 : 1000)))
+            XCTAssertEqual(route.terms(terms), Array(terms.suffix(1000)))
             XCTAssertEqual(route.thinkingLevel, flash ? "low" : nil)
+            let qwen = SpeechRoute(provider: .qwen, mode: mode, googleModel: .flash38)
+            XCTAssertEqual(qwen.terms(terms), Array(terms.suffix(2000)))
             let oa = SpeechRoute(provider: .openAI, mode: mode, googleModel: .transcribe)
             XCTAssertEqual(oa.terms(terms), Array(terms.suffix(mode == .verbatim ? 998 : 5000)))
             if mode == .verbatim {
@@ -106,7 +108,9 @@ final class SpeechRouteTests: XCTestCase {
         let attempt = HistoryPipeline.attempt(request, provider: .google, text: "Hola", language: .english)
         XCTAssertEqual(attempt.models, ["gemini-3.6-flash"])
         XCTAssertEqual(attempt.thinkingLevel, "low")
-        XCTAssertEqual(attempt.vocabularySent, 1234)
+        XCTAssertEqual(attempt.vocabularySent, 1000)
+        XCTAssertEqual(attempt.vocabularyTotal, 1234)
+        XCTAssertEqual(attempt.vocabularyNote, "capacity")
         XCTAssertEqual(entry.original?.models, ["gemini-transcribe-1","gemini-3.5-flash-lite"])
     }
 
@@ -165,12 +169,12 @@ final class SpeechRouteTests: XCTestCase {
     }
 
     func testT05OverBudgetKeepsLatestTermsAndExplainsReduction() {
-        let input = (0..<5000).map { String(repeating: "长", count: 80) + "\($0)" }
+        let input = (0..<5000).map { String(repeating: "<", count: 80) + "\($0)" }
         for provider in ProviderID.allCases {
             let route = SpeechRoute(provider: provider, mode: .dictate, googleModel: .flash38)
             let selection = route.selection(input)
-            XCTAssertEqual(selection.reason, "budget")
-            XCTAssertTrue(selection.words.count < 5000)
+            XCTAssertEqual(selection.reason, provider == .google ? "capacity" : "budget")
+            XCTAssertTrue(selection.words.count <= DictionaryVocabulary.providerLimit(provider))
             XCTAssertEqual(selection.words, Array(input.suffix(selection.words.count)))
             XCTAssertEqual(selection.words.last, input.last)
         }

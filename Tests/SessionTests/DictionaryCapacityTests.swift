@@ -143,42 +143,59 @@ final class DictionaryCapacityTests: XCTestCase {
 
         let snapshot = settings.vocabulary
         let lastThousand = Array(snapshot.suffix(1_000))
+        let lastTwoThousand = Array(snapshot.suffix(2_000))
         XCTAssertEqual(lastThousand.first, "Sample4000")
         XCTAssertEqual(Array(lastThousand.suffix(3)), ["Panel", "WINDOW", "Swift"])
         for choice in GoogleDictationModel.allCases {
             let route = SpeechRoute(provider: .google, mode: .dictate, googleModel: choice)
             let verbatim = SpeechRoute(provider: .google, mode: .verbatim, googleModel: choice)
-            XCTAssertEqual(route.terms(snapshot), choice == .transcribe ? lastThousand : snapshot)
+            XCTAssertEqual(route.terms(snapshot), lastThousand)
             XCTAssertEqual(verbatim.terms(snapshot), lastThousand)
         }
+        XCTAssertEqual(SpeechRoute(provider: .qwen, mode: .dictate, googleModel: .hydrogen4).terms(snapshot), lastTwoThousand)
+        XCTAssertEqual(SpeechRoute(provider: .openAI, mode: .dictate, googleModel: .hydrogen4).terms(snapshot), snapshot)
         XCTAssertEqual(settings.vocabulary, snapshot)
     }
 
-    func testVerbatimHintReflectsActiveServiceRouteAndProvider() {
+    func testProviderFollowingEffectiveLimitsAndOverLimitNotices() {
         var settings = DictationSettings()
 
-        // Default HeyType Cloud: 2,000 terms without naming an underlying provider.
+        // HeyType Cloud falls back to 1,000 when /v1/config has not been fetched, and uses server limit when present.
         settings.serviceRoute = .cloud
-        settings.provider = .google
-        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .chinese),
-                       "逐字转写最多参考最近添加的 2,000 个词条。")
-        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .english),
-                       "Verbatim transcription uses up to the 2,000 most recently added terms.")
+        settings.provider = .openAI
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 1_000)
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 2_000), 2_000)
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 5_000), 5_000)
 
-        // Own API Key - Google: 1,000 terms.
+        // Own API Key follows active provider: Google 1,000, Qwen 2,000, OpenAI 5,000.
         settings.serviceRoute = .byok
         settings.provider = .google
-        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .chinese),
-                       "Google 逐字转写最多参考最近添加的 1,000 个词条。")
-
-        // Own API Key - Qwen: 2,000 terms.
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 2_000), 1_000)
         settings.provider = .qwen
-        XCTAssertEqual(DictionaryCapacity.verbatimHint(for: settings, language: .chinese),
-                       "Qwen 逐字转写最多参考最近添加的 2,000 个词条。")
-
-        // Own API Key - OpenAI: hidden.
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 2_000)
         settings.provider = .openAI
-        XCTAssertNil(DictionaryCapacity.verbatimHint(for: settings, language: .chinese))
-        XCTAssertNil(DictionaryCapacity.verbatimHint(for: settings, language: .english))
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 5_000)
+
+        // Counter and over-limit reminder vary with N.
+        let withinQwen = DictionaryCapacity(count: 34, totalCount: 34, providerLimit: 2_000)
+        XCTAssertEqual(withinQwen.counter, "34 / 2,000")
+        XCTAssertNil(withinQwen.notice(.chinese))
+        XCTAssertFalse(withinQwen.isFull)
+
+        let overGoogle = DictionaryCapacity(count: 1_205, totalCount: 1_205, providerLimit: 1_000)
+        XCTAssertEqual(overGoogle.counter, "1,205 / 1,000")
+        XCTAssertFalse(overGoogle.isFull)
+        XCTAssertEqual(
+            overGoogle.notice(.chinese),
+            "当前词条总数（1,205）已超过当前服务支持的最大值（1,000），只使用最近添加的 1,000 个词条。"
+        )
+        XCTAssertTrue(overGoogle.notice(.english)?.contains("1,000 most recently added terms") == true)
+
+        let overQwen = DictionaryCapacity(count: 2_300, totalCount: 2_300, providerLimit: 2_000)
+        XCTAssertEqual(overQwen.counter, "2,300 / 2,000")
+        XCTAssertEqual(
+            overQwen.notice(.chinese),
+            "当前词条总数（2,300）已超过当前服务支持的最大值（2,000），只使用最近添加的 2,000 个词条。"
+        )
     }
 }
