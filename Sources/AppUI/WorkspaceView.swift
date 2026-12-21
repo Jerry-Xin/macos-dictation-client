@@ -369,7 +369,7 @@ struct HomeAction {
             if model.cloud.upgradeRequired {
                 return (.version, DictationError.upgradeRequired.description(in: l))
             }
-        } else if !model.configuredProviders.contains(model.settings.provider) {
+        } else if model.settings.serviceRoute == .byok, !model.configuredProviders.contains(model.settings.provider) {
             return (.connection, l.text("配置 \(model.settings.provider.title) API Key 开始听写", "Add your \(model.settings.provider.title) API key to begin"))
         }
         if !model.microphoneAllowed { return (.audio, l.text("允许麦克风访问以开始听写", "Allow microphone access to dictate")) }

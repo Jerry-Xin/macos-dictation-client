@@ -5,7 +5,11 @@ import SwiftUI
 
 public enum HistoryPresentation {
     public static func serviceTitle(for attempt: HistoryAttempt?, fallback: ProviderID, language l: InterfaceLanguage) -> String {
-        attempt?.route == .cloud ? l.text("HeyType 云端", "HeyType Cloud") : (attempt?.provider ?? fallback).title
+        switch attempt?.route {
+        case .cloud: l.text("HeyType 云端", "HeyType Cloud")
+        case .offline: l.text("Apple 本机离线", "Apple On-Device")
+        case .byok, nil: (attempt?.provider ?? fallback).title
+        }
     }
 
     public static func displayedModels(for attempt: HistoryAttempt) -> [String] {
@@ -266,15 +270,25 @@ struct RetryView: View {
         _provider = State(initialValue: entry.provider)
         let defaultCloud = model.cloud.signedIn && model.onRetryHistoryCloud != nil
             && (model.settings.serviceRoute == .cloud || entry.original?.route == .cloud)
-        _routeChoice = State(initialValue: defaultCloud ? .cloud : .byok)
+        let defaultOffline = !defaultCloud && model.onRetryHistoryOffline != nil
+            && (model.settings.serviceRoute == .offline || entry.original?.route == .offline)
+        _routeChoice = State(initialValue: defaultCloud ? .cloud : (defaultOffline ? .offline : .byok))
     }
 
     private var canOfferCloud: Bool {
         model.cloud.signedIn && model.onRetryHistoryCloud != nil
     }
 
+    private var canOfferOffline: Bool {
+        model.onRetryHistoryOffline != nil
+    }
+
     private var usingCloud: Bool {
         canOfferCloud && routeChoice == .cloud
+    }
+
+    private var usingOffline: Bool {
+        canOfferOffline && routeChoice == .offline
     }
 
     private var requestSummary: some View {
@@ -285,6 +299,10 @@ struct RetryView: View {
                 Text([chosen.title(in: l), l.text("HeyType 云端", "HeyType Cloud")].joined(separator: " · "))
                 Text(l.text("预计参考本机或云端词典（共 \(settings.vocabulary.count) 条启用词条）",
                             "Uses your dictionary (\(settings.vocabulary.count) active terms)"))
+            } else if usingOffline {
+                Text([chosen.title(in: l), l.text("Apple 本机离线", "Apple On-Device")].joined(separator: " · "))
+                Text(l.text("完全在设备本地识别，不连接网络、不消耗额度（参考最近 \(min(settings.vocabulary.count, DictionaryVocabulary.appleOfflineInjectedLimit)) 条词典热词）",
+                            "Processed locally on this Mac with zero network or quota usage"))
             } else {
                 let route = SpeechRoute(provider: provider, mode: chosen, googleModel: settings.googleModel,
                                         googleAskModel: settings.googleAskModel,
@@ -309,17 +327,25 @@ struct RetryView: View {
     var body: some View {
         let isRemote = entry.isRemote(localDevice: model.cloud.localDevice)
         let needsContext = entry.requiresSelection || entry.mode == .rewrite
-        let available = !isRemote && (usingCloud ? !model.cloud.upgradeRequired : model.configuredProviders.contains(provider))
+        let chosenMode: DictationMode = verbatim ? .verbatim : entry.mode
+        let offlineModeOK = chosenMode == .dictate || chosenMode == .verbatim
+        let available = !isRemote && (usingCloud ? !model.cloud.upgradeRequired
+                                      : (usingOffline ? offlineModeOK : model.configuredProviders.contains(provider)))
         VStack(alignment: .leading, spacing: 16) {
             Text(l.text("重新识别录音", "Retry recording")).font(.title2.bold())
-            if canOfferCloud {
+            if canOfferCloud || canOfferOffline {
                 Picker(l.text("服务方式", "Service"), selection: $routeChoice) {
-                    Text(l.text("HeyType 云端", "HeyType Cloud")).tag(ServiceRoute.cloud)
+                    if canOfferCloud {
+                        Text(l.text("HeyType 云端", "HeyType Cloud")).tag(ServiceRoute.cloud)
+                    }
                     Text(l.text("自己的 API Key", "Own API Key")).tag(ServiceRoute.byok)
+                    if canOfferOffline {
+                        Text(l.text("本机离线", "On-Device")).tag(ServiceRoute.offline)
+                    }
                 }
                 .pickerStyle(.segmented)
             }
-            if !usingCloud {
+            if !usingCloud && !usingOffline {
                 Picker(l.text("模型服务", "Provider"), selection: $provider) {
                     ForEach(ProviderID.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented)
@@ -331,12 +357,18 @@ struct RetryView: View {
                 Toggle(l.text("改用逐字转写", "Use verbatim mode"), isOn: $verbatim)
             }
             requestSummary
-            if !usingCloud && !model.configuredProviders.contains(provider) {
+            if usingOffline && !offlineModeOK {
+                Text(DictationError.offlineUnsupportedMode.description(in: l)).foregroundStyle(.orange)
+            } else if !usingCloud && !usingOffline && !model.configuredProviders.contains(provider) {
                 Text(l.text("请先配置 \(provider.title) 的 API Key。", "Configure a \(provider.title) key first.")).foregroundStyle(.orange)
             }
-            let targetName = usingCloud ? l.text("HeyType 云端", "HeyType Cloud") : provider.title
-            Text(l.text("检测到人声后才会发送到 \(targetName)，可能消耗额度或产生费用。保留原稿，不会粘贴到输入框。",
-                        "Only audio with detected speech goes to \(targetName). Quota or API fees may apply. Keeps the original and never pastes."))
+            let targetName = usingCloud ? l.text("HeyType 云端", "HeyType Cloud")
+                : (usingOffline ? l.text("Apple 本机离线识别", "Apple On-Device Speech") : provider.title)
+            Text(usingOffline
+                 ? l.text("录音仅在本机通过 Apple 系统离线模型识别，不上传任何服务器。保留原稿，不会粘贴到输入框。",
+                          "Audio is processed locally on this Mac and never uploaded. Keeps the original and never pastes.")
+                 : l.text("检测到人声后才会发送到 \(targetName)，可能消耗额度或产生费用。保留原稿，不会粘贴到输入框。",
+                          "Only audio with detected speech goes to \(targetName). Quota or API fees may apply. Keeps the original and never pastes."))
                 .foregroundStyle(HTTheme.muted).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
@@ -345,6 +377,8 @@ struct RetryView: View {
                     let chosen: DictationMode = verbatim ? .verbatim : entry.mode
                     if usingCloud {
                         model.onRetryHistoryCloud?(entry.id, chosen)
+                    } else if usingOffline {
+                        model.onRetryHistoryOffline?(entry.id, chosen)
                     } else {
                         model.onRetryHistory(entry.id, provider, chosen)
                     }

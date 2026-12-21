@@ -195,6 +195,8 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
     case cloudQuotaExceeded(resetsAt: Date?)
     case cloudUnavailable(period: CloudPausePeriod, resumesAt: Date?)
     case consentRequired(kind: String)
+    case offlineUnavailable(locale: String)
+    case offlineUnsupportedMode
 
     public var errorDescription: String? { description(in: .chinese) }
 
@@ -243,6 +245,12 @@ public enum DictationError: Error, Equatable, LocalizedError, Sendable {
             CloudDate.pause(period, resumesAt, language)
         case .consentRequired:
             language.text("请先阅读并同意 HeyType 的说明后再试。", "Review and accept the HeyType notice, then try again.")
+        case .offlineUnavailable(let locale):
+            language.text("此设备尚未准备好「\(locale)」离线语音包，请在系统设置中下载该语言的听写资源或联网使用。",
+                          "The offline speech model for \(locale) is not ready on this device. Download it in Settings or connect to the internet.")
+        case .offlineUnsupportedMode:
+            language.text("本机离线模式当前支持智能听写与逐字转写；该模式请联网后使用。",
+                          "Offline mode supports Dictate and Verbatim on this system. Connect to the internet for this mode.")
         }
     }
 }
@@ -260,11 +268,12 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var canRetry: Bool
     public var canReplace: Bool
     public var needsAccessibility: Bool
+    public var isOffline = false
 
     public init(
         phase: SessionPhase = .idle, message: String = "就绪", result: String? = nil,
         sourceText: String? = nil, canRetry: Bool = false, canReplace: Bool = false,
-        needsAccessibility: Bool = false
+        needsAccessibility: Bool = false, isOffline: Bool = false
     ) {
         self.phase = phase
         self.message = message
@@ -273,5 +282,6 @@ public struct SessionSnapshot: Equatable, Sendable {
         self.canRetry = canRetry
         self.canReplace = canReplace
         self.needsAccessibility = needsAccessibility
+        self.isOffline = isOffline
     }
 }

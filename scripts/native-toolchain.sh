@@ -64,5 +64,5 @@ PYTHON
                 -Xcc -ivfsoverlay -Xcc "$toolchain_support/sdk-overlay.json")
 fi
 
-targets=(DictationContracts AudioCapture MacIntegration GoogleProvider OpenAIProvider QwenProvider
+targets=(DictationContracts AudioCapture MacIntegration GoogleProvider OpenAIProvider QwenProvider AppleProvider
          SessionCore HeyTypeCloud LocalData AppUI DictationApp)

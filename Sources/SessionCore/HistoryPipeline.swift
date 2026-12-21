@@ -115,6 +115,12 @@ public enum HistoryPipeline {
         attempt.vocabularyTotal = request.vocabulary.count
         if attempt.models.isEmpty {
             attempt.vocabularySent = 0
+        } else if route == .offline {
+            let validCount = request.vocabulary.compactMap(DictionaryVocabulary.term).count
+            let cap = DictionaryVocabulary.appleOfflineInjectedLimit
+            attempt.vocabularySent = min(validCount, cap)
+            attempt.vocabularyNote = validCount > cap ? "capacity" : nil
+            attempt.thinkingLevel = nil
         } else {
             let selection = speechRoute.selection(request.vocabulary)
             attempt.vocabularySent = selection.words.count

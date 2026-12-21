@@ -4,8 +4,9 @@ import Foundation
 
 /// Which model service handles requests on this device.
 /// `byok` keeps using `DictationSettings.provider` and the user's own API key.
+/// `offline` runs locally on the device using Apple's built-in speech recognition.
 public enum ServiceRoute: String, Codable, CaseIterable, Sendable {
-    case byok, cloud
+    case byok, cloud, offline
 }
 
 /// The period a site-wide HeyType Cloud limit applies to (`details.period`).
