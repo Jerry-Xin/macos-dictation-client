@@ -137,6 +137,26 @@ private func sharedAffixCharacters(_ lhs: String, _ rhs: String) -> Int {
     return head + tail
 }
 
+/// Counts shared unchanged characters even when edits touch both the start (e.g. prepending `@mention`)
+/// and the end (e.g. appending a sentence) of a dictated draft.
+private func sharedDraftCharacters(_ lhs: String, _ rhs: String) -> Int {
+    let affix = sharedAffixCharacters(lhs, rhs)
+    if affix >= 10 { return affix }
+    let old = Array(lhs), new = Array(rhs)
+    guard max(old.count, new.count) <= 8_000 else { return affix }
+    let start = zip(old, new).prefix { $0 == $1 }.count
+    let tail = zip(old.dropFirst(start).reversed(), new.dropFirst(start).reversed()).prefix { $0 == $1 }.count
+    let oldMid = Array(old[start..<(old.count - tail)])
+    let newMid = Array(new[start..<(new.count - tail)])
+    guard max(oldMid.count, newMid.count) <= 2_500 else { return affix }
+    let diff = newMid.difference(from: oldMid)
+    var removed = 0
+    for change in diff {
+        if case .remove = change { removed += 1 }
+    }
+    return start + tail + max(0, oldMid.count - removed)
+}
+
 /// IDs follow recording order even when the user inserts at the beginning
 /// of an earlier segment. The combined span keeps text in editor order.
 struct ObservedDictation {
@@ -243,8 +263,10 @@ struct CorrectionDraftState {
         let previous = correctionText(latest.text)
         let candidate = correctionText(current)
         if candidate == previous || candidate.lowercased() == previous.lowercased() { return true }
-        guard CorrectionEdit(original: latest.text, edited: current) != nil else { return false }
-        let shared = sharedAffixCharacters(previous, candidate)
+        guard !CorrectionEdit.containsLikelyCredential(latest.text),
+              !CorrectionEdit.containsLikelyCredential(current) else { return false }
+        let shared = sharedDraftCharacters(previous, candidate)
+        guard CorrectionEdit(original: latest.text, edited: current) != nil || shared >= 10 else { return false }
         if rebuiltEditor {
             return shared >= 10
         }

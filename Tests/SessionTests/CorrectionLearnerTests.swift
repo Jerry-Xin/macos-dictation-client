@@ -256,4 +256,85 @@ extension CorrectionLearnerTests {
         XCTAssertEqual(CorrectionRequestFailure.http(503, .providerUnavailable(status: 503), retryAfter: "private").diagnostic, "http_503_provider")
         XCTAssertNil(CorrectionRequestFailure(URLError(.cancelled)).retryDelay)
     }
+
+    func testLongDictationWithMentionAddedSentenceAndWordingEditsStillExtractsBoundedHunks() throws {
+        let intro = "今天早上我们开会详细梳理了一下下周客户端与服务端联调的整体排期计划，大家需要先把基础监控和告警策略全部配置到位，" +
+            String(repeating: "中间保持不变的常规讨论背景说明内容，确保各项检查清单逐条落实到位。", count: 10)
+        let outro = String(repeating: "后续我们还会继续跟进线上灰度期间的各项稳定性指标与延迟表现。", count: 8) +
+            "最后请大家在周五下班前按时提交本周项目周报。"
+        let original = intro + "另外请大家帮我看一下 minilab-oss 仓库的权限和 heytype api 模块配置。" + outro
+        let edited = "@Polly " + intro + "另外请大家帮我核对一下 mininglamp-oss 仓库的权限和 heytype_api 模块配置。" +
+            outro + "顺便下午三点拉个会同步一下最新进展。"
+        XCTAssertGreaterThan(original.count, 650)
+        XCTAssertGreaterThan(edited.count, 680)
+
+        let windows = CorrectionEdit.windows(original: original, edited: edited)
+        XCTAssertEqual(windows.count, 1)
+        let edit = try XCTUnwrap(windows.first)
+        XCTAssertLessThanOrEqual(edit.original.count, 512)
+        XCTAssertLessThanOrEqual(edit.edited.count, 512)
+        XCTAssertFalse(edit.edited.contains("@Polly"))
+        XCTAssertFalse(edit.edited.contains("顺便下午三点拉个会"))
+        XCTAssertTrue(edit.original.contains("minilab-oss"))
+        XCTAssertTrue(edit.edited.contains("mininglamp-oss"))
+        XCTAssertEqual(try edit.validatedTerm(from: #"{"old":"minilab-oss","new":"mininglamp-oss"}"#), "mininglamp-oss")
+        XCTAssertEqual(try edit.validatedTerm(from: #"{"old":"heytype api","new":"heytype_api"}"#), "heytype_api")
+    }
+
+    func testMentionNameCorrectionTechnicalIdentifiersMultiOccurrenceAndNoiseFiltering() throws {
+        // Direct @mention name correction ("Polly" -> "@Pauly") works whether model omits or keeps leading "@".
+        let mentionEdit = try XCTUnwrap(CorrectionEdit(original: "呃，Polly 看一下这个需求。", edited: "@Pauly 看一下这个需求。"))
+        XCTAssertEqual(try mentionEdit.validatedTerm(from: #"{"old":"Polly","new":"Pauly"}"#), "Pauly")
+        XCTAssertEqual(try mentionEdit.validatedTerm(from: #"{"old":"Polly","new":"@Pauly"}"#), "Pauly")
+
+        // CJK prefix directly before @mention ("请@Pauly") also passes whole-word check, whereas email domain/local-part is rejected.
+        let cjkMention = try XCTUnwrap(CorrectionEdit(original: "请@Polly 确认一下。", edited: "请@Pauly 确认一下。"))
+        XCTAssertEqual(try cjkMention.validatedTerm(from: #"{"old":"@Polly","new":"@Pauly"}"#), "Pauly")
+        let emailEdit = try XCTUnwrap(CorrectionEdit(original: "发给 tom@gamil.com 邮箱", edited: "发给 tom@gmail.com 邮箱"))
+        XCTAssertNil(try emailEdit.validatedTerm(from: #"{"old":"gamil","new":"gmail"}"#))
+
+        // Multi-occurrence containsWhole succeeds when an earlier substring is glued inside another identifier.
+        let multiMatch = try XCTUnwrap(CorrectionEdit(original: "see OctoService and Octa", edited: "see OctoService and Octo"))
+        XCTAssertEqual(try multiMatch.validatedTerm(from: #"{"old":"Octa","new":"Octo"}"#), "Octo")
+
+        // Pure standalone @mention addition or pure appended sentence skips cloud learning completely.
+        XCTAssertNil(CorrectionEdit(original: "今天把发布计划同步一下。", edited: "@Polly 今天把发布计划同步一下。"))
+        XCTAssertNil(CorrectionEdit(original: "今天把发布计划同步一下。", edited: "今天把发布计划同步一下。顺便下午三点拉个会同步一下。"))
+    }
+
+    func testMultiWindowFallbackFindsTermInSecondWindowWhenScatteredEditsOverflowSingleWindow() async throws {
+        struct SecondWindowDetector: CorrectionProvider {
+            let id: ProviderID = .google
+            func identify(_ edit: CorrectionEdit, model: String, apiKey: String, timeoutSeconds: Int) async throws -> String? {
+                if edit.edited.contains("mininglamp-oss") {
+                    return try edit.validatedTerm(from: #"{"old":"minilab-oss","new":"mininglamp-oss"}"#)
+                }
+                return try edit.validatedTerm(from: #"{"old":"","new":""}"#)
+            }
+        }
+        var origParts: [String] = []
+        var editParts: [String] = []
+        for idx in 1...14 {
+            let pad = "第\(idx)段保持完全不变的上下文说明文字用于分隔不同位置的编辑内容。"
+            origParts.append(pad + "这里先临时看一下初步方案细节和执行排期安排说明。")
+            editParts.append(pad + "这里先仔细核对一下最终落地实施方案细节和详细排期说明。")
+        }
+        origParts.append("最后一段固定背景说明文字保持不变。请检查 minilab-oss 仓库配置。")
+        editParts.append("最后一段固定背景说明文字保持不变。请检查 mininglamp-oss 仓库配置。")
+        let original = origParts.joined()
+        let edited = editParts.joined()
+        let windows = CorrectionEdit.windows(original: original, edited: edited)
+        XCTAssertEqual(windows.count, 2)
+        for w in windows {
+            XCTAssertLessThanOrEqual(w.original.count, 512)
+            XCTAssertLessThanOrEqual(w.edited.count, 512)
+        }
+        var settings = CorrectionSettings()
+        settings.engine = .google
+        let result = await CorrectionLearner(providers: [SecondWindowDetector()]).identify(
+            original: original, edited: edited, settings: settings
+        ) { _ in "test-key" }
+        XCTAssertEqual(result.route, .model)
+        XCTAssertEqual(result.term, "mininglamp-oss")
+    }
 }

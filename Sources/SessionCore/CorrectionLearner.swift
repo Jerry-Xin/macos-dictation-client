@@ -45,22 +45,40 @@ public struct CorrectionLearner: Sendable {
         let key: String
         let label: String
         if let cloud {
-            guard let edit = CorrectionEdit(original: original, edited: edited) else { return local(.boundedLocal) }
+            let edits = CorrectionEdit.windows(original: original, edited: edited)
+            guard !edits.isEmpty else { return local(.boundedLocal) }
             guard let token = try? await cloud.token(), !token.isEmpty else { return local(.missingKey) }
-            return await request(edit, provider: cloud.provider, key: token, label: "heytype", settings: settings,
-                                 anchor: anchor, local: local)
+            return await requestAll(edits, provider: cloud.provider, key: token, label: "heytype", settings: settings,
+                                    anchor: anchor, local: local)
         }
         guard settings.isValid, let found = providers.first(where: { $0.id == id }) else {
             return local(.invalidModel)
         }
         provider = found
         label = id.rawValue
-        guard let edit = CorrectionEdit(original: original, edited: edited) else { return local(.boundedLocal) }
+        let edits = CorrectionEdit.windows(original: original, edited: edited)
+        guard !edits.isEmpty else { return local(.boundedLocal) }
         guard let saved = try? await loadKey(id), !saved.isEmpty, !saved.contains(where: { $0.isWhitespace }) else {
             return local(.missingKey)
         }
         key = saved
-        return await request(edit, provider: provider, key: key, label: label, settings: settings, anchor: anchor, local: local)
+        return await requestAll(edits, provider: provider, key: key, label: label, settings: settings, anchor: anchor, local: local)
+    }
+
+    private func requestAll(
+        _ edits: [CorrectionEdit], provider: any CorrectionProvider, key: String, label: String,
+        settings: CorrectionSettings, anchor: UUID, local: (Route) -> Result
+    ) async -> Result {
+        var lastOutcome = Result(term: nil, route: .model)
+        for edit in edits {
+            let outcome = await request(edit, provider: provider, key: key, label: label,
+                                        settings: settings, anchor: anchor, local: local)
+            if outcome.route != .model || outcome.term != nil {
+                return outcome
+            }
+            lastOutcome = outcome
+        }
+        return lastOutcome
     }
 
     private func request(

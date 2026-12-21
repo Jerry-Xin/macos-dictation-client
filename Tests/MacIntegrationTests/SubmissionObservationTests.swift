@@ -379,4 +379,39 @@ extension SubmissionObservationTests {
         state.observe("Cloud", at: 1)
         XCTAssertEqual(state.snapshotAgeMS(at: 1.125), 125)
     }
+
+    @MainActor func testLongDraftResumesAcrossMentionPopupAndAppendedSentence() throws {
+        let initial = "今天早上我们开会讨论了整体发布计划，" +
+            String(repeating: "中间保持不变的详细技术方案与排期说明内容。", count: 28) +
+            "另外请确认一下 minilab-oss 仓库权限。"
+        XCTAssertGreaterThan(initial.count, 580)
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: initial, into: "", at: 0))
+        let group = ObservedDictation(insertion: span, id: UUID())
+        let f = try SubmissionFixture(group: group)
+        let observer = f.make(seconds: 60)
+        observer.sample(at: 0.2)
+
+        // Simulate @mention autocomplete popup taking temporary focus and rebuilding the rich-text DOM node
+        // when "@Polly " is inserted at index 0, even before any term substitution happens.
+        let withMentionOnly = "@Polly " + initial
+        XCTAssertTrue(observer.acceptsRebuiltDraft(withMentionOnly))
+        f.read = CorrectionEditorRead(failure: .temporaryFocus)
+        observer.sample(at: 1.0)
+        f.set(withMentionOnly)
+        observer.sample(at: 1.5)
+        XCTAssertEqual(f.ended, 0)
+
+        // Now also edit the term in the middle and append a sentence at the end after another focus pause.
+        let finalDraft = withMentionOnly.replacingOccurrences(of: "minilab-oss", with: "mininglamp-oss") + "顺便下午三点拉个会。"
+        XCTAssertTrue(observer.acceptsRebuiltDraft(finalDraft))
+        f.read = CorrectionEditorRead(failure: .temporaryFocus)
+        observer.sample(at: 2.0)
+        f.set(finalDraft)
+        observer.sample(at: 2.5)
+        XCTAssertEqual(f.ended, 0)
+
+        observer.handle(.enter, at: 3.0)
+        f.clear(observer, at: 3.1)
+        XCTAssertEqual(f.results, [.init(original: initial, submitted: finalDraft, ids: group.anchorIDs, action: "enter")])
+    }
 }
