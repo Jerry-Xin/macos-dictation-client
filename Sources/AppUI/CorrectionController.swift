@@ -134,7 +134,7 @@ extension HistoryEntry {
             let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             let l = model.settings.interfaceLanguage
             let usedModel = result.route == .model || result.route == .requestFailed
-            let modelLabel = activeCloud != nil ? CloudSpeechProvider.learnModel : settings.model
+            let modelLabel: String? = activeCloud != nil ? nil : settings.model
             var status = result.route.rawValue
             let terms = result.terms.compactMap(DictionaryVocabulary.term)
             if !terms.isEmpty {

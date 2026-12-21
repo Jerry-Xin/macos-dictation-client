@@ -876,6 +876,28 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         XCTAssertFalse(FileManager.default.fileExists(atPath: syncRoot.appendingPathComponent("user-B").path))
         XCTAssertTrue(model.historyIndex.contains { $0.id == localEntry.id })
     }
+
+    func testCloudHistoryHidesUnderlyingProviderAndModelsWhileBYOKPreservesThem() {
+        var cloudAttempt = HistoryAttempt(provider: .qwen, mode: .dictate, models: ["qwen3.8-omni-flash"], text: "你好")
+        cloudAttempt.route = .cloud
+        XCTAssertEqual(HistoryPresentation.serviceTitle(for: cloudAttempt, fallback: .qwen, language: .chinese), "HeyType 云端")
+        XCTAssertEqual(HistoryPresentation.serviceTitle(for: cloudAttempt, fallback: .qwen, language: .english), "HeyType Cloud")
+        XCTAssertTrue(HistoryPresentation.displayedModels(for: cloudAttempt).isEmpty)
+        XCTAssertEqual(HistoryPresentation.attemptDescription(index: 0, attempt: cloudAttempt, language: .chinese), "首次 · HeyType 云端 · 智能听写")
+
+        var cloudSub = HistorySubmission(entryIDs: [UUID()], text: "你好", action: "enter")
+        cloudSub.correctionModel = CloudSpeechProvider.learnModel
+        XCTAssertNil(HistoryPresentation.displayedCorrectionModel(cloudSub))
+
+        let byokAttempt = HistoryAttempt(provider: .qwen, mode: .dictate, models: ["qwen3.8-omni-flash"], text: "你好")
+        XCTAssertEqual(HistoryPresentation.serviceTitle(for: byokAttempt, fallback: .qwen, language: .chinese), "Qwen")
+        XCTAssertEqual(HistoryPresentation.displayedModels(for: byokAttempt), ["qwen3.8-omni-flash"])
+        XCTAssertEqual(HistoryPresentation.attemptDescription(index: 1, attempt: byokAttempt, language: .chinese), "重试 1 · Qwen · 智能听写 · qwen3.8-omni-flash")
+
+        var byokSub = HistorySubmission(entryIDs: [UUID()], text: "你好", action: "enter")
+        byokSub.correctionModel = "qwen3.8-flash"
+        XCTAssertEqual(HistoryPresentation.displayedCorrectionModel(byokSub), "qwen3.8-flash")
+    }
 }
 
 private struct StubCloudSpeech: SpeechProvider {

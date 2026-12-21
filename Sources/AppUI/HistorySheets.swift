@@ -1,8 +1,29 @@
 import AppKit
 import DictationContracts
+import HeyTypeCloud
 import SwiftUI
 
-enum HistoryPresentation {
+public enum HistoryPresentation {
+    public static func serviceTitle(for attempt: HistoryAttempt?, fallback: ProviderID, language l: InterfaceLanguage) -> String {
+        attempt?.route == .cloud ? l.text("HeyType 云端", "HeyType Cloud") : (attempt?.provider ?? fallback).title
+    }
+
+    public static func displayedModels(for attempt: HistoryAttempt) -> [String] {
+        attempt.route == .cloud ? [] : attempt.models
+    }
+
+    public static func attemptDescription(index: Int, attempt: HistoryAttempt, language l: InterfaceLanguage) -> String {
+        let label = index == 0 ? l.text("首次", "First") : l.text("重试 \(index)", "Retry \(index)")
+        let service = serviceTitle(for: attempt, fallback: attempt.provider, language: l)
+        return ([label, service, attempt.mode.title(in: l)] + displayedModels(for: attempt)).joined(separator: " · ")
+    }
+
+    public static func displayedCorrectionModel(_ submission: HistorySubmission?) -> String? {
+        guard let model = submission?.correctionModel, !model.isEmpty, model != CloudSpeechProvider.learnModel else {
+            return nil
+        }
+        return model
+    }
     static func difference(_ original: String, _ final: String) -> String? {
         guard original != final else { return nil }
         let left = Array(original), right = Array(final)
@@ -90,8 +111,7 @@ struct HistoryDetails: View {
                             Divider()
                             Text(l.text("识别与重试记录", "Recognition attempts")).font(.headline)
                             ForEach(Array(e.attempts.enumerated()), id: \.element.id) { index, attempt in
-                                let label = index == 0 ? l.text("首次", "First") : l.text("重试 \(index)", "Retry \(index)")
-                                let description = ([label, attempt.provider.title, attempt.mode.title(in: l)] + attempt.models).joined(separator: " · ")
+                                let description = HistoryPresentation.attemptDescription(index: index, attempt: attempt, language: l)
                                 block(description, attemptText(attempt), copy: !attempt.text.isEmpty)
                                 termCount(attempt)
                             }
@@ -131,7 +151,9 @@ struct HistoryDetails: View {
             } else if let route = value.learning {
                 field(l.text("词典学习", "Learning"), learningTitle(route))
             }
-            if let model = value.correctionModel { field(l.text("纠错模型", "Correction model"), model) }
+            if let model = HistoryPresentation.displayedCorrectionModel(value) {
+                field(l.text("纠错模型", "Correction model"), model)
+            }
             if !entry.isRemote(localDevice: model.cloud.localDevice),
                entry.correctionPair(combined: combinedOriginal) != nil,
                model.settings.learnDictionaryCorrections, model.settings.saveFinalText,
@@ -190,16 +212,13 @@ struct HistoryDetails: View {
         }
         if let app = e.appName { field(l.text("应用", "Application"), app) }
         field(l.text("听写模式", "Mode"), (result?.mode ?? e.mode).title(in: l))
-        let providerLabel = (result?.provider ?? e.provider).title
-        let serviceLabel = result?.route == .cloud
-            ? l.text("HeyType 云端（\(providerLabel)）", "HeyType Cloud (\(providerLabel))")
-            : providerLabel
-        field(l.text("模型服务", "Provider"), serviceLabel)
+        field(l.text("模型服务", "Provider"), HistoryPresentation.serviceTitle(for: result, fallback: e.provider, language: l))
         if let result {
             field(l.text("输入语言", "Input language"), result.language ?? l.text("自动识别", "Automatic"))
             if let target = result.target { field(l.text("翻译目标", "Translate to"), target) }
             if e.attempts.count == 1 { termCount(result) }
-            if !result.models.isEmpty { field(l.text("听写模型", "Models"), result.models.joined(separator: " → ")) }
+            let models = HistoryPresentation.displayedModels(for: result)
+            if !models.isEmpty { field(l.text("听写模型", "Models"), models.joined(separator: " → ")) }
         }
         if let delivery = e.delivery {
             let status: String = switch delivery {
@@ -368,7 +387,8 @@ struct HistoryExportView: View {
                             if $0 { selected.insert(item.id) } else { selected.remove(item.id) }
                         })) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(item.mode.title(in: l) + " · " + item.provider.title + " · " + item.date.formatted()).font(.caption).foregroundStyle(HTTheme.muted)
+                                let service = HistoryPresentation.serviceTitle(for: item.original, fallback: item.provider, language: l)
+                                Text(item.mode.title(in: l) + " · " + service + " · " + item.date.formatted()).font(.caption).foregroundStyle(HTTheme.muted)
                                 Text(item.line(l)).fixedSize(horizontal: false, vertical: true)
                                 if let final = item.submission?.text, final != item.text {
                                     Text(final).foregroundStyle(HTTheme.accent).fixedSize(horizontal: false, vertical: true)

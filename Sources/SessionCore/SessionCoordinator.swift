@@ -273,10 +273,12 @@ public enum ServiceResolution {
             requiresSelection: settings.mode == .rewrite || (settings.mode == .ask && session.selectedText != nil))
         archive(.begin(entry, audio?.wav), session)
         if audio == nil || audio?.hasSpeech == false {
-            archive(.complete(entry.id, HistoryAttempt(provider: settings.provider, mode: settings.mode,
+            var attempt = HistoryAttempt(provider: settings.provider, mode: settings.mode,
                 language: settings.languageHint, target: settings.targetLanguage,
                 error: audio == nil ? (failure ?? .recordingFailed).description(in: language) : nil,
-                status: audio == nil ? .failed : .silent)), session)
+                status: audio == nil ? .failed : .silent)
+            if settings.serviceRoute == .cloud { attempt.route = .cloud }
+            archive(.complete(entry.id, attempt), session)
         }
     }
 
@@ -321,9 +323,11 @@ public enum ServiceResolution {
             self.session = session
             if reason == "interrupted" {
                 let message = language.text("录音已中断。可重试识别已录部分。", "Recording interrupted. Retry to process the captured audio.")
-                archive(.complete(session.entryID, HistoryAttempt(provider: session.settings.provider,
+                var attempt = HistoryAttempt(provider: session.settings.provider,
                     mode: session.settings.mode, language: session.settings.languageHint, target: session.settings.targetLanguage,
-                    error: message, status: .failed)), session)
+                    error: message, status: .failed)
+                if session.settings.serviceRoute == .cloud { attempt.route = .cloud }
+                archive(.complete(session.entryID, attempt), session)
                 snapshot = SessionSnapshot(phase: .failed, message: message, canRetry: true)
                 startTimer(for: 120) {
                     $0.releaseAnchor()
@@ -350,8 +354,10 @@ public enum ServiceResolution {
         let resolved: (any SpeechProvider)? = usesCloud ? cloud?.provider : providers[settings.provider]
         guard let provider = resolved else {
             let failure: DictationError = usesCloud ? .signInRequired : .unsupportedMode
-            archive(.complete(session.entryID, HistoryAttempt(provider: settings.provider, mode: settings.mode,
-                error: failure.description(in: language), status: .failed)), session)
+            var attempt = HistoryAttempt(provider: settings.provider, mode: settings.mode,
+                error: failure.description(in: language), status: .failed)
+            if usesCloud { attempt.route = .cloud }
+            archive(.complete(session.entryID, attempt), session)
             recoverableFailure(failure)
             return
         }
