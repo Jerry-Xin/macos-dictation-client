@@ -560,4 +560,24 @@ final class ZipformerOfflineSpeechTests: XCTestCase {
         let unloaded = await runtime.isLoaded
         XCTAssertFalse(unloaded)
     }
+
+    func testOfflineScratchDirectoryFallsBackWhenPreferredTmpDirIsInvalidOrDeleted() throws {
+        let base = URL(fileURLWithPath: "/tmp").appendingPathComponent("heytype-scratch-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // Create a regular file at `blocker`, making `blocker/sub` impossible to create as a directory.
+        let blocker = base.appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: blocker)
+        let brokenTmp = blocker.appendingPathComponent("sub", isDirectory: true)
+
+        let written = try OfflineScratchDirectory.writeAtomic(
+            Data("hotwords".utf8),
+            filename: "heytype-zf-hw-test.txt",
+            preferred: brokenTmp,
+            fallbackRoot: base
+        )
+        defer { try? FileManager.default.removeItem(at: written) }
+        XCTAssertEqual(try String(contentsOf: written, encoding: .utf8), "hotwords")
+    }
 }

@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import DictationContracts
 import Foundation
 import OSLog
@@ -414,15 +415,79 @@ public struct SystemAppleSpeechBackend: AppleSpeechBackend {
     }
 
     private static func writeTemporaryWAV(_ wav: Data) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-        let url = dir.appendingPathComponent("heytype-offline-\(UUID().uuidString).wav")
-        #if os(iOS)
-        try wav.write(to: url, options: [.atomic, .completeFileProtection])
-        #else
-        try wav.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        #endif
-        return url
+        try OfflineScratchDirectory.writeAtomic(
+            wav,
+            filename: "heytype-offline-\(UUID().uuidString).wav",
+            completeFileProtectionOnIOS: true
+        )
+    }
+}
+
+/// Resilient scratch-file writer for offline ASR hotwords and temporary WAV buffers.
+/// Survives stale or deleted `$TMPDIR` paths inherited from launcher subprocesses by falling back
+/// to Darwin's per-user temp directory (`_CS_DARWIN_USER_TEMP_DIR`), an optional model root, or Caches.
+public enum OfflineScratchDirectory {
+    public static func candidateDirectories(preferred: URL? = nil, fallbackRoot: URL? = nil) -> [URL] {
+        var list: [URL] = []
+        if let preferred {
+            list.append(preferred)
+        }
+        list.append(FileManager.default.temporaryDirectory)
+        if let darwinTemp = darwinUserTemporaryDirectory() {
+            list.append(darwinTemp)
+        }
+        if let fallbackRoot {
+            list.append(fallbackRoot.appendingPathComponent(".scratch", isDirectory: true))
+        }
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            list.append(caches.appendingPathComponent("com.jerryxin.heytype.scratch", isDirectory: true))
+        }
+        list.append(URL(fileURLWithPath: "/tmp", isDirectory: true))
+
+        var seen = Set<String>()
+        return list.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+
+    public static func writeAtomic(
+        _ data: Data,
+        filename: String,
+        preferred: URL? = nil,
+        fallbackRoot: URL? = nil,
+        completeFileProtectionOnIOS: Bool = false
+    ) throws -> URL {
+        let fm = FileManager.default
+        var lastError: Error?
+        for dir in candidateDirectories(preferred: preferred, fallbackRoot: fallbackRoot) {
+            do {
+                if dir.path != "/tmp" {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
+                let target = dir.appendingPathComponent(filename)
+                #if os(iOS)
+                let options: Data.WritingOptions = completeFileProtectionOnIOS
+                    ? [.atomic, .completeFileProtection]
+                    : [.atomic]
+                try data.write(to: target, options: options)
+                #else
+                _ = completeFileProtectionOnIOS
+                try data.write(to: target, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                #endif
+                return target
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? CocoaError(.fileNoSuchFile)
+    }
+
+    private static func darwinUserTemporaryDirectory() -> URL? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let len = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+        guard len > 0, len <= buffer.count else { return nil }
+        let path = String(cString: buffer)
+        guard !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 }
 

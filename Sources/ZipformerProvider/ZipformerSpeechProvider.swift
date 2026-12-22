@@ -1,3 +1,4 @@
+import AppleProvider
 import AVFoundation
 import DictationContracts
 import Foundation
@@ -23,9 +24,10 @@ public enum ZipformerWAVDecoder {
         if let fast = parseStandardPCMWAV(wavData) {
             return fast
         }
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("heytype-zf-\(UUID().uuidString).wav")
-        try wavData.write(to: tempURL, options: .atomic)
+        let tempURL = try OfflineScratchDirectory.writeAtomic(
+            wavData,
+            filename: "heytype-zf-\(UUID().uuidString).wav"
+        )
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let file = try AVAudioFile(forReading: tempURL)
@@ -309,19 +311,28 @@ public actor ZipformerRuntime {
 
     private func prepareHotwordsFile(content: String) throws -> String {
         guard !content.isEmpty else { return "" }
-        let url: URL
+        let fm = FileManager.default
         if let existing = hotwordsFileURL {
-            url = existing
-        } else {
-            let created = FileManager.default.temporaryDirectory
-                .appendingPathComponent("heytype-zf-hw-\(UUID().uuidString).txt")
-            hotwordsFileURL = created
-            url = created
+            if activeHotwordsContent == content && fm.fileExists(atPath: existing.path) {
+                return existing.path
+            }
+            if (try? fm.createDirectory(at: existing.deletingLastPathComponent(), withIntermediateDirectories: true)) != nil,
+               (try? Data(content.utf8).write(to: existing, options: .atomic)) != nil {
+                #if !os(iOS)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: existing.path)
+                #endif
+                return existing.path
+            }
+            try? fm.removeItem(at: existing)
+            hotwordsFileURL = nil
         }
-        if activeHotwordsContent != content || !FileManager.default.fileExists(atPath: url.path) {
-            try Data(content.utf8).write(to: url, options: .atomic)
-        }
-        return url.path
+        let created = try OfflineScratchDirectory.writeAtomic(
+            Data(content.utf8),
+            filename: "heytype-zf-hw-\(UUID().uuidString).txt",
+            fallbackRoot: rootDirectory
+        )
+        hotwordsFileURL = created
+        return created.path
     }
 
     private func installMemoryWarningObserverIfNeeded() {
