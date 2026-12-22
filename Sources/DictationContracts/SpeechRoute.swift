@@ -54,6 +54,34 @@ public enum GoogleFlashModel: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum QwenOmniModel: String, Codable, CaseIterable, Sendable {
+    case omni38Flash = "qwen3.8-omni-flash"
+    case omni35Plus = "qwen3.5-omni-plus"
+
+    public var modelID: String { rawValue }
+    public var title: String {
+        switch self {
+        case .omni38Flash: "Qwen3.8 Omni Flash"
+        case .omni35Plus: "Qwen3.5 Omni Plus"
+        }
+    }
+}
+
+public enum QwenDictationModel: String, Codable, CaseIterable, Sendable {
+    case omni38Flash = "qwen3.8-omni-flash"
+    case omni35Plus = "qwen3.5-omni-plus"
+    case asrPolish = "qwen-audio-3.1-asr-flash"
+
+    public var modelID: String { rawValue }
+    public var title: String {
+        switch self {
+        case .omni38Flash: QwenOmniModel.omni38Flash.title
+        case .omni35Plus: QwenOmniModel.omni35Plus.title
+        case .asrPolish: "Qwen Audio 3.1 ASR Flash + Qwen3.8 Flash"
+        }
+    }
+}
+
 /// Used by the retry sheet, live requests and history. Storage order is insertion order.
 public struct SpeechRoute: Sendable {
     public let provider: ProviderID
@@ -62,30 +90,47 @@ public struct SpeechRoute: Sendable {
     public let googleAskModel: GoogleFlashModel
     public let googleTranslationModel: GoogleFlashModel
     public let googleRewriteModel: GoogleFlashModel
-    private let usesUSASR: Bool
+    public let qwenModel: QwenDictationModel
+    public let qwenAskModel: QwenOmniModel
+    public let qwenTranslationModel: QwenOmniModel
+    public let qwenRewriteModel: QwenOmniModel
     public let languageHint: String?
 
     public init(provider: ProviderID, mode: DictationMode, googleModel: GoogleDictationModel,
                 googleAskModel: GoogleFlashModel = .hydrogen4, googleTranslationModel: GoogleFlashModel = .hydrogen4,
-                googleRewriteModel: GoogleFlashModel = .hydrogen4, languageHint: String? = nil,
-                qwenEndpoint: QwenEndpoint? = nil) {
-        usesUSASR = provider == .qwen && mode == .verbatim && qwenEndpoint?.isUS == true
+                googleRewriteModel: GoogleFlashModel = .hydrogen4,
+                qwenModel: QwenDictationModel = .omni38Flash, qwenAskModel: QwenOmniModel = .omni38Flash,
+                qwenTranslationModel: QwenOmniModel = .omni38Flash, qwenRewriteModel: QwenOmniModel = .omni38Flash,
+                languageHint: String? = nil, qwenEndpoint: QwenEndpoint? = nil) {
+        _ = qwenEndpoint
         self.provider = provider
         self.mode = mode
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
         self.googleTranslationModel = googleTranslationModel
         self.googleRewriteModel = googleRewriteModel
+        self.qwenModel = qwenModel
+        self.qwenAskModel = qwenAskModel
+        self.qwenTranslationModel = qwenTranslationModel
+        self.qwenRewriteModel = qwenRewriteModel
         self.languageHint = languageHint
     }
 
     public var usesGoogleTranscribe: Bool {
         provider == .google && (mode == .verbatim || (mode == .dictate && googleModel == .transcribe))
     }
+    public var usesQwenASRPolish: Bool {
+        provider == .qwen && mode == .dictate && qwenModel == .asrPolish
+    }
     public var modelID: String {
         if provider == .qwen {
-            if mode == .verbatim { return usesUSASR ? "qwen3-asr-flash" : "qwen-audio-3.1-asr-flash" }
-            return "qwen3.8-omni-flash"
+            switch mode {
+            case .verbatim: return "qwen-audio-3.1-asr-flash"
+            case .dictate: return qwenModel.modelID
+            case .ask: return qwenAskModel.modelID
+            case .translate: return qwenTranslationModel.modelID
+            case .rewrite: return qwenRewriteModel.modelID
+            }
         }
         if provider == .openAI { return mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5" }
         switch mode {
@@ -97,14 +142,24 @@ public struct SpeechRoute: Sendable {
         }
     }
     public var thinkingLevel: String? {
-        if provider == .qwen && mode != .verbatim { return "none" }
+        if provider == .qwen {
+            return (mode == .verbatim || usesQwenASRPolish) ? nil : "none"
+        }
         guard provider == .google, !usesGoogleTranscribe else { return nil }
         return mode == .dictate ? googleModel.thinkingLevel : "low"
     }
 
     public var displayName: String {
-        GoogleFlashModel(rawValue: modelID)?.title ?? modelID
+        if usesQwenASRPolish { return QwenDictationModel.asrPolish.title }
+        switch modelID {
+        case "qwen3.8-omni-flash": return QwenOmniModel.omni38Flash.title
+        case "qwen3.5-omni-plus": return QwenOmniModel.omni35Plus.title
+        case "qwen-audio-3.1-asr-flash": return "Qwen Audio 3.1 ASR Flash"
+        default: return GoogleFlashModel(rawValue: modelID)?.title ?? modelID
+        }
     }
+
+    public static func isValidQwenHotword(_ term: String) -> Bool { validHotword(term) }
 
     private static func validHotword(_ term: String) -> Bool {
         if term.utf8.allSatisfy({ $0 < 128 }) { return term.split(separator: " ").count <= 7 }
@@ -117,7 +172,7 @@ public struct SpeechRoute: Sendable {
         // A multipart transcription with model, file and 999 keywords was rejected.
         // Keep the complete form within 1,000 parts, including any language hint.
         let limit: Int
-        let hotwords = provider == .qwen && !usesUSASR && mode == .verbatim
+        let hotwords = provider == .qwen && mode == .verbatim
         if provider == .openAI && mode == .verbatim {
             limit = languageHint == nil ? 998 : 997
         } else {
@@ -126,8 +181,7 @@ public struct SpeechRoute: Sendable {
         // Cap the escaped JSON reference in bytes, reserving room for instructions, audio and result.
         // One UTF-8 byte per token is a conservative bound, not a token estimator.
         let keywords = provider == .openAI && mode == .verbatim
-        let budget = usesUSASR ? 400 :
-            (provider == .openAI && !keywords ? 80_000 : 800_000)
+        let budget = (provider == .openAI && !keywords) ? 80_000 : 800_000
         var seen = Set<String>(), chosen = [String]()
         var bytes = 0, reason: String?
         for word in source.reversed() {

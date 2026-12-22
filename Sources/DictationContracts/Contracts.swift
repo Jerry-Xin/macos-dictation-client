@@ -87,6 +87,10 @@ public final class RequestTrace: @unchecked Sendable {
 public struct ProviderRequest: Sendable {
     public let trace = RequestTrace()
     public let qwenEndpoint: QwenEndpoint?
+    public let qwenModel: QwenDictationModel
+    public let qwenAskModel: QwenOmniModel
+    public let qwenTranslationModel: QwenOmniModel
+    public let qwenRewriteModel: QwenOmniModel
     public let googleModel: GoogleDictationModel
     public let googleAskModel: GoogleFlashModel
     public let googlePolishModel: GoogleFlashModel
@@ -96,6 +100,8 @@ public struct ProviderRequest: Sendable {
     public func route(for provider: ProviderID) -> SpeechRoute {
         SpeechRoute(provider: provider, mode: mode, googleModel: googleModel, googleAskModel: googleAskModel,
                     googleTranslationModel: googleTranslationModel, googleRewriteModel: googleRewriteModel,
+                    qwenModel: qwenModel, qwenAskModel: qwenAskModel,
+                    qwenTranslationModel: qwenTranslationModel, qwenRewriteModel: qwenRewriteModel,
                     languageHint: languageHint, qwenEndpoint: qwenEndpoint)
     }
 
@@ -117,11 +123,18 @@ public struct ProviderRequest: Sendable {
         languageHint: String? = nil, writingVariant: String? = nil,
         googleModel: GoogleDictationModel = .hydrogen4, googleAskModel: GoogleFlashModel = .hydrogen4,
         googleTranslationModel: GoogleFlashModel = .hydrogen4, googleRewriteModel: GoogleFlashModel = .hydrogen4,
-        googlePolishModel: GoogleFlashModel = .hydrogen4, qwenEndpoint: QwenEndpoint? = nil,
+        googlePolishModel: GoogleFlashModel = .hydrogen4,
+        qwenModel: QwenDictationModel = .omni38Flash, qwenAskModel: QwenOmniModel = .omni38Flash,
+        qwenTranslationModel: QwenOmniModel = .omni38Flash, qwenRewriteModel: QwenOmniModel = .omni38Flash,
+        qwenEndpoint: QwenEndpoint? = nil,
         entryID: UUID? = nil
     ) {
         self.entryID = entryID
         self.qwenEndpoint = qwenEndpoint
+        self.qwenModel = qwenModel
+        self.qwenAskModel = qwenAskModel
+        self.qwenTranslationModel = qwenTranslationModel
+        self.qwenRewriteModel = qwenRewriteModel
         self.googleModel = googleModel
         self.googleAskModel = googleAskModel
         self.googlePolishModel = googlePolishModel

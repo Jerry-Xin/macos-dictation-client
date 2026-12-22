@@ -135,7 +135,10 @@ public enum HistoryPipeline {
             selectedText: nil, style: settings.style, languageHint: entry.attempts.first?.language,
             writingVariant: settings.writingVariant, googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
             googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel,
-            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint, entryID: entry.id)
+            googlePolishModel: settings.googlePolishModel,
+            qwenModel: settings.qwenModel, qwenAskModel: settings.qwenAskModel,
+            qwenTranslationModel: settings.qwenTranslationModel, qwenRewriteModel: settings.qwenRewriteModel,
+            qwenEndpoint: settings.qwenEndpoint, entryID: entry.id)
     }
 }
 

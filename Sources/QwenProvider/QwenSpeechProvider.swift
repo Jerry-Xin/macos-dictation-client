@@ -22,15 +22,34 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         let route = request.route(for: id)
         let terms = route.terms(request.vocabulary)
         let asr = request.mode == .verbatim
-        let wav = asr && !destination.isUS ? request.audio.wav : try InlineAudio.wav(request.audio.wav)
-        let uri = "data:audio/wav;base64," + wav.base64EncodedString()
-        if asr {
-            let qwen3 = destination.isUS || route.modelID.lowercased().hasPrefix("qwen3-asr")
-            let payload = asrPayload(model: route.modelID, uri: uri, terms: terms, hint: request.languageHint, us: destination.isUS, qwen3: qwen3)
+        if asr || route.usesQwenASRPolish {
+            let asrURI = "data:audio/wav;base64," + request.audio.wav.base64EncodedString()
+            let payload = asrPayload(model: route.modelID, uri: asrURI, terms: terms, hint: request.languageHint)
             let data = try await post(payload, to: destination, key: apiKey, asr: true, trace: request.trace)
-            return try transcript(data, qwen3: qwen3)
+            let rawTranscript = try transcript(data)
+            if asr { return rawTranscript }
+
+            try Task.checkCancellation()
+            let contract = try DictationPrompt(request, terms: terms, provider: id)
+            let polishModel = CorrectionEngine.qwen.defaultModel
+            request.trace.record(polishModel, transcript: rawTranscript)
+            let polishBody: [String: Any] = [
+                "model": polishModel,
+                "enable_thinking": false,
+                "messages": [
+                    ["role": "system", "content": DictationPrompt.qwenPolishInstruction],
+                    ["role": "user", "content": try DictationPrompt.qwenPolishInput(
+                        transcript: rawTranscript, terms: terms, style: request.style, writingVariant: request.writingVariant
+                    )]
+                ],
+                "response_format": ["type": "json_object"]
+            ]
+            let polishData = try await post(polishBody, to: destination, key: apiKey)
+            return try contract.finalText(from: completion(polishData))
         }
 
+        let wav = try InlineAudio.wav(request.audio.wav)
+        let uri = "data:audio/wav;base64," + wav.base64EncodedString()
         let prompt: String
         let reference: [String: Any]
         let contract = try DictationPrompt(request, terms: terms, provider: id)
@@ -54,66 +73,30 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         return text
     }
 
-    private func asrPayload(model: String, uri: String, terms: [String], hint: String?, us: Bool, qwen3: Bool) -> [String: Any] {
-        var messages = [[String: Any]]()
-        var parameters: [String: Any]
-        let language = asrLanguage(hint, us: us)
-        if qwen3 {
-            // Qwen3-ASR accepts contextual text (bounded below DashScope's 10,000-token limit) instead of weighted terms.
-            if !terms.isEmpty {
-                var bounded = [String]()
-                var bytes = 0
-                for term in terms.reversed() {
-                    let cost = term.utf8.count + (bounded.isEmpty ? 0 : 2)
-                    if bytes + cost > 8_000 { break }
-                    bytes += cost
-                    bounded.append(term)
-                }
-                if !bounded.isEmpty {
-                    messages.append(["role": "system", "content": [["text": bounded.reversed().joined(separator: ", ")]]])
-                }
-            }
-            messages.append(["role": "user", "content": [["audio": uri]]])
-            var options: [String: Any] = ["enable_itn": false]
-            options["language"] = language
-            parameters = ["asr_options": options]
-        } else {
-            let content: [[String: Any]] = [["type": "input_audio", "input_audio": ["data": uri]]]
-            messages.append(["role": "user", "content": content])
-            parameters = ["format": "wav", "sample_rate": String(SpeechAudio.sampleRate), "keep_dialect": true]
-            if let language { parameters["language_hints"] = [language] }
-            if !terms.isEmpty { parameters["vocabulary"] = Dictionary(uniqueKeysWithValues: terms.map { ($0, 4) }) }
-        }
+    private func asrPayload(model: String, uri: String, terms: [String], hint: String?) -> [String: Any] {
+        let content: [[String: Any]] = [["type": "input_audio", "input_audio": ["data": uri]]]
+        let messages: [[String: Any]] = [["role": "user", "content": content]]
+        var parameters: [String: Any] = ["format": "wav", "sample_rate": String(SpeechAudio.sampleRate), "keep_dialect": true]
+        if let language = asrLanguage(hint) { parameters["language_hints"] = [language] }
+        let eligible = terms.filter(SpeechRoute.isValidQwenHotword)
+        if !eligible.isEmpty { parameters["vocabulary"] = Dictionary(uniqueKeysWithValues: eligible.map { ($0, 4) }) }
         return ["model": model, "input": ["messages": messages], "parameters": parameters]
     }
 
-    private func asrLanguage(_ hint: String?, us: Bool) -> String? {
+    private func asrLanguage(_ hint: String?) -> String? {
         guard var code = DictationPrompt.languageTag(hint)?.split(separator: "-").first?.lowercased()
         else { return nil }
-        if ["cmn", "zho"].contains(code) || (code == "yue" && !us) { code = "zh" }
-        if code == "fil" && !us { code = "tl" }
-        let supported = us
-            ? "zh yue en ja de ko ru fr pt ar it es hi id th tr uk vi cs da fil fi is ms no pl sv"
-            : "zh en ja ko vi th id ms tl hi ar fr de es pt ru it nl sv da fi no el pl cs hu ro bg hr sk tr fa mr ml ne ky az ka hy sl sq et lv lt ca eu gl or dv as kmr tig fy ba be tt ia mhr tok"
+        if ["cmn", "zho", "yue"].contains(code) { code = "zh" }
+        if code == "fil" { code = "tl" }
+        let supported = "zh en ja ko vi th id ms tl hi ar fr de es pt ru it nl sv da fi no el pl cs hu ro bg hr sk tr fa mr ml ne ky az ka hy sl sq et lv lt ca eu gl or dv as kmr tig fy ba be tt ia mhr tok"
         return supported.split(separator: " ").contains(Substring(code)) ? code : nil
     }
 
-    private func transcript(_ data: Data, qwen3: Bool) throws -> String {
+    private func transcript(_ data: Data) throws -> String {
         guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let output = body["output"] as? [String: Any] else { throw DictationError.invalidResponse }
-        let result: String
-        if qwen3 {
-            guard let choice = (output["choices"] as? [[String: Any]])?.first,
-                  choice["finish_reason"] as? String == "stop",
-                  let message = choice["message"] as? [String: Any],
-                  let parts = message["content"] as? [[String: Any]],
-                  parts.isEmpty || parts.contains(where: { $0["text"] is String }) else { throw DictationError.invalidResponse }
-            result = parts.compactMap { $0["text"] as? String }.joined()
-        } else {
-            // sentence.text may contain only the last sentence.
-            guard let text = output["text"] as? String else { throw DictationError.invalidResponse }
-            result = text
-        }
+              let output = body["output"] as? [String: Any],
+              // sentence.text may contain only the last sentence.
+              let result = output["text"] as? String else { throw DictationError.invalidResponse }
         let clean = result.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { throw DictationError.noTranscript }
         guard clean.count <= 32_000 else { throw DictationError.invalidResponse }
@@ -202,6 +185,9 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         guard let http = response as? HTTPURLResponse else { throw DictationError.invalidResponse }
         if (200..<300).contains(http.statusCode) { return data }
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if asr, http.statusCode == 400, (json?["message"] as? String)?.contains("ASR_RESPONSE_HAVE_NO_WORDS") == true {
+            throw DictationError.noTranscript
+        }
         let code = json?["code"] as? String ?? (json?["error"] as? [String: Any])?["code"] as? String
         let failure: DictationError
         switch (http.statusCode, code) {

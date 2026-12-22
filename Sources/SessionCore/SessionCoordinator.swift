@@ -370,7 +370,10 @@ public enum ServiceResolution {
             languageHint: settings.languageHint, writingVariant: settings.writingVariant,
             googleModel: settings.googleModel, googleAskModel: settings.googleAskModel,
             googleTranslationModel: settings.googleTranslationModel, googleRewriteModel: settings.googleRewriteModel,
-            googlePolishModel: settings.googlePolishModel, qwenEndpoint: settings.qwenEndpoint,
+            googlePolishModel: settings.googlePolishModel,
+            qwenModel: settings.qwenModel, qwenAskModel: settings.qwenAskModel,
+            qwenTranslationModel: settings.qwenTranslationModel, qwenRewriteModel: settings.qwenRewriteModel,
+            qwenEndpoint: settings.qwenEndpoint,
             entryID: session.entryID
         )
         let title = serviceTitle(settings)

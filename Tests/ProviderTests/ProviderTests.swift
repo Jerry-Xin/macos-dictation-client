@@ -1226,13 +1226,6 @@ extension ProviderTests {
                 let params = try XCTUnwrap(body["parameters"] as? [String: Any])
                 let input = try XCTUnwrap(body["input"] as? [String: Any])
                 let messages = try XCTUnwrap(input["messages"] as? [[String: Any]])
-                if region == "us-east-1" {
-                    XCTAssertEqual(body["model"] as? String, "qwen3-asr-flash")
-                    XCTAssertEqual(messages.first?["role"] as? String, "system")
-                    XCTAssertTrue((messages.last?["content"] as? [[String: String]])?.first?["audio"]?.hasPrefix("data:audio/wav;base64,") == true)
-                    XCTAssertNil(params["vocabulary"])
-                    return (200, #"{"output":{"choices":[{"finish_reason":"stop","message":{"content":[{"text":"早。"},{"text":"好。"}]}}]}}"#)
-                }
                 XCTAssertEqual(body["model"] as? String, "qwen-audio-3.1-asr-flash")
                 XCTAssertEqual(params["vocabulary"] as? [String: Int], ["测试词": 4])
                 XCTAssertEqual(params["keep_dialect"] as? Bool, true)
@@ -1249,8 +1242,74 @@ extension ProviderTests {
             XCTAssertEqual(text, "早。好。")
             let attempt = HistoryPipeline.attempt(req, provider: id, text: text, language: .english)
             XCTAssertEqual(attempt.provider, id)
-            XCTAssertEqual(attempt.vocabularySent, region == "us-east-1" ? 2 : 1)
-            XCTAssertEqual(attempt.models, [req.route(for: id).modelID])
+            XCTAssertEqual(attempt.vocabularySent, 1)
+            XCTAssertEqual(attempt.models, ["qwen-audio-3.1-asr-flash"])
+        }
+    }
+
+    func testQwen35OmniPlusAndTwoStageASRPolishDictation() async throws {
+        // 1. Qwen3.5 Omni Plus routes across dictate, ask, translate, rewrite
+        for mode in [DictationMode.dictate, .ask, .translate, .rewrite] {
+            let session = makeSession { wire in
+                let body = try Self.jsonBody(wire)
+                XCTAssertEqual(body["model"] as? String, "qwen3.5-omni-plus")
+                XCTAssertEqual(body["stream"] as? Bool, true)
+                XCTAssertEqual(body["reasoning_effort"] as? String, "none")
+                return (200, try Self.omniStream(Self.envelope("PlusOK")))
+            }
+            let req = ProviderRequest(
+                audio: audio, mode: mode, vocabulary: ["HeyType"],
+                targetLanguage: "English", selectedText: "Selection",
+                qwenModel: .omni35Plus, qwenAskModel: .omni35Plus,
+                qwenTranslationModel: .omni35Plus, qwenRewriteModel: .omni35Plus,
+                qwenEndpoint: Self.beijing
+            )
+            let result = try await QwenSpeechProvider(session: session) { Self.beijing }.process(req, apiKey: "fixture")
+            XCTAssertEqual(result, "PlusOK")
+            XCTAssertEqual(req.trace.models, ["qwen3.5-omni-plus"])
+        }
+
+        // 2. Two-stage qwen-audio-3.1-asr-flash + qwen3.8-flash smart dictation
+        let longTerm = String(repeating: "长", count: 16)
+        nonisolated(unsafe) var step = 0
+        let polishSession = makeSession { wire in
+            step += 1
+            let body = try Self.jsonBody(wire)
+            if step == 1 {
+                XCTAssertEqual(wire.url?.path, "/api/v1/services/aigc/multimodal-generation/generation")
+                XCTAssertEqual(body["model"] as? String, "qwen-audio-3.1-asr-flash")
+                let params = try XCTUnwrap(body["parameters"] as? [String: Any])
+                XCTAssertEqual(params["vocabulary"] as? [String: Int], ["姜明": 4])
+                return (200, #"{"output":{"text":"第一个就是和江哥开会，第二个是讨论方案。"}}"#)
+            }
+            XCTAssertEqual(wire.url?.path, "/compatible-mode/v1/chat/completions")
+            XCTAssertEqual(body["model"] as? String, "qwen3.8-flash")
+            XCTAssertEqual(body["enable_thinking"] as? Bool, false)
+            let msgs = try XCTUnwrap(body["messages"] as? [[String: Any]])
+            let userContent = try XCTUnwrap(msgs.last?["content"] as? String)
+            XCTAssertTrue(userContent.contains("姜明"))
+            XCTAssertTrue(userContent.contains(longTerm))
+            return (200, #"{"choices":[{"finish_reason":"stop","message":{"content":"{\"final_text\":\"1. 和姜哥开会；\\n2. 讨论方案。\"}"}}]}"#)
+        }
+        let req2 = ProviderRequest(
+            audio: audio, mode: .dictate, vocabulary: ["姜明", longTerm],
+            qwenModel: .asrPolish, qwenEndpoint: Self.beijing
+        )
+        let out = try await QwenSpeechProvider(session: polishSession) { Self.beijing }.process(req2, apiKey: "fixture")
+        XCTAssertEqual(out, "1. 和姜哥开会；\n2. 讨论方案。")
+        XCTAssertEqual(req2.trace.models, ["qwen-audio-3.1-asr-flash", "qwen3.8-flash"])
+        XCTAssertEqual(req2.trace.transcript, "第一个就是和江哥开会，第二个是讨论方案。")
+
+        // 3. ASR_RESPONSE_HAVE_NO_WORDS short-circuits as .noTranscript without calling polish
+        let silentSession = makeSession { _ in
+            (400, #"{"code":"CLIENT_ERROR","message":"ASR_RESPONSE_HAVE_NO_WORDS"}"#)
+        }
+        let req3 = ProviderRequest(audio: audio, mode: .dictate, qwenModel: .asrPolish, qwenEndpoint: Self.beijing)
+        do {
+            _ = try await QwenSpeechProvider(session: silentSession) { Self.beijing }.process(req3, apiKey: "fixture")
+            XCTFail("Expected .noTranscript")
+        } catch let error as DictationError {
+            XCTAssertEqual(error, .noTranscript)
         }
     }
 

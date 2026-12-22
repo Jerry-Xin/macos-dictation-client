@@ -75,6 +75,10 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     }
     public var qwenBaseURL = ""
     public var qwenEndpoint: QwenEndpoint? { QwenEndpoint(qwenBaseURL) }
+    public var qwenModel: QwenDictationModel = .omni38Flash
+    public var qwenAskModel: QwenOmniModel = .omni38Flash
+    public var qwenTranslationModel: QwenOmniModel = .omni38Flash
+    public var qwenRewriteModel: QwenOmniModel = .omni38Flash
 
     /// Use the same provider and encrypted API key for both stages.
     public var followsProvider: Bool {
@@ -131,7 +135,7 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case observationSeconds, saveFinalText, termSources, termTimestamps
         case googleTranslationModel, googleRewriteModel, googlePolishModel, googleDefaultsRevision
-        case qwenBaseURL
+        case qwenBaseURL, qwenModel, qwenAskModel, qwenTranslationModel, qwenRewriteModel
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
         case serviceRoute, routeChosenByUser
@@ -142,6 +146,10 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         let data = try decoder.container(keyedBy: CodingKeys.self)
         provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
         qwenBaseURL = try data.decodeIfPresent(String.self, forKey: .qwenBaseURL) ?? ""
+        qwenModel = (try? data.decodeIfPresent(QwenDictationModel.self, forKey: .qwenModel)) ?? .omni38Flash
+        qwenAskModel = (try? data.decodeIfPresent(QwenOmniModel.self, forKey: .qwenAskModel)) ?? .omni38Flash
+        qwenTranslationModel = (try? data.decodeIfPresent(QwenOmniModel.self, forKey: .qwenTranslationModel)) ?? .omni38Flash
+        qwenRewriteModel = (try? data.decodeIfPresent(QwenOmniModel.self, forKey: .qwenRewriteModel)) ?? .omni38Flash
         let googleRevision = try data.decodeIfPresent(Int.self, forKey: .googleDefaultsRevision) ?? 1
         googlePolishModel = (try? data.decode(GoogleFlashModel.self, forKey: .googlePolishModel)) ?? .hydrogen4
         googleTranslationModel = (try? data.decode(GoogleFlashModel.self, forKey: .googleTranslationModel)) ?? .hydrogen4

@@ -216,12 +216,7 @@ import SwiftUI
             if provider == .google {
                 googleModels
             } else if provider == .qwen {
-                fixedModel(l.text("智能听写与随便问", "Dictation & Ask"), "Qwen3.8 Omni Flash")
-                fixedModel(l.text("翻译与选区改写", "Translate & rewrite"), "Qwen3.8 Omni Flash")
-                fixedModel(l.text("逐字转写", "Verbatim"), qwenUS ? "Qwen3 ASR Flash" : "Qwen Audio 3.1 ASR Flash")
-                note(qwenUS
-                     ? l.text("逐字转写会将最近的词条作为上下文。", "Verbatim uses recent terms as context.")
-                     : l.text("逐字转写最多使用最近 2,000 个有效热词。", "Verbatim uses up to 2,000 recent eligible terms."))
+                qwenModels
             } else {
                 fixedModel(l.text("智能听写与随便问", "Dictation & Ask"), "GPT Audio 1.5")
                 fixedModel(l.text("翻译与选区改写", "Translate & rewrite"), "GPT Audio 1.5")
@@ -368,6 +363,34 @@ import SwiftUI
         row(label) {
             Picker(label, selection: selection) {
                 ForEach(options, id: \.self) { Text($0.title).tag($0) }
+            }.labelsHidden()
+        }
+    }
+
+    @ViewBuilder private var qwenModels: some View {
+        let label = l.text("智能听写", "Smart dictation")
+        row(label) {
+            Picker(label, selection: $model.settings.qwenModel) {
+                ForEach(QwenDictationModel.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.labelsHidden()
+        }
+        qwenOmniPicker(l.text("随便问", "Ask by Voice"), $model.settings.qwenAskModel)
+        qwenOmniPicker(l.text("翻译", "Translation"), $model.settings.qwenTranslationModel)
+        qwenOmniPicker(l.text("选区改写", "Rewrite selection"), $model.settings.qwenRewriteModel)
+        fixedModel(l.text("逐字转写", "Verbatim"), "Qwen Audio 3.1 ASR Flash")
+        if model.settings.qwenModel == .asrPolish {
+            note(l.text("逐字转写与智能听写（ASR 阶段）最多使用最近 2,000 个有效热词，润色阶段使用 Qwen3.8 Flash。",
+                        "Verbatim and smart dictation (ASR step) use up to 2,000 recent eligible hotwords, polished by Qwen3.8 Flash."))
+        } else {
+            note(l.text("逐字转写最多使用最近 2,000 个有效热词。",
+                        "Verbatim uses up to 2,000 recent eligible terms."))
+        }
+    }
+
+    private func qwenOmniPicker(_ label: String, _ selection: Binding<QwenOmniModel>) -> some View {
+        row(label) {
+            Picker(label, selection: selection) {
+                ForEach(QwenOmniModel.allCases, id: \.self) { Text($0.title).tag($0) }
             }.labelsHidden()
         }
     }
