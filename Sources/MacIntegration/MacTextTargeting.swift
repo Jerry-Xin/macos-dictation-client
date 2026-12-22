@@ -42,10 +42,13 @@ public final class MacTextTargeting: TextTargeting {
     public func capture(includeSelection: Bool) -> FocusAnchor? {
         // Starting another recording in this field is not a submission. Leave
         // the prior observer alive until delivery, including on silent recordings.
+        var capturedFocus: Focus?
         defer {
-            let focus = snapshot?.focus ?? deferredEditor?.focus
+            let focus = capturedFocus ?? snapshot?.focus ?? deferredEditor?.focus
             let sameEditor = focus.map { correction?.focus.matches($0) == true } ?? false
-            if includeSelection || !sameEditor { stopObservingCorrection() }
+            if !retainsCorrectionObservationOnCapture(sameEditor: sameEditor, includeSelection: includeSelection) {
+                stopObservingCorrection()
+            }
         }
         snapshot = nil
         deferredEditor = nil
@@ -96,6 +99,7 @@ public final class MacTextTargeting: TextTargeting {
             logger.notice("capture skipped: field is not eligible for editing anchor=\(anchorID.uuidString, privacy: .public) role=\(role ?? "unknown", privacy: .private)")
             return unidentified
         }
+        capturedFocus = focus
 
         guard let state = fieldState(in: focus.field, web: web, includeSelection: includeSelection, diagnosticID: anchorID)
         else {
@@ -1544,6 +1548,11 @@ func standardEditShortcut(_ character: String, modifiers: Int?) -> StandardEditS
 
 func prefersDetachedWebPaste(exposesRendererMarkers: Bool, supportsNativeSelectedText: Bool) -> Bool {
     exposesRendererMarkers && !supportsNativeSelectedText
+}
+
+func retainsCorrectionObservationOnCapture(sameEditor: Bool, includeSelection: Bool) -> Bool {
+    _ = includeSelection
+    return sameEditor
 }
 
 func normalizeWebLineEndings(_ text: String) -> String {

@@ -206,4 +206,11 @@ final class CorrectionObservationTests: XCTestCase {
         XCTAssertFalse(confirmsSubmittedSearch("Claude Code", from: source, to: wrongParameter))
         XCTAssertFalse(confirmsSubmittedSearch("Claude Code", from: valid, to: sameQuery))
     }
+
+    func testSelectionAwareCaptureInSameEditorRetainsCorrectionObservationUntilDelivery() {
+        XCTAssertTrue(retainsCorrectionObservationOnCapture(sameEditor: true, includeSelection: false))
+        XCTAssertTrue(retainsCorrectionObservationOnCapture(sameEditor: true, includeSelection: true))
+        XCTAssertFalse(retainsCorrectionObservationOnCapture(sameEditor: false, includeSelection: false))
+        XCTAssertFalse(retainsCorrectionObservationOnCapture(sameEditor: false, includeSelection: true))
+    }
 }
