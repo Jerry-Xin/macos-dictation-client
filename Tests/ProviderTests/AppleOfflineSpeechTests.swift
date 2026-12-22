@@ -147,8 +147,15 @@ final class AppleOfflineSpeechTests: XCTestCase {
     func testNetworkFallbackEligibilityNeverMasksAuthQuotaOrConsentErrors() {
         XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(DictationError.networkUnavailable))
         XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(DictationError.requestTimedOut))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(DictationError.providerUnavailable(status: 502)))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(DictationError.providerUnavailable(status: 503)))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(DictationError.providerUnavailable(status: 504)))
         XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(URLError(.notConnectedToInternet)))
         XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(URLError(.cannotConnectToHost)))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(URLError(.secureConnectionFailed)))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(URLError(.cannotLoadFromNetwork)))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(NSError(domain: "kCFErrorDomainCFNetwork", code: 310)))
+        XCTAssertTrue(AppleNetworkReachability.isFallbackEligible(NSError(domain: "kCFErrorDomainCFNetwork", code: 306)))
 
         for nonFallback: DictationError in [
             .signInRequired,
@@ -162,6 +169,41 @@ final class AppleOfflineSpeechTests: XCTestCase {
         ] {
             XCTAssertFalse(AppleNetworkReachability.isFallbackEligible(nonFallback), "\(nonFallback) must not trigger offline fallback")
         }
+    }
+
+    func testPhysicalUpstreamClassifierExcludesClashTunFakeIPAndLinkLocalInterfaces() {
+        let upRunning = UInt32(IFF_UP | IFF_RUNNING)
+        let downFlags = UInt32(IFF_UP)
+        let loopbackFlags = UInt32(IFF_UP | IFF_RUNNING | IFF_LOOPBACK)
+
+        // Real Wi-Fi / Ethernet / Cellular physical interfaces pass when UP + RUNNING.
+        XCTAssertTrue(AppleNetworkReachability.isPhysicalUpstreamInterface(name: "en0", flags: upRunning))
+        XCTAssertTrue(AppleNetworkReachability.isPhysicalUpstreamInterface(name: "en5", flags: upRunning))
+        XCTAssertTrue(AppleNetworkReachability.isPhysicalUpstreamInterface(name: "pdp_ip0", flags: upRunning))
+        XCTAssertFalse(AppleNetworkReachability.isPhysicalUpstreamInterface(name: "en0", flags: downFlags))
+        XCTAssertFalse(AppleNetworkReachability.isPhysicalUpstreamInterface(name: "lo0", flags: loopbackFlags))
+
+        // Clash / Surge / Shadowrocket / WireGuard virtual tunnels and local P2P interfaces never count as physical upstream.
+        for virtual in ["utun0", "utun4", "utun1024", "tun0", "tap0", "ipsec0", "ppp0", "wg0", "awdl0", "llw0", "anpi0", "ap1"] {
+            XCTAssertFalse(AppleNetworkReachability.isPhysicalUpstreamInterface(name: virtual, flags: upRunning), virtual)
+        }
+
+        // IPv4: LAN, Carrier CGNAT, NAT64 CLAT, and public IPs pass; Fake-IP 198.18.0.0/15, APIPA 169.254.0.0/16, and loopback fail.
+        XCTAssertTrue(AppleNetworkReachability.isRoutableIPv4(192, 168, 1, 23))
+        XCTAssertTrue(AppleNetworkReachability.isRoutableIPv4(10, 0, 0, 8))
+        XCTAssertTrue(AppleNetworkReachability.isRoutableIPv4(100, 64, 12, 5))
+        XCTAssertTrue(AppleNetworkReachability.isRoutableIPv4(192, 0, 0, 2))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv4(198, 18, 0, 1))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv4(198, 19, 255, 254))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv4(169, 254, 10, 20))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv4(127, 0, 0, 1))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv4(0, 0, 0, 0))
+
+        // IPv6: Global unicast (e.g. carrier IPv6-only 2409::) passes; ::, ::1, and link-local fe80::/10 fail.
+        XCTAssertTrue(AppleNetworkReachability.isRoutableIPv6([0x24, 0x09, 0x89, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv6([UInt8](repeating: 0, count: 16)))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
+        XCTAssertFalse(AppleNetworkReachability.isRoutableIPv6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x0c, 0x03, 0, 0, 0, 0, 0, 1]))
     }
 
     func testCustomLanguageModelTermSelectionAndFingerprint() {
