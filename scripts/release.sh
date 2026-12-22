@@ -45,7 +45,7 @@ release_background() (
 release_image() (
     local stage="$1" image="$2" mnt
     release_background "$stage"
-    /usr/bin/hdiutil create -fs HFS+ -volname HeyType -size 48m "$stage/working.dmg"
+    /usr/bin/hdiutil create -fs HFS+ -volname HeyType -size 160m "$stage/working.dmg"
     # Keep the mount outside the staging directory, even if detach fails.
     mnt="$(mktemp -d /private/tmp/heytype-layout.XXXXXXXX)"
     trap 'if [[ -d "$mnt" ]]; then /usr/bin/hdiutil detach "$mnt" >/dev/null 2>&1 || true; rmdir "$mnt" 2>/dev/null || true; fi' EXIT
