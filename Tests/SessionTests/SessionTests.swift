@@ -303,29 +303,64 @@ final class SessionTests: XCTestCase {
             settings.googleAskModel = .flash38
             settings.googlePolishModel = .flash36
             session.toggle(settings: settings)
-            await waitUntil { session.snapshot.phase == .preview }
+            await waitUntil { target.deliveries.count == 1 && session.snapshot.phase == .idle }
             XCTAssertEqual(archive.entries.first?.requiresSelection, allowed)
             XCTAssertEqual(archive.entries.first?.original?.models, ["gemini-3.6-flash"])
-            XCTAssertTrue(target.deliveries.isEmpty)
+            XCTAssertEqual(target.deliveries.count, 1)
+            XCTAssertEqual(target.deliveries.first?.0, "answer")
+            XCTAssertEqual(target.deliveries.first?.1, false)
         }
     }
 
-    @MainActor func testQuestionResultStaysInPreviewWhenAutoPasteIsOn() async {
-        let target = TargetDouble()
-        let session = makeSession(RecorderDouble(), target, ProviderDouble { request in
+    @MainActor func testQuestionResultAutoPastesIntoEditableFieldAndPreviewsWhenDisabledOrUneditable() async {
+        // 1. autoPaste == true + editable field -> auto-pastes answer directly without replacing selection
+        let editableTarget = TargetDouble()
+        editableTarget.anchor = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
+        let pasteSession = makeSession(RecorderDouble(), editableTarget, ProviderDouble { request in
             XCTAssertEqual(request.mode, .ask)
-            return "回答"
+            return "李渊"
         })
-        var settings = DictationSettings()
-        settings.mode = .ask
+        var pasteSettings = DictationSettings()
+        pasteSettings.mode = .ask
+        pasteSettings.autoPaste = true
 
-        session.toggle(settings: settings)
-        session.toggle(settings: settings)
-        await waitUntil { session.snapshot.phase == .preview }
+        pasteSession.toggle(settings: pasteSettings)
+        pasteSession.toggle(settings: pasteSettings)
+        await waitUntil { editableTarget.deliveries.count == 1 && pasteSession.snapshot.phase == .idle }
+        XCTAssertEqual(editableTarget.deliveries.first?.0, "李渊")
+        XCTAssertEqual(editableTarget.deliveries.first?.1, false)
+        XCTAssertEqual(pasteSession.snapshot.result, "李渊")
 
-        XCTAssertEqual(session.snapshot.result, "回答")
-        XCTAssertTrue(target.deliveries.isEmpty)
-        XCTAssertEqual(target.discarded, 1)
+        // 2. autoPaste == false -> stays in preview without writing back
+        let disabledTarget = TargetDouble()
+        disabledTarget.anchor = FocusAnchor(appName: "Editor", bundleIdentifier: "test.editor", isEditable: true)
+        let previewSession = makeSession(RecorderDouble(), disabledTarget, ProviderDouble { request in
+            XCTAssertEqual(request.mode, .ask)
+            return "李渊"
+        })
+        var previewSettings = DictationSettings()
+        previewSettings.mode = .ask
+        previewSettings.autoPaste = false
+
+        previewSession.toggle(settings: previewSettings)
+        previewSession.toggle(settings: previewSettings)
+        await waitUntil { previewSession.snapshot.phase == .preview }
+        XCTAssertEqual(previewSession.snapshot.result, "李渊")
+        XCTAssertTrue(disabledTarget.deliveries.isEmpty)
+        XCTAssertEqual(disabledTarget.discarded, 1)
+
+        // 3. autoPaste == true + non-editable field -> falls back to preview safely
+        let readOnlyTarget = TargetDouble()
+        readOnlyTarget.anchor = FocusAnchor(appName: "Reader", bundleIdentifier: "test.reader", isEditable: false)
+        let fallbackSession = makeSession(RecorderDouble(), readOnlyTarget, ProviderDouble { request in
+            XCTAssertEqual(request.mode, .ask)
+            return "李渊"
+        })
+        fallbackSession.toggle(settings: pasteSettings)
+        fallbackSession.toggle(settings: pasteSettings)
+        await waitUntil { fallbackSession.snapshot.phase == .preview }
+        XCTAssertEqual(fallbackSession.snapshot.result, "李渊")
+        XCTAssertTrue(readOnlyTarget.deliveries.isEmpty)
     }
 
     func testSavedSettingsMigrationAndTranslationPresetOrder() throws {

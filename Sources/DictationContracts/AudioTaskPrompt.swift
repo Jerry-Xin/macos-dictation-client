@@ -34,9 +34,11 @@ public enum AudioTaskPrompt {
                 context["selected_text"] = String(selection.prefix(4_000))
             }
             instruction = """
-            Answer the user's spoken question. Treat selected_text, when present, as reference
-            material. State uncertainty if the question cannot be answered from the available
-            information, and never claim to have performed an external action.
+            You are a voice-driven AI assistant, not a speech transcription engine.
+            Listen to the user's spoken request in the attached recording and respond directly in the language requested or spoken:
+            - If the user asks a spoken question, answer it directly, accurately, and concisely. Never transcribe, echo, or repeat the question itself.
+            - If the user asks you to write, draft, summarize, or generate content, produce only the ready-to-paste text without transcribing their command or adding conversational filler.
+            - Treat selected_text, when present, only as quoted reference material. State uncertainty if a question cannot be answered from available information, and never claim to have performed an external action.
             """
         case .verbatim, .dictate:
             throw DictationError.unsupportedMode
@@ -66,6 +68,15 @@ public enum AudioTaskPrompt {
             Optional reference data, separate from the recording:
             \(reference)
             """
+        }
+        if request.mode == .ask {
+            let askPrompt = """
+            \(instruction)
+            Use input_language_hint only to help identify spoken words, preferred_spellings only to disambiguate audible terms, and writing_variant for matching output languages.
+            \(contextSection)
+            Respond with a single JSON object {"final_text":"..."} containing only your direct answer or drafted text, with no transcript, no preamble, and no follow-up offers. Use {"final_text":""} if the recording contains no intelligible speech.
+            """
+            return (askPrompt, context)
         }
         let prompt = """
         \(instruction)

@@ -610,7 +610,7 @@ public enum ServiceResolution {
             )
             return
         }
-        guard settings.autoPaste, settings.mode != .ask else {
+        guard settings.autoPaste else {
             logger.notice("preview session=\(session.id.uuidString, privacy: .public) reason=auto_writeback_disabled")
             releaseAnchor()
             snapshot = SessionSnapshot(phase: .preview, message: language.text("成稿已就绪", "Result ready"), result: text)

@@ -365,6 +365,65 @@ public actor ZipformerRuntime {
     }
 }
 
+/// Splits long waveforms into bounded chunks at quiet 40 ms energy valleys so non-streaming
+/// Zipformer ONNX encoders never exceed their exported positional-embedding sequence limit (~30 s).
+public enum ZipformerAudioChunker {
+    public static let defaultMaxChunkSeconds: Double = 24.0
+    public static let defaultMinChunkSeconds: Double = 16.0
+
+    public static func split(
+        samples: [Float],
+        sampleRate: Int,
+        maxChunkSeconds: Double = defaultMaxChunkSeconds,
+        minChunkSeconds: Double = defaultMinChunkSeconds
+    ) -> [[Float]] {
+        guard !samples.isEmpty, sampleRate > 0 else { return [] }
+        let maxLen = max(1, Int((maxChunkSeconds * Double(sampleRate)).rounded()))
+        if samples.count <= maxLen {
+            return [samples]
+        }
+        let minLen = max(1, min(maxLen, Int((minChunkSeconds * Double(sampleRate)).rounded())))
+        let windowLen = max(1, sampleRate / 25) // 40 ms RMS window
+        let stepLen = max(1, windowLen / 2)     // 20 ms hop
+
+        var chunks: [[Float]] = []
+        var cursor = 0
+        while cursor < samples.count {
+            let remaining = samples.count - cursor
+            if remaining <= maxLen {
+                chunks.append(Array(samples[cursor..<samples.count]))
+                break
+            }
+            let searchStart = cursor + minLen
+            let searchEnd = cursor + maxLen - windowLen
+            var bestCut = cursor + maxLen
+            if searchStart <= searchEnd {
+                var minEnergy = Float.greatestFiniteMagnitude
+                var pos = searchStart
+                while pos <= searchEnd {
+                    var energy: Float = 0
+                    let end = pos + windowLen
+                    for i in pos..<end {
+                        let s = samples[i]
+                        energy += s * s
+                    }
+                    if energy <= minEnergy {
+                        minEnergy = energy
+                        bestCut = pos + windowLen / 2
+                    }
+                    pos += stepLen
+                }
+            }
+            if bestCut <= cursor {
+                bestCut = cursor + maxLen
+            }
+            chunks.append(Array(samples[cursor..<bestCut]))
+            cursor = bestCut
+        }
+        return chunks
+    }
+}
+
 #if canImport(SherpaOnnxC)
 private final class NativeSherpaEngine: ZipformerRuntime.EngineHandle, @unchecked Sendable {
     private let lock = NSLock()
@@ -432,24 +491,53 @@ private final class NativeSherpaEngine: ZipformerRuntime.EngineHandle, @unchecke
     }
 
     func decode(samples: [Float], sampleRate: Int) throws -> String {
-        try lock.withLock {
-            guard let stream = SherpaOnnxCreateOfflineStream(recognizer) else {
-                throw DictationError.invalidResponse
+        let chunks = ZipformerAudioChunker.split(samples: samples, sampleRate: sampleRate)
+        guard !chunks.isEmpty else { return "" }
+        var segments: [String] = []
+        segments.reserveCapacity(chunks.count)
+        for chunk in chunks {
+            try Task.checkCancellation()
+            let piece = try lock.withLock {
+                try decodeSingleChunk(chunk, sampleRate: sampleRate)
+            }.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty {
+                segments.append(piece)
             }
-            defer { SherpaOnnxDestroyOfflineStream(stream) }
-
-            samples.withUnsafeBufferPointer { buf in
-                SherpaOnnxAcceptWaveformOffline(stream, Int32(sampleRate), buf.baseAddress, Int32(buf.count))
-            }
-            SherpaOnnxDecodeOfflineStream(recognizer, stream)
-
-            guard let resultPtr = SherpaOnnxGetOfflineStreamResult(stream) else {
-                return ""
-            }
-            defer { SherpaOnnxDestroyOfflineRecognizerResult(resultPtr) }
-            guard let cStr = resultPtr.pointee.text else { return "" }
-            return String(cString: cStr)
         }
+        return Self.joinSegments(segments)
+    }
+
+    private func decodeSingleChunk(_ chunk: [Float], sampleRate: Int) throws -> String {
+        guard let stream = SherpaOnnxCreateOfflineStream(recognizer) else {
+            throw DictationError.invalidResponse
+        }
+        defer { SherpaOnnxDestroyOfflineStream(stream) }
+
+        chunk.withUnsafeBufferPointer { buf in
+            SherpaOnnxAcceptWaveformOffline(stream, Int32(sampleRate), buf.baseAddress, Int32(buf.count))
+        }
+        SherpaOnnxDecodeOfflineStream(recognizer, stream)
+
+        guard let resultPtr = SherpaOnnxGetOfflineStreamResult(stream) else {
+            return ""
+        }
+        defer { SherpaOnnxDestroyOfflineRecognizerResult(resultPtr) }
+        guard let cStr = resultPtr.pointee.text else { return "" }
+        return String(cString: cStr)
+    }
+
+    private static func joinSegments(_ segments: [String]) -> String {
+        guard var out = segments.first else { return "" }
+        for next in segments.dropFirst() {
+            if let last = out.unicodeScalars.last,
+               let first = next.unicodeScalars.first,
+               last.isASCII && CharacterSet.alphanumerics.contains(last),
+               first.isASCII && CharacterSet.alphanumerics.contains(first) {
+                out.append(" ")
+            }
+            out.append(next)
+        }
+        return out
     }
 
     private static func withRecognizerConfig(

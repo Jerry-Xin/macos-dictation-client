@@ -556,9 +556,30 @@ final class ZipformerOfflineSpeechTests: XCTestCase {
         let req2 = ProviderRequest(audio: clip, mode: .verbatim, vocabulary: ["HeyType", "孔誉乾", "忻役"])
         _ = try await provider.process(req2, apiKey: ZipformerSpeechProvider.sentinelCredential)
 
+        // Regression test for >30s recordings (e.g. 46.5s @ 16 kHz = 744,000 samples) which previously
+        // overflowed non-streaming Zipformer2's exported positional embedding table and threw an Ort::Exception.
+        let longSamples = (0..<744_000).map { Int16(sin(Double($0) * 0.05) * 400) }
+        let longWav = Self.makePCM16WAV(sampleRate: 16_000, channels: 1, samples: longSamples)
+        _ = try await runtime.transcribe(wav: longWav, vocabulary: ["HeyType"])
+
         await runtime.unloadNow(reason: "smoke_done")
         let unloaded = await runtime.isLoaded
         XCTAssertFalse(unloaded)
+    }
+
+    func testZipformerAudioChunkerSplitsLongWaveformsAtSilenceValleys() {
+        let sr = 16_000
+        // 46.3 seconds with a quiet pause around 21.0s..21.2s and 41.0s..41.2s
+        var samples = [Float](repeating: 0.25, count: Int(46.3 * Double(sr)))
+        for idx in (21 * sr)..<Int(21.2 * Double(sr)) { samples[idx] = 0.0001 }
+        for idx in (41 * sr)..<Int(41.2 * Double(sr)) { samples[idx] = 0.0001 }
+
+        let chunks = ZipformerAudioChunker.split(samples: samples, sampleRate: sr)
+        XCTAssertGreaterThanOrEqual(chunks.count, 2)
+        XCTAssertTrue(chunks.allSatisfy { $0.count <= 24 * sr })
+        XCTAssertEqual(chunks.reduce(0) { $0 + $1.count }, samples.count)
+        // First cut lands right inside the 21.0s..21.2s silence valley
+        XCTAssertTrue((21 * sr...Int(21.2 * Double(sr))).contains(chunks[0].count))
     }
 
     func testOfflineScratchDirectoryFallsBackWhenPreferredTmpDirIsInvalidOrDeleted() throws {

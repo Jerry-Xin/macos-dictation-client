@@ -99,9 +99,9 @@ public struct GoogleSpeechProvider: SpeechProvider {
                 context["selected_text"] = String(selected.prefix(4_000))
             }
             instruction = """
-            Answer the user's spoken question directly in the language requested or the language spoken.
+            Answer the user's spoken question or fulfill their writing request directly in the language requested or the language spoken.
             Treat selected_text as quoted reference material. State uncertainty when needed.
-            Never claim to have performed an external action. Return the answer without a transcript.
+            Never claim to have performed an external action. Return only the direct answer or ready-to-paste draft without a transcript.
             """
         case .translate:
             let language = request.targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)

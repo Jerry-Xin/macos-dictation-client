@@ -243,7 +243,7 @@ import SwiftUI
             Picker(l.text("默认模式", "Default Mode"), selection: $model.settings.mode) {
                 ForEach(DictationMode.allCases) { Text($0.title(in: l)).tag($0) }
             }
-            Toggle(l.text("把听写和翻译写回原输入框", "Insert dictation and translation at the original cursor"), isOn: $model.settings.autoPaste)
+            Toggle(l.text("把听写、翻译和随便问写回原输入框", "Insert dictation, translation, and Ask results at the original cursor"), isOn: $model.settings.autoPaste)
             Toggle(l.text("语音提问可引用原选区", "Allow Ask by Voice to use the selection"), isOn: $model.settings.useSelectionForAsk)
             permission(l.text("辅助功能", "Accessibility"), step: model.accessibilityPermission, action: model.onRequestAccessibility)
             if !model.accessibilityAllowed {
