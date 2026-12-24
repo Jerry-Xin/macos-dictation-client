@@ -183,13 +183,13 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let plistURL = repoRoot.appendingPathComponent("packaging/Info.plist")
         let plist = try XCTUnwrap(NSDictionary(contentsOf: plistURL) as? [String: Any])
-        XCTAssertEqual(plist["CFBundleShortVersionString"] as? String, "0.7.2")
-        XCTAssertEqual(plist["CFBundleVersion"] as? String, "43")
+        XCTAssertEqual(plist["CFBundleShortVersionString"] as? String, "0.7.3")
+        XCTAssertEqual(plist["CFBundleVersion"] as? String, "44")
 
         let appVersion = AppVersion(info: plist)
-        XCTAssertEqual(appVersion.version, "0.7.2")
-        XCTAssertEqual(appVersion.build, "43")
-        XCTAssertEqual(appVersion.displayString, "HeyType 0.7.2 (43)")
+        XCTAssertEqual(appVersion.version, "0.7.3")
+        XCTAssertEqual(appVersion.build, "44")
+        XCTAssertEqual(appVersion.displayString, "HeyType 0.7.3 (44)")
 
         let macInfo = MacDeviceInfo()
         XCTAssertEqual(macInfo.platform, "mac")
@@ -200,7 +200,7 @@ private final class MacCloudStubURLProtocol: URLProtocol {
         let staticInfo = StaticDeviceInfo(platform: "mac", model: macInfo.model, osVersion: macInfo.osVersion,
                                           appVersion: "\(appVersion.version) (\(appVersion.build))",
                                           defaultName: macInfo.defaultName)
-        XCTAssertEqual(staticInfo.clientHeader, "mac/0.7.2 (43)")
+        XCTAssertEqual(staticInfo.clientHeader, "mac/0.7.3 (44)")
     }
 
     // MARK: - MAC-BB-AUTH-001, 002, 004: Sign-In Stages, Cooldown & Error Messages
