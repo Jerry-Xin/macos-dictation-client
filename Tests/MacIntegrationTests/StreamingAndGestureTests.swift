@@ -263,6 +263,34 @@ final class StreamingAndGestureTests: XCTestCase {
         physicalFlags = []
         XCTAssertEqual(monitor.route(.flagsChanged, keyCode: fn, flags: []), .forward)
         XCTAssertTrue(monitor.isRecordingActive, "Event tap timeout must never drop an active hold recording")
+
+        // Regression test for real CGEventSource default provider:
+        // Returning `nil` (`.consume`) from `.cgSessionEventTap` suppresses `.combinedSessionState`, and on keyboards
+        // or synthetic taps where `HIDSystemState` does not report `.maskSecondaryFn`, long-holding Fn MUST still fire
+        // `.start(.dictate)` at 160 ms and `.stopHold(.dictate)` on release (>= 280 ms)!
+        let realMonitor = MacHotkeyMonitor()
+        var realNow: TimeInterval = 500.0
+        realMonitor.clock = { realNow }
+        realMonitor.triggerGesture = .hybrid
+        realMonitor.bindings = DictationSettings.defaultShortcuts
+        XCTAssertEqual(realMonitor.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        realNow = 500.165
+        XCTAssertEqual(realMonitor.fireDisambiguationTimerIfDue(at: realNow), .start(.dictate))
+        XCTAssertTrue(realMonitor.isRecordingActive)
+        realNow = 500.60
+        XCTAssertEqual(realMonitor.route(.flagsChanged, keyCode: fn, flags: []), .stopHold(.dictate))
+        XCTAssertFalse(realMonitor.isRecordingActive)
+
+        // Pressing an unrelated modifier (e.g. Fn + Control) within 160 ms cancels solo Fn pending hold
+        realNow = 600.0
+        XCTAssertEqual(realMonitor.route(.flagsChanged, keyCode: fn, flags: .maskSecondaryFn), .consume)
+        realNow = 600.05
+        _ = realMonitor.route(.flagsChanged, keyCode: UInt16(kVK_Control), flags: [.maskSecondaryFn, .maskControl])
+        realNow = 600.17
+        XCTAssertNil(realMonitor.fireDisambiguationTimerIfDue(at: realNow))
+        XCTAssertFalse(realMonitor.isRecordingActive)
+        _ = realMonitor.route(.flagsChanged, keyCode: UInt16(kVK_Control), flags: .maskSecondaryFn)
+        _ = realMonitor.route(.flagsChanged, keyCode: fn, flags: [])
     }
 
     @MainActor func testRightOptionRightCommandFeishuRebindAndCommandBarChord() {

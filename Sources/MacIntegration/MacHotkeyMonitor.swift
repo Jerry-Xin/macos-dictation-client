@@ -4,6 +4,7 @@ import Carbon
 import DictationContracts
 import Foundation
 import IOKit
+import OSLog
 
 /// Detects potential Fn shortcut conflict with Feishu / Lark desktop (`143+` built-in `[按住 fn 说话]`).
 public enum FeishuConflictDetector {
@@ -256,14 +257,20 @@ public final class MacHotkeyMonitor {
     private struct PendingHold {
         let triggerKeyCode: UInt16
         let requiredFlag: CGEventFlags
+        var expectedModifiers: UInt8
         var mode: DictationMode
         let pressedAt: TimeInterval
+        let hidTrackedAtPress: Bool
         var startedRecording: Bool
         var downgradedToLock: Bool
     }
 
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    var physicalFlagsProvider: () -> CGEventFlags = { CGEventSource.flagsState(.combinedSessionState) }
+    /// Queries hardware HID modifier state upstream of `.cgSessionEventTap` (returning `nil` from our session tap
+    /// suppresses `.combinedSessionState` updates, so `.combinedSessionState` would falsely report released at 160 ms).
+    var physicalFlagsProvider: () -> CGEventFlags = { CGEventSource.flagsState(.hidSystemState) }
+
+    private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "hotkey")
 
     private var modesByChord: [Chord: DictationMode] = [:]
     private var hasFunctionBinding = false
@@ -415,9 +422,11 @@ public final class MacHotkeyMonitor {
         holdTimer?.invalidate()
         holdTimer = nil
 
-        // Calibrate physical modifier state via CGEventSource.flagsState(.combinedSessionState) (`P0-3`).
-        let physical = physicalFlagsProvider()
-        guard physical.contains(hold.requiredFlag) else {
+        // Calibrate physical modifier state via `.hidSystemState` only when the hardware HID table reported the
+        // modifier at press time (some keyboards / virtual HID drivers emit `flagsChanged` with `.maskSecondaryFn`
+        // without setting it in `HIDSystemState`).
+        if hold.hidTrackedAtPress, !physicalFlagsProvider().contains(hold.requiredFlag) {
+            logger.notice("hold disambiguation aborted: physical modifier already released")
             pendingHold = nil
             functionGesture = FunctionShortcutGesture()
             consumesFunctionRelease = false
@@ -426,6 +435,7 @@ public final class MacHotkeyMonitor {
         hold.startedRecording = true
         pendingHold = hold
         isRecordingActive = true
+        logger.notice("hold recording started mode=\(hold.mode.rawValue, privacy: .public)")
         return .start(hold.mode)
     }
 
@@ -460,7 +470,16 @@ public final class MacHotkeyMonitor {
                flags.contains(.maskShift),
                let shiftMode = mode(keyCode: FunctionShortcutGesture.leftShiftKey, modifiers: ShortcutModifier.function | ShortcutModifier.shift) {
                 hold.mode = shiftMode
+                hold.expectedModifiers = ShortcutModifier.function | ShortcutModifier.shift
                 pendingHold = hold
+            } else if let hold = pendingHold,
+                      !hold.startedRecording,
+                      keyCode != hold.triggerKeyCode,
+                      flags.contains(hold.requiredFlag) {
+                let currentMods = FunctionShortcutGesture.modifiers(from: flags)
+                if currentMods & ~hold.expectedModifiers != 0 {
+                    cancelPendingHold(downgradeToLock: false)
+                }
             }
 
             let completed = functionGesture.flagsChanged(keyCode: keyCode, flags: flags)
@@ -479,6 +498,7 @@ public final class MacHotkeyMonitor {
                     let heldDuration = now - hold.pressedAt
                     if triggerGesture == .holdToTalk || heldDuration >= Self.holdLockThreshold {
                         isRecordingActive = false
+                        logger.notice("hold recording stopped mode=\(hold.mode.rawValue, privacy: .public) held_ms=\(Int(heldDuration * 1000), privacy: .public)")
                         return .stopHold(hold.mode)
                     }
                     // Hybrid press between 160 ms and 280 ms: keep recording locked!
@@ -508,8 +528,10 @@ public final class MacHotkeyMonitor {
                     pendingHold = PendingHold(
                         triggerKeyCode: keyCode,
                         requiredFlag: reqFlag,
+                        expectedModifiers: reqMod,
                         mode: boundMode,
                         pressedAt: now,
+                        hidTrackedAtPress: physicalFlagsProvider().contains(reqFlag),
                         startedRecording: false,
                         downgradedToLock: false
                     )
@@ -523,8 +545,10 @@ public final class MacHotkeyMonitor {
                     pendingHold = PendingHold(
                         triggerKeyCode: FunctionShortcutGesture.functionKey,
                         requiredFlag: .maskSecondaryFn,
+                        expectedModifiers: ShortcutModifier.function | ShortcutModifier.shift,
                         mode: shiftMode,
                         pressedAt: now,
+                        hidTrackedAtPress: physicalFlagsProvider().contains(.maskSecondaryFn),
                         startedRecording: false,
                         downgradedToLock: false
                     )

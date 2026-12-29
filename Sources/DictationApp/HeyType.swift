@@ -544,6 +544,7 @@ import ZipformerProvider
     @objc private func toggleRecording() { performToggle(mode: nil) }
 
     private func performToggle(mode: DictationMode?) {
+        defer { hotkey.isRecordingActive = coordinator.snapshot.phase == .recording }
         guard writebackTestTask == nil else { return }
         if commandBar.isOpen {
             commandBar.close(discardAnchor: true)
@@ -566,6 +567,7 @@ import ZipformerProvider
     }
 
     private func performStartHold(mode: DictationMode?) {
+        defer { hotkey.isRecordingActive = coordinator.snapshot.phase == .recording }
         guard writebackTestTask == nil else { return }
         if commandBar.isOpen {
             commandBar.close(discardAnchor: true)
