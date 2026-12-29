@@ -3,7 +3,9 @@ import AVFoundation
 import DictationContracts
 import Foundation
 
-/// Captures one bounded recording in memory and exports mono, 16 kHz PCM WAV.
+/// Captures one bounded recording in memory (for history & batch fallback) while concurrently running
+/// stateful 16 kHz resampling, causal `StreamingWhisperGain`, and 100 ms (`3,200 B`) PCM16LE framing
+/// on a dedicated serial queue off the real-time audio tap thread.
 @MainActor
 public final class MacAudioRecorder: AudioRecorder {
     public static let maximumDuration = SpeechAudio.maximumDuration
@@ -11,6 +13,9 @@ public final class MacAudioRecorder: AudioRecorder {
 
     /// Called on the main actor with captured frames still available to detach.
     public var onInterruption: (() -> Void)?
+    /// Receives 100 ms (`3,200 B`) 16 kHz mono PCM16LE chunks on the streaming serial queue.
+    public var onStreamingChunk: (@Sendable (Data) -> Void)?
+
     private var engineObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
     private var disconnectObserver: NSObjectProtocol?
@@ -20,6 +25,8 @@ public final class MacAudioRecorder: AudioRecorder {
 
     private var engine: AVAudioEngine?
     private var capture: CaptureBuffer?
+    private var streamProcessor: LiveStreamProcessor?
+    private var lastDetectedWhisper = false
 
     public init() {}
 
@@ -27,10 +34,19 @@ public final class MacAudioRecorder: AudioRecorder {
         MicrophoneHardware.availableDevices()
     }
 
-    /// The most recent level, scaled from approximately -60 dBFS to 0 dBFS.
+    public var isWhispering: Bool {
+        streamProcessor?.isWhispering ?? false
+    }
+
+    public var hasDetectedWhisper: Bool {
+        streamProcessor?.hasDetectedWhisper ?? lastDetectedWhisper
+    }
+
+    /// The most recent level, scaled from approximately -60 dBFS to 0 dBFS, with sqrt visual boost during whisper.
     public var inputLevel: Double {
         guard let power = capture?.latestPower(), power > 0 else { return 0 }
-        return min(max((10 * log10(power) + 60) / 60, 0), 1)
+        let linear = min(max((10 * log10(power) + 60) / 60, 0), 1)
+        return StreamingWhisperGain.visualLevel(linear, isWhispering: isWhispering)
     }
 
     public static var isMicrophoneAuthorized: Bool {
@@ -79,8 +95,13 @@ public final class MacAudioRecorder: AudioRecorder {
             sampleRate: tapFormat.sampleRate,
             capacity: Int(Self.maximumDuration * tapFormat.sampleRate)
         )
+        let chunkHandler = onStreamingChunk
+        let newProcessor = try LiveStreamProcessor(sourceRate: tapFormat.sampleRate, onChunk: chunkHandler)
+        lastDetectedWhisper = false
+
         input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { @Sendable buffer, _ in
-            newCapture.append(buffer)
+            guard let slice = newCapture.appendAndCopySlice(buffer) else { return }
+            newProcessor.enqueue(slice)
         }
 
         do {
@@ -94,6 +115,8 @@ public final class MacAudioRecorder: AudioRecorder {
 
         engine = newEngine
         capture = newCapture
+        streamProcessor = newProcessor
+
         // An engine can post from its private queue. Detach on a subsequent
         // main-actor turn, never inside the audio engine's notification.
         let interrupt: @Sendable (Notification) -> Void = { [weak self, weak newCapture] _ in
@@ -110,8 +133,6 @@ public final class MacAudioRecorder: AudioRecorder {
         engineObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: newEngine, queue: nil, using: interrupt
         )
-        // An unplug can leave the new default device at the same sample rate
-        // and channel count, without an engine format-change notification.
         if let uid = MicrophoneHardware.inputUID(of: input.audioUnit) ?? preferredInputDeviceID {
             disconnectObserver = NotificationCenter.default.addObserver(
                 forName: .AVCaptureDeviceWasDisconnected, object: nil, queue: nil
@@ -123,6 +144,10 @@ public final class MacAudioRecorder: AudioRecorder {
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: nil, using: interrupt
         )
+    }
+
+    public func flushStreamingChunk() -> Data? {
+        streamProcessor?.flushRemaining()
     }
 
     private func removeObservers() {
@@ -142,13 +167,20 @@ public final class MacAudioRecorder: AudioRecorder {
         guard let capture else {
             throw DictationError.emptyAudio
         }
+        let processor = streamProcessor
+        if let processor {
+            lastDetectedWhisper = processor.hasDetectedWhisper
+        }
         cancel()
 
         return {
-            let pcm = try capture.withFinishedSamples { samples in
+            _ = processor?.flushRemaining()
+            var pcm = try capture.withFinishedSamples { samples in
                 try WAVEncoder.resample(samples, from: capture.sampleRate)
             }
             guard !pcm.isEmpty else { throw DictationError.emptyAudio }
+            // Apply adaptive whisper gain normalization to the speech recognition copy (`P0-3`).
+            _ = WhisperGainNormalizer.normalize(&pcm)
             return try SpeechAudio.inspect(SpeechAudio.wav(pcm: pcm))
         }
     }
@@ -159,8 +191,156 @@ public final class MacAudioRecorder: AudioRecorder {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }
+        streamProcessor?.stop()
+        streamProcessor = nil
         engine = nil
         capture = nil
+    }
+}
+
+/// Reusable stateful `AVAudioConverter` + `StreamingWhisperGain` + `PCMFramer` running on a dedicated serial queue.
+public final class LiveStreamProcessor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.jerryxin.voicedraft.audio-stream", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private let monoInput: AVAudioFormat
+    private let monoOutput: AVAudioFormat
+    private let converter: AVAudioConverter
+    private let onChunk: (@Sendable (Data) -> Void)?
+
+    private var whisperGain = StreamingWhisperGain(sampleRate: SpeechAudio.sampleRate)
+    private var framer = PCMFramer()
+    private var _isWhispering = false
+    private var _hasDetectedWhisper = false
+    private var stopped = false
+
+    public init(sourceRate: Double, onChunk: (@Sendable (Data) -> Void)?) throws {
+        guard let inFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sourceRate, channels: 1, interleaved: false),
+              let outFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(SpeechAudio.sampleRate), channels: 1, interleaved: false),
+              let conv = AVAudioConverter(from: inFmt, to: outFmt) else {
+            throw DictationError.recordingFailed
+        }
+        self.monoInput = inFmt
+        self.monoOutput = outFmt
+        self.converter = conv
+        self.onChunk = onChunk
+    }
+
+    public var isWhispering: Bool { stateLock.withLock { _isWhispering } }
+    public var hasDetectedWhisper: Bool { stateLock.withLock { _hasDetectedWhisper } }
+
+    public func enqueue(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        queue.async { [weak self] in
+            self?.processSliceOnQueue(samples)
+        }
+    }
+
+    /// Synchronously drains queued slices and flushes any trailing `< 100 ms` PCM16LE tail frame.
+    public func flushRemaining() -> Data? {
+        var tailData: Data?
+        queue.sync {
+            guard !stopped else { return }
+            stopped = true
+            let drained = convertOnQueue(samples: nil, endOfStream: true)
+            if !drained.isEmpty {
+                let gained = whisperGain.process(drained)
+                updateWhisperFlags()
+                for frame in framer.append(gained.samples) {
+                    let bytes = RealtimeAudio.data(frame)
+                    onChunk?(bytes)
+                }
+            }
+            if let tail = framer.flush(), !tail.isEmpty {
+                let bytes = RealtimeAudio.data(tail)
+                onChunk?(bytes)
+                tailData = bytes
+            }
+        }
+        return tailData
+    }
+
+    public func stop() {
+        queue.async { [weak self] in
+            self?.stopped = true
+        }
+    }
+
+    private func processSliceOnQueue(_ samples: [Float]) {
+        guard !stopped else { return }
+        let converted = convertOnQueue(samples: samples, endOfStream: false)
+        guard !converted.isEmpty else { return }
+        let gained = whisperGain.process(converted)
+        updateWhisperFlags()
+        let frames = framer.append(gained.samples)
+        if let onChunk {
+            for frame in frames {
+                onChunk(RealtimeAudio.data(frame))
+            }
+        }
+    }
+
+    private func updateWhisperFlags() {
+        let current = whisperGain.isWhispering
+        let ever = whisperGain.hasDetectedWhisper
+        stateLock.withLock {
+            _isWhispering = current
+            if ever { _hasDetectedWhisper = true }
+        }
+    }
+
+    private func convertOnQueue(samples: [Float]?, endOfStream: Bool) -> [Int16] {
+        let ratio = monoOutput.sampleRate / monoInput.sampleRate
+        let approxOut = Int(ceil(Double(samples?.count ?? 512) * ratio)) + 128
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: monoOutput, frameCapacity: AVAudioFrameCount(max(512, approxOut))),
+              let outChannel = outBuf.int16ChannelData?[0] else {
+            return []
+        }
+
+        var offset = 0
+        var produced: [Int16] = []
+        while true {
+            outBuf.frameLength = 0
+            var convError: NSError?
+            let status = converter.convert(to: outBuf, error: &convError) { requested, inputStatus in
+                if let samples {
+                    let remaining = samples.count - offset
+                    guard remaining > 0 else {
+                        inputStatus.pointee = endOfStream ? .endOfStream : .noDataNow
+                        return nil
+                    }
+                    let count = min(remaining, max(1, Int(requested)))
+                    guard let inBuf = AVAudioPCMBuffer(pcmFormat: self.monoInput, frameCapacity: AVAudioFrameCount(count)),
+                          let inChannel = inBuf.floatChannelData?[0] else {
+                        inputStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    samples.withUnsafeBufferPointer { ptr in
+                        if let base = ptr.baseAddress {
+                            inChannel.update(from: base.advanced(by: offset), count: count)
+                        }
+                    }
+                    inBuf.frameLength = AVAudioFrameCount(count)
+                    offset += count
+                    inputStatus.pointee = .haveData
+                    return inBuf
+                } else {
+                    inputStatus.pointee = endOfStream ? .endOfStream : .noDataNow
+                    return nil
+                }
+            }
+            if status == .error { break }
+            let n = Int(outBuf.frameLength)
+            if n > 0 {
+                produced.append(contentsOf: UnsafeBufferPointer(start: outChannel, count: n))
+            }
+            if status == .endOfStream || status == .inputRanDry || n == 0 {
+                if let samples, offset < samples.count, status != .error {
+                    continue
+                }
+                break
+            }
+        }
+        return produced
     }
 }
 
@@ -187,17 +367,17 @@ private final class CaptureBuffer: @unchecked Sendable {
         samples.deallocate()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
+    func appendAndCopySlice(_ buffer: AVAudioPCMBuffer) -> [Float]? {
         guard buffer.format.sampleRate == sampleRate, let source = buffer.floatChannelData?[0] else {
-            return
+            return nil
         }
 
         lock.lock()
         defer { lock.unlock() }
-        guard !finished else { return }
+        guard !finished else { return nil }
 
         let frames = min(Int(buffer.frameLength), capacity - count)
-        guard frames > 0 else { return }
+        guard frames > 0 else { return nil }
         let destination = samples.advanced(by: count)
         let stride = buffer.stride
         if stride == 1 {
@@ -220,6 +400,8 @@ private final class CaptureBuffer: @unchecked Sendable {
         }
         let meanPower = total / Double(sampled)
         power = meanPower.isFinite ? meanPower : 0
+
+        return Array(UnsafeBufferPointer(start: destination, count: frames))
     }
 
     func latestPower() -> Double {

@@ -3,6 +3,7 @@ import DictationContracts
 import Foundation
 import HeyTypeCloud
 import LocalData
+import MacIntegration
 import OSLog
 import SessionCore
 
@@ -58,6 +59,22 @@ import SessionCore
     /// The API address in use and where it came from (hidden server panel in Settings → About).
     @Published public internal(set) var server = CloudServerAddress(url: MacCloudServer.production, source: .builtIn)
 
+    // P1-1 / P2-4 Clipboard Relay & Temporary Pairing UI state
+    public enum PairingUIState: Equatable {
+        case idle
+        case claiming
+        case awaitingApproval(sas: String?)
+        case active(label: String, expiresAt: Date)
+        case failed(String)
+    }
+
+    @Published public internal(set) var hasClipboardKey = false
+    @Published public internal(set) var clipboardRecoveryCode: String?
+    @Published public internal(set) var clipboardQRString: String?
+    @Published public var clipboardKeyMismatch = false
+    @Published public var clipboardStatusMessage: String?
+    @Published public var pairingState: PairingUIState = .idle
+
     public let localDevice: UUID
 
     var onStartSignIn: (String) -> Void = { _ in }
@@ -67,7 +84,14 @@ import SessionCore
     var onRenameDevice: (String, String) -> Void = { _, _ in }
     var onRemoveDevice: (String, Bool) -> Void = { _, _ in }
     var onSetDictionarySync: (Bool) -> Void = { _ in }
+    var onSetSnippetsSync: (Bool) -> Void = { _ in }
     var onSetHistorySync: (_ enabled: Bool, _ removeCopies: Bool) -> Void = { _, _ in }
+    var onGenerateClipboardKey: () -> Void = {}
+    var onImportClipboardKey: (String) -> Bool = { _ in false }
+    var onClearClipboardKey: () -> Void = {}
+    var onClaimPairingCode: (String) -> Void = { _ in }
+    var onCancelPairing: () -> Void = {}
+    var onDisconnectTemporaryPairing: () -> Void = {}
     var onWithdrawConsent: (ConsentKind) -> Void = { _ in }
     var onInspectLegal: (ConsentKind) -> Void = { _ in }
     var onChooseRoute: (ServiceRoute) -> Void = { _ in }
@@ -132,6 +156,8 @@ import SessionCore
     }
 
     public func featureAvailable(_ feature: CloudFeature) -> Bool { syncStatus.available(feature) }
+    public var textTasksAvailable: Bool { syncStatus.features.textTasks }
+    public var realtimeWsAvailable: Bool { syncStatus.features.realtimeWs }
 
     public func needsConsent(_ kind: ConsentKind) -> Bool {
         guard let account else { return true }
@@ -146,6 +172,9 @@ final class CloudShared: @unchecked Sendable {
     private let lock = NSLock()
     private var cloudVocabulary = false
     private var wantDictionary = true
+    private var wantSnippets = false
+    private var features = CloudFeatures()
+    private var realtimeAllowed = false
     private var missingConsent: ConsentKind?
     private var providers: [UUID: ProviderID] = [:]
 
@@ -157,6 +186,21 @@ final class CloudShared: @unchecked Sendable {
     var dictionaryWanted: Bool {
         get { lock.withLock { wantDictionary } }
         set { lock.withLock { wantDictionary = newValue } }
+    }
+
+    var snippetsWanted: Bool {
+        get { lock.withLock { wantSnippets } }
+        set { lock.withLock { wantSnippets = newValue } }
+    }
+
+    var currentFeatures: CloudFeatures {
+        get { lock.withLock { features } }
+        set { lock.withLock { features = newValue } }
+    }
+
+    var realtimeEnabled: Bool {
+        get { lock.withLock { realtimeAllowed } }
+        set { lock.withLock { realtimeAllowed = newValue } }
     }
 
     var pendingConsent: ConsentKind? {
@@ -200,6 +244,11 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     public let client: CloudClient
     private let history: HistoryController
     private let dictionary: DictionaryStore
+    private let snippets: SnippetsStore
+    private let clipboardKeyStore: VaultClipboardKeyStore?
+    private let temporaryPairingStore: VaultTemporaryPairingStore?
+    private let deviceInfo: MacDeviceInfo
+    private let enableLiveClipboardWatcher: Bool
     private let syncRoot: URL?
     private let defaults: UserDefaults
     private let hasAnyKey: () -> Bool
@@ -212,6 +261,11 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     private var activation: NSObjectProtocol?
     private var consentWaiters: [(Bool) -> Void] = []
     private var promptedOverCapacityUsers: Set<String> = []
+    private var clipboardWatcher: MacClipboardWatcher?
+    private var clipboardPollTask: Task<Void, Never>?
+    private var activeClipboardBindingKey: String?
+    private var pairingTask: Task<Void, Never>?
+    private var tempCloudSession: IsolatedTemporaryCloudSession?
 
     /// Notifies the host app when signed-in account summary changes (e.g. menu bar title).
     public var onAccountChange: () -> Void = {}
@@ -228,9 +282,31 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             Task { @MainActor in if let quota = outcome.quota { self?.cloud.usage = quota } }
         })
 
+    public lazy var realtimeProvider = CloudRealtimeProvider(
+        client: client,
+        isEnabled: { [shared] in shared.realtimeEnabled },
+        cloudVocabulary: { [shared] in shared.usesCloudVocabulary },
+        onOutcome: { [weak self, shared] outcome in
+            shared.record(outcome)
+            Task { @MainActor in if let quota = outcome.quota { self?.cloud.usage = quota } }
+        }
+    )
+
+    public lazy var textTaskProvider = CloudTextTaskProvider(
+        client: client,
+        timeout: 60,
+        features: { [shared] in shared.currentFeatures },
+        cloudVocabulary: { [shared] in shared.usesCloudVocabulary },
+        onOutcome: { [weak self, shared] outcome in
+            shared.record(outcome)
+            Task { @MainActor in if let quota = outcome.quota { self?.cloud.usage = quota } }
+        }
+    )
+
     /// For `SessionCoordinator` and history retries: the HeyType Cloud side of service resolution.
     public lazy var sessionService = CloudSessionService(
         provider: speechProvider,
+        realtimeProvider: realtimeProvider,
         isSignedIn: { [weak self] in self?.cloud.signedIn == true },
         token: { [shared, client] in
             if let missing = shared.pendingConsent {
@@ -243,24 +319,43 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
 
     /// For `CorrectionLearner`: `heytype-learn` when the device uses the cloud.
     public var learnerCloud: CorrectionLearner.Cloud? {
-        guard model.settings.serviceRoute == .cloud, cloud.signedIn else { return nil }
+        guard !model.settings.pureOfflineMode,
+              model.settings.serviceRoute == .cloud,
+              cloud.signedIn else { return nil }
         return CorrectionLearner.Cloud(provider: speechProvider, token: { [client] in try await client.account.validAccessToken() })
     }
 
     public init(
-        model: PreferencesModel, client: CloudClient, history: HistoryController, dictionary: DictionaryStore,
-        syncRoot: URL?, server: CloudServerAddress, defaults: UserDefaults = .standard,
+        model: PreferencesModel,
+        client: CloudClient,
+        history: HistoryController,
+        dictionary: DictionaryStore,
+        snippets: SnippetsStore? = nil,
+        clipboardKeyStore: VaultClipboardKeyStore? = nil,
+        temporaryPairingStore: VaultTemporaryPairingStore? = nil,
+        deviceInfo: MacDeviceInfo = MacDeviceInfo(),
+        enableLiveClipboardWatcher: Bool = false,
+        syncRoot: URL?,
+        server: CloudServerAddress,
+        defaults: UserDefaults = .standard,
         hasAnyKey: @escaping () -> Bool
     ) {
         self.model = model
         self.client = client
         self.history = history
         self.dictionary = dictionary
+        self.snippets = snippets ?? model.snippets
+        self.clipboardKeyStore = clipboardKeyStore
+        self.temporaryPairingStore = temporaryPairingStore
+        self.deviceInfo = deviceInfo
+        self.enableLiveClipboardWatcher = enableLiveClipboardWatcher
         self.syncRoot = syncRoot
         self.defaults = defaults
         self.hasAnyKey = hasAnyKey
         model.cloud.server = server
         model.cloud.serverDescription = server.source == .custom ? server.url.absoluteString : ""
+        shared.snippetsWanted = model.settings.snippetsSyncEnabled
+        reloadClipboardKeySummary()
         bind()
     }
 
@@ -281,13 +376,15 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     // MARK: Lifecycle
 
     public func start() {
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             await client.account.observe { [weak self] event in Task { @MainActor in self?.handle(event) } }
             let account = await client.account.account
             cloud.account = account
             syncSharedConsent()
             onAccountChange()
             if let account {
+                await disconnectTemporaryPairingIfAny()
                 _ = await client.account.flushPendingSave(force: true)
                 await isolateAccountIfNeeded(for: account)
                 configureSync(for: account)
@@ -295,9 +392,12 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
                 await engine?.schedule(.launch, after: 0)
             } else {
                 syncDictionaryFlag()
+                restoreTemporaryPairingIfNeeded()
             }
+            refreshClipboardRelayState()
         }
         dictionary.observe { [weak self] in Task { @MainActor in self?.dictionaryChanged() } }
+        snippets.observe { [weak self] in Task { @MainActor in self?.snippetsChanged() } }
         history.onUserDeletion = { [weak self] id in
             self?.historySync?.recordDeletion(id)
             self?.scheduleSync()
@@ -320,11 +420,20 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     public func stop() {
         timer?.invalidate()
         timer = nil
+        pairingTask?.cancel()
+        pairingTask = nil
+        stopClipboardRelay()
         if let activation {
             NotificationCenter.default.removeObserver(activation)
             self.activation = nil
         }
         teardownSync()
+    }
+
+    /// Re-evaluates live settings (pureOfflineMode, clipboardRelayEnabled, snippetsSyncEnabled).
+    public func settingsDidUpdate(_ settings: DictationSettings) {
+        shared.snippetsWanted = settings.snippetsSyncEnabled
+        refreshClipboardRelayState()
     }
 
     private func foreground() {
@@ -361,7 +470,11 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             syncSharedConsent()
             onAccountChange()
             applyRoute(.signedIn)
-            Task { await afterSignIn(account) }
+            Task {
+                await disconnectTemporaryPairingIfAny()
+                await afterSignIn(account)
+                refreshClipboardRelayState()
+            }
         case .updated(let account):
             cloud.account = account
             syncSharedConsent()
@@ -380,6 +493,7 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             HistoryDeviceFilter.local.save(defaults)
             history.resetDeviceFilter()
             teardownSync()
+            refreshClipboardRelayState()
             onAccountChange()
             applyRoute(reason == .user || reason == .deleted ? .signedOut : .sessionEnded)
             switch reason {
@@ -554,12 +668,16 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
         cloud.upgradeRequired = false
         var status = cloud.syncStatus
         status.features = config.features
-        for feature in [CloudFeature.dictionarySync, .historySync] where config.features.isEnabled(feature) {
+        for feature in [CloudFeature.dictionarySync, .historySync, .clipboardRelay, .snippetsSync, .pairing]
+            where config.features.isEnabled(feature) {
             status.disabledByServer.remove(feature.rawValue)
         }
         cloud.syncStatus = status
+        shared.currentFeatures = config.features
+        shared.realtimeEnabled = config.features.realtimeWs
         syncDictionaryFlag()
         syncSharedConsent()
+        refreshClipboardRelayState()
     }
 
     public func refresh() {
@@ -628,15 +746,22 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             fallbackProvider: model.settings.provider
         )
         let dictionarySync = DictionarySync(client: client, store: dictionary, state: state)
+        let snippetsSync = SnippetsSync(client: client, store: snippets, state: state)
         let shared = self.shared
-        let engine = SyncEngine(client: client, dictionary: dictionarySync, history: historySync, wanted: {
-            (shared.dictionaryWanted, true)
-        })
+        shared.snippetsWanted = model.settings.snippetsSyncEnabled
+        let engine = SyncEngine(
+            client: client,
+            dictionary: dictionarySync,
+            history: historySync,
+            snippets: snippetsSync,
+            wanted: { (shared.dictionaryWanted, true, shared.snippetsWanted) }
+        )
         self.engine = engine
         self.historySync = historySync
         syncState = state
         syncDictionaryFlag()
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             await engine.observe { [weak self] status in
                 Task { @MainActor in self?.syncFinished(status) }
             }
@@ -649,11 +774,15 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
         historySync = nil
         syncState = nil
         shared.usesCloudVocabulary = false
+        shared.realtimeEnabled = false
     }
 
     private func syncFinished(_ status: SyncStatus) {
         cloud.syncStatus = status
+        shared.currentFeatures = status.features
+        shared.realtimeEnabled = status.features.realtimeWs
         syncDictionaryFlag()
+        refreshClipboardRelayState()
         if let conflicts = status.dictionary?.conflicts, !conflicts.isEmpty {
             cloud.notice = model.settings.interfaceLanguage.text(
                 "该写法已存在：\(conflicts.joined(separator: "、"))",
@@ -661,6 +790,7 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             )
         }
         model.syncDictionaryFromStore()
+        model.syncSnippetsFromStore()
         let over = max(status.dictionary?.overCapacity ?? 0,
                        max(0, dictionary.entries.count - DictionaryVocabulary.capacity))
         if over > 0, let user = cloud.account?.userID,
@@ -674,6 +804,284 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
     private func dictionaryChanged() {
         model.syncDictionaryFromStore()
         scheduleSync()
+    }
+
+    private func snippetsChanged() {
+        model.syncSnippetsFromStore()
+        if model.settings.snippetsSyncEnabled {
+            scheduleSync()
+        }
+    }
+
+    // MARK: - Clipboard Relay & Temporary Pairing (P1-1, P2-4)
+
+    private func reloadClipboardKeySummary() {
+        guard let store = clipboardKeyStore, let key = try? store.loadKey() else {
+            cloud.hasClipboardKey = false
+            cloud.clipboardRecoveryCode = nil
+            cloud.clipboardQRString = nil
+            return
+        }
+        cloud.hasClipboardKey = true
+        cloud.clipboardRecoveryCode = try? ClipboardCrypto.recoveryCode(forKey: key)
+        cloud.clipboardQRString = try? ClipboardCrypto.qrCode(forKey: key)
+    }
+
+    private func restoreTemporaryPairingIfNeeded() {
+        guard !cloud.signedIn,
+              let store = temporaryPairingStore,
+              let stored = try? store.load() else { return }
+        if stored.isExpired() {
+            try? store.clear()
+            cloud.pairingState = .idle
+            return
+        }
+        let identity = DeviceIdentity(id: cloud.localDevice)
+        let info = deviceInfo
+        let isolated = IsolatedTemporaryCloudSession(
+            transport: client.transport,
+            store: store,
+            deviceInfo: { info.cloudDevice(identity) }
+        )
+        tempCloudSession = isolated
+        let label = !stored.deviceName.isEmpty ? stored.deviceName : (stored.email.isEmpty ? "Phone" : stored.email)
+        cloud.pairingState = .active(label: label, expiresAt: Date(cloudMillis: stored.expiresAt))
+    }
+
+    private func disconnectTemporaryPairingIfAny() async {
+        pairingTask?.cancel()
+        pairingTask = nil
+        if let temp = tempCloudSession {
+            tempCloudSession = nil
+            await temp.disconnect()
+        } else {
+            try? temporaryPairingStore?.clear()
+        }
+        cloud.pairingState = .idle
+        refreshClipboardRelayState()
+    }
+
+    private func claimPairingCode(_ rawCode: String) {
+        let digits = rawCode.filter(\.isNumber)
+        let l = model.settings.interfaceLanguage
+        guard digits.count == 6 else {
+            cloud.pairingState = .failed(l.text("请输入 6 位数字匹配码。", "Enter a 6-digit pairing code."))
+            return
+        }
+        guard !model.settings.pureOfflineMode else {
+            cloud.pairingState = .failed(l.text("单机纯离线模式下无法建立网络连接。", "Unlock Pure Offline Mode first."))
+            return
+        }
+        pairingTask?.cancel()
+        cloud.pairingState = .claiming
+        let transport = client.transport
+        let deviceName = deviceInfo.defaultName
+        let identity = DeviceIdentity(id: cloud.localDevice)
+        let info = deviceInfo
+        let store = temporaryPairingStore ?? VaultTemporaryPairingStore(credentialsDirectory: nil)
+
+        pairingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let api = PairingClient(transport: transport)
+                let flow = try await PairingClaimerFlow.claim(
+                    api: api,
+                    code: digits,
+                    deviceName: deviceName,
+                    platform: "mac"
+                )
+                guard !Task.isCancelled else { return }
+                self.cloud.pairingState = .awaitingApproval(sas: nil)
+
+                while !Task.isCancelled {
+                    let status = try await flow.advance()
+                    if let derived = await flow.derived {
+                        self.cloud.pairingState = .awaitingApproval(sas: derived.formattedSAS)
+                    }
+                    switch status.status {
+                    case .approved:
+                        guard let approved = await flow.approvedSession else {
+                            throw CloudClientError.invalidResponse
+                        }
+                        let initial = await flow.initialAccessToken
+                        let isolated = IsolatedTemporaryCloudSession(
+                            transport: transport,
+                            store: store,
+                            deviceInfo: { info.cloudDevice(identity) }
+                        )
+                        try await isolated.activate(approved, initialAccessToken: initial)
+                        self.tempCloudSession = isolated
+                        let label = !approved.deviceName.isEmpty
+                            ? approved.deviceName
+                            : (approved.email.isEmpty ? "Phone" : approved.email)
+                        self.cloud.pairingState = .active(
+                            label: label,
+                            expiresAt: Date(cloudMillis: approved.expiresAt)
+                        )
+                        self.refreshClipboardRelayState()
+                        return
+                    case .rejected:
+                        self.cloud.pairingState = .failed(l.text("手机端已拒绝此次临时连接。", "The phone rejected this pairing request."))
+                        return
+                    case .expired:
+                        self.cloud.pairingState = .failed(l.text("匹配码已过期，请重新生成。", "The pairing code expired. Generate a new one."))
+                        return
+                    case .open, .claimed, .nonced, .revealed:
+                        try await Task.sleep(for: .milliseconds(1_200))
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.cloud.pairingState = .failed(
+                    (CloudErrorMapping.dictationError(error) as? DictationError)?.description(in: l)
+                        ?? l.text("匹配失败，请检查 6 位匹配码与网络连接。", "Pairing failed. Check the 6-digit code and network.")
+                )
+            }
+        }
+    }
+
+    private func stopClipboardRelay() {
+        clipboardPollTask?.cancel()
+        clipboardPollTask = nil
+        clipboardWatcher?.stop()
+        clipboardWatcher = nil
+        activeClipboardBindingKey = nil
+    }
+
+    private func refreshClipboardRelayState() {
+        guard enableLiveClipboardWatcher, !model.settings.pureOfflineMode else {
+            stopClipboardRelay()
+            return
+        }
+
+        let targetChannel: ClipboardChannel
+        let relay: ClipboardRelayClient
+        let userID: String
+        let senderDeviceID: String
+        let key: Data
+        let allowImages: Bool
+
+        if let account = cloud.account {
+            guard cloud.featureAvailable(.clipboardRelay),
+                  model.settings.clipboardRelayEnabled,
+                  let loadedKey = try? clipboardKeyStore?.loadKey() else {
+                stopClipboardRelay()
+                return
+            }
+            targetChannel = .account
+            relay = ClipboardRelayClient(client: client)
+            userID = account.userID.lowercased()
+            senderDeviceID = cloud.localDevice.uuidString.lowercased()
+            key = loadedKey
+            allowImages = model.settings.clipboardRelayImages
+        } else if let temp = tempCloudSession,
+                  let pairing = temp.currentPairing,
+                  let pairKey = Data(base64Encoded: pairing.pairingKeyBase64),
+                  pairKey.count == ClipboardCrypto.keyByteCount {
+            targetChannel = .pairing(pairing.pairingID)
+            relay = temp.clipboard
+            userID = pairing.userID.lowercased()
+            senderDeviceID = pairing.deviceID.lowercased()
+            key = pairKey
+            allowImages = true
+        } else {
+            stopClipboardRelay()
+            return
+        }
+
+        let bindingSignature = "\(targetChannel.rawValue)|\(userID)|\(senderDeviceID)|\(allowImages)|\(key.prefix(4).base64EncodedString())"
+        if activeClipboardBindingKey == bindingSignature, clipboardWatcher?.isRunning == true {
+            return
+        }
+        stopClipboardRelay()
+        activeClipboardBindingKey = bindingSignature
+
+        let watcher = MacClipboardWatcher()
+        watcher.allowImages = allowImages
+        watcher.onLocalCopy = { [weak self] (local: LocalClipboardRead) in
+            Task {
+                do {
+                    switch local {
+                    case .text(let text):
+                        _ = try await relay.uploadText(
+                            channel: targetChannel,
+                            userID: userID,
+                            senderDeviceID: senderDeviceID,
+                            text: text,
+                            key: key
+                        )
+                    case .image(let mime, let data):
+                        _ = try await relay.uploadImage(
+                            channel: targetChannel,
+                            userID: userID,
+                            senderDeviceID: senderDeviceID,
+                            mime: mime,
+                            imageData: data,
+                            key: key
+                        )
+                    }
+                } catch {
+                    await MainActor.run {
+                        self?.logger.notice("clipboard upload skipped: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+            }
+        }
+        watcher.start()
+        clipboardWatcher = watcher
+
+        clipboardPollTask = Task { [weak self] in
+            var cursor: Int64?
+            do {
+                let boot = try await relay.latest(channel: targetChannel, afterSeq: nil, waitSec: 0)
+                cursor = boot.nextSeq
+            } catch {
+                cursor = 0
+            }
+            while !Task.isCancelled {
+                do {
+                    let batch = try await relay.latest(channel: targetChannel, afterSeq: cursor, waitSec: 15)
+                    cursor = batch.nextSeq
+                    for item in batch.items where item.senderDeviceId.lowercased() != senderDeviceID {
+                        if item.kind == .image && !allowImages { continue }
+                        do {
+                            let payload = try await relay.decryptItem(
+                                item,
+                                userID: userID,
+                                key: key,
+                                channel: targetChannel
+                            )
+                            await MainActor.run {
+                                guard let self, self.activeClipboardBindingKey == bindingSignature else { return }
+                                self.cloud.clipboardKeyMismatch = false
+                                switch item.kind {
+                                case .text:
+                                    if let text = payload.text {
+                                        _ = self.clipboardWatcher?.applyRemote(.text(text))
+                                    }
+                                case .image:
+                                    _ = self.clipboardWatcher?.applyRemote(.image(mime: payload.mime, data: payload.body))
+                                }
+                            }
+                        } catch ClipboardCryptoError.decryptionFailed {
+                            await MainActor.run {
+                                if targetChannel == .account {
+                                    self?.cloud.clipboardKeyMismatch = true
+                                }
+                            }
+                        } catch {
+                            continue
+                        }
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    try? await Task.sleep(for: .seconds(3))
+                }
+            }
+        }
     }
 
     private func keepNewestEnabledOnly() {
@@ -790,6 +1198,62 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             defaults.set(enabled, forKey: dictionaryKey(user))
             syncDictionaryFlag()
             if enabled, let engine { Task { await engine.schedule(.manual, after: 0) } }
+        }
+        cloud.onSetSnippetsSync = { [weak self] enabled in
+            guard let self else { return }
+            model.settings.snippetsSyncEnabled = enabled
+            shared.snippetsWanted = enabled
+            if enabled, let engine { Task { await engine.schedule(.manual, after: 0) } }
+        }
+        cloud.onGenerateClipboardKey = { [weak self] in
+            guard let self, let store = clipboardKeyStore else { return }
+            let l = model.settings.interfaceLanguage
+            do {
+                let key = ClipboardCrypto.generateMasterKey()
+                try store.saveKey(key)
+                cloud.clipboardKeyMismatch = false
+                reloadClipboardKeySummary()
+                cloud.clipboardStatusMessage = l.text("已生成新的 256 位端到端加密主密钥。", "Generated a new 256-bit E2EE master key.")
+                refreshClipboardRelayState()
+            } catch {
+                cloud.clipboardStatusMessage = error.localizedDescription
+            }
+        }
+        cloud.onImportClipboardKey = { [weak self] raw in
+            guard let self, let store = clipboardKeyStore else { return false }
+            let l = model.settings.interfaceLanguage
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                let key = try ClipboardCrypto.decodeRecoveryCode(trimmed)
+                try store.saveKey(key)
+                cloud.clipboardKeyMismatch = false
+                reloadClipboardKeySummary()
+                cloud.clipboardStatusMessage = l.text("主密钥导入成功，已可正常加解密跨端剪贴板。", "Master key imported successfully.")
+                refreshClipboardRelayState()
+                return true
+            } catch {
+                cloud.clipboardStatusMessage = l.text("恢复码格式或校验和无效，请核对 55 位字符。", "Invalid recovery code or checksum.")
+                return false
+            }
+        }
+        cloud.onClearClipboardKey = { [weak self] in
+            guard let self else { return }
+            try? clipboardKeyStore?.clearKey()
+            reloadClipboardKeySummary()
+            refreshClipboardRelayState()
+        }
+        cloud.onClaimPairingCode = { [weak self] code in
+            self?.claimPairingCode(code)
+        }
+        cloud.onCancelPairing = { [weak self] in
+            guard let self else { return }
+            pairingTask?.cancel()
+            pairingTask = nil
+            cloud.pairingState = .idle
+        }
+        cloud.onDisconnectTemporaryPairing = { [weak self] in
+            guard let self else { return }
+            Task { await self.disconnectTemporaryPairingIfAny() }
         }
         cloud.onSetHistorySync = { [weak self] enabled, removeCopies in
             guard let self else { return }

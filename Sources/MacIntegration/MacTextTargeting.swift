@@ -5,15 +5,28 @@ import DictationContracts
 import OSLog
 
 @MainActor
-public final class MacTextTargeting: TextTargeting {
+public final class MacTextTargeting: StreamingTextTargeting {
+    nonisolated public static let streamingThrottleInterval: TimeInterval = 0.10
+    nonisolated public static let maxUnicodeUnitsPerEvent = 20
+    nonisolated public static let maxTypedSuffixCharacters = 32
+
     private let maximumSelectionLength = 4_000
     private let observationLength = 48
+    private let precedingScalarLimit = ContextSanitizer.precedingLimit
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "writeback")
     private var snapshot: Snapshot?
     private var deferredEditor: DeferredEditor?
+    private var implicitRewriteTarget: ImplicitRewriteSnapshot?
+    private var streamingState: StreamingSessionState?
     private var preparedApplication: NSRunningApplication?
     private var delivering = false
     private var correction: (observer: MacCorrectionObservation, focus: Focus, placeholder: String?)?
+
+    /// Test hook allowing unit tests to inspect synthesized CGEvents without posting to the live Mac session.
+    public var keyboardEventPoster: ((CGEvent) -> Void)?
+
+    /// Test hook allowing unit tests to exercise live streaming and disturbance circuit-breaking without live AX focus.
+    var simulatedStreamingFocusValid: (() -> Bool)?
 
     /// Original, submitted span, chronological anchor IDs, enter/send/search.
     /// Unmodified submissions are eligible for history without dictionary work.
@@ -116,7 +129,8 @@ public final class MacTextTargeting: TextTargeting {
             appName: appName,
             bundleIdentifier: bundle,
             isEditable: true,
-            selectedText: state.selectionText
+            selectedText: state.selectionText,
+            precedingText: readPrecedingContext(in: focus.field, state: state)
         )
         let menuOnly = capability == .menuOnly || state.caret == .emptyEditor
         let textAtCapture = state.editorContents ?? completeCorrectionContext(state)
@@ -239,6 +253,8 @@ public final class MacTextTargeting: TextTargeting {
     ) async -> DeliveryResult {
         let pasteboard = NSPasteboard.general
         guard !text.isEmpty else { return .previewRequired }
+        MacClipboardPauseGate.shared.beginPause()
+        defer { MacClipboardPauseGate.shared.endPause(currentChangeCount: pasteboard.changeCount) }
         let saved: ClipboardSnapshot
         do {
             saved = try await stableClipboard(valid: valid) {
@@ -250,6 +266,8 @@ public final class MacTextTargeting: TextTargeting {
             return .previewRequired
         }
         let pending = NSPasteboardItem()
+        // Mark temporary writeback pasteboard entries as TransientType so clipboard managers and our own watcher ignore them (`P1-1`).
+        _ = pending.setData(Data(), forType: SystemMacPasteboardAdapter.transientType)
         guard pending.setString(text, forType: .string), !Task.isCancelled,
               pasteboard.changeCount == saved.changeCount else { return .previewRequired }
         let cleared = pasteboard.clearContents()
@@ -364,12 +382,658 @@ public final class MacTextTargeting: TextTargeting {
     public func discard(_ anchor: FocusAnchor) {
         if snapshot?.id == anchor.id { snapshot = nil }
         if deferredEditor?.id == anchor.id { deferredEditor = nil }
+        if implicitRewriteTarget?.anchor.id == anchor.id { implicitRewriteTarget = nil }
+        if streamingState?.anchor.id == anchor.id { teardownStreamingState() }
     }
 
     public func stopObservingCorrection() {
         let observer = correction?.observer
         correction = nil
         observer?.stop()
+    }
+
+    // MARK: - P0-2 Preceding Context (<= 0.3 s, focused element only)
+
+    private func readPrecedingContext(in field: AXUIElement, state: FieldState) -> String? {
+        AXUIElementSetMessagingTimeout(field, 0.25)
+        if state.caret == .emptyEditor {
+            return ""
+        }
+        if let selection = state.selection {
+            if selection.location == 0 {
+                return ""
+            }
+            let maxUTF16 = min(selection.location, precedingScalarLimit * 2)
+            let range = CFRange(location: selection.location - maxUTF16, length: maxUTF16)
+            if let slice = readText(in: field, range: range, info: textInfo(in: field)) {
+                return ContextSanitizer.lastScalars(slice, precedingScalarLimit)
+            }
+            if let storage = shortValue(in: field), range.location + range.length <= storage.length {
+                let slice = storage.substring(with: NSRange(location: range.location, length: range.length))
+                return ContextSanitizer.lastScalars(slice, precedingScalarLimit)
+            }
+            return nil
+        }
+        if let contents = state.editorContents {
+            return contents.isEmpty ? "" : ContextSanitizer.lastScalars(contents, precedingScalarLimit)
+        }
+        return nil
+    }
+
+    // MARK: - P1-2 60 s No-Selection Implicit Voice Rewrite
+
+    public func captureImplicitRewriteSelection() -> (anchor: FocusAnchor, text: String)? {
+        implicitRewriteTarget = nil
+        guard AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              let correction,
+              let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier == correction.focus.pid,
+              !Self.isCredentialApp(application.bundleIdentifier),
+              !Self.isTerminal(application.bundleIdentifier),
+              let current = focusedField(in: application),
+              correction.focus.matches(current),
+              !isSecureField(current.field) else {
+            return nil
+        }
+        let web = usesWebEditor(current)
+        let capability = writebackCapability(of: current.field, web: web)
+        guard capability != .denied,
+              let active = correction.observer.activeImplicitSelection() else {
+            return nil
+        }
+        let appName = application.localizedName ?? application.bundleIdentifier ?? "Unknown app"
+        let anchor = FocusAnchor(
+            id: UUID(),
+            appName: appName,
+            bundleIdentifier: application.bundleIdentifier,
+            isEditable: true,
+            isProtected: false,
+            selectedText: active.currentText
+        )
+        implicitRewriteTarget = ImplicitRewriteSnapshot(
+            anchor: anchor,
+            focus: current,
+            web: web,
+            menuOnly: capability == .menuOnly,
+            span: active.span,
+            expectedText: active.currentText
+        )
+        return (anchor, active.currentText)
+    }
+
+    public func deliverImplicitRewrite(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult {
+        guard !delivering,
+              !Task.isCancelled,
+              !text.isEmpty,
+              let implicit = implicitRewriteTarget,
+              implicit.anchor.id == anchor.id else {
+            return .previewRequired
+        }
+        implicitRewriteTarget = nil
+        delivering = true
+        defer { delivering = false }
+
+        guard AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier == implicit.focus.pid,
+              let current = focusedField(in: application),
+              implicit.focus.matches(current),
+              !isSecureField(current.field),
+              let rawContents = boundedEditorContents(in: current.field, readWebChildren: implicit.web) else {
+            return .previewRequired
+        }
+        let normalizedContents = implicit.web ? normalizeWebLineEndings(rawContents) : rawContents
+        guard implicit.span.editedText(in: normalizedContents) == implicit.expectedText else {
+            logger.notice("implicit rewrite aborted: dictated span changed since capture")
+            return .previewRequired
+        }
+        guard !implicit.web, isSettable(kAXSelectedTextRangeAttribute, in: current.field) else {
+            return .previewRequired
+        }
+
+        let startOffset = implicit.span.utf16PrefixCount
+        let replaceLength = implicit.expectedText.utf16.count
+        guard startOffset >= 0,
+              replaceLength > 0,
+              rawContents.utf16.count >= startOffset + replaceLength else {
+            return .previewRequired
+        }
+        var targetRange = CFRange(location: startOffset, length: replaceLength)
+        guard let rangeVal = AXValueCreate(.cfRange, &targetRange),
+              AXUIElementSetAttributeValue(current.field, kAXSelectedTextRangeAttribute as CFString, rangeVal) == .success,
+              let verifiedRange = selectionRange(in: current.field),
+              verifiedRange.location == startOffset,
+              verifiedRange.length == replaceLength,
+              let state = fieldState(in: current.field, web: false, includeSelection: true),
+              state.selectionText == implicit.expectedText else {
+            return .previewRequired
+        }
+
+        stopObservingCorrection()
+        let snap = Snapshot(
+            id: anchor.id,
+            focus: current,
+            state: state,
+            web: false,
+            menuOnly: implicit.menuOnly,
+            textAtCapture: rawContents
+        )
+        let delivery: DeliveryResult
+        if isSettable(kAXSelectedTextAttribute, in: current.field) {
+            let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, text as CFString)
+            if status == .success {
+                delivery = await observeDelivery(text, target: snap, transport: .selectedText, replacing: true)
+            } else if canUsePasteAfterSelectedTextError(status) {
+                delivery = await paste(text, into: snap, replaceSelection: true)
+            } else {
+                delivery = .unknown
+            }
+        } else {
+            delivery = await paste(text, into: snap, replaceSelection: true)
+        }
+        if delivery == .inserted || delivery == .pasteRequested {
+            // Re-arm observation for the rewritten span so further follow-ups remain possible.
+            let emptySelection = FieldState(
+                caret: .offsets(location: startOffset, length: 0),
+                characterCount: rawContents.utf16.count - replaceLength,
+                beforeCaret: state.beforeCaret,
+                afterCaret: state.afterCaret,
+                selectionText: nil,
+                editorContents: nil
+            )
+            var baseUTF16 = Array(rawContents.utf16)
+            baseUTF16.removeSubrange(startOffset..<(startOffset + replaceLength))
+            let strippedBefore = String(decoding: baseUTF16, as: UTF16.self)
+            let postSnap = Snapshot(
+                id: anchor.id,
+                focus: current,
+                state: emptySelection,
+                web: false,
+                menuOnly: implicit.menuOnly,
+                textAtCapture: strippedBefore
+            )
+            armCorrectionObservation(for: text, in: postSnap, awaitingPasteReadback: delivery == .pasteRequested)
+        }
+        return delivery
+    }
+
+    // MARK: - P0-1 Direct-to-Cursor StreamingTextTargeting
+
+    public func beginStreaming(at anchor: FocusAnchor) -> Bool {
+        guard !delivering,
+              streamingState == nil,
+              anchor.isEditable,
+              !anchor.isProtected else {
+            return false
+        }
+        if let simulated = simulatedStreamingFocusValid {
+            guard simulated() else { return false }
+            let dummyElement = AXUIElementCreateSystemWide()
+            let dummyFocus = Focus(pid: ProcessInfo.processInfo.processIdentifier, field: dummyElement, window: dummyElement)
+            let dummyState = FieldState(
+                caret: .offsets(location: 0, length: 0),
+                characterCount: 0,
+                beforeCaret: "",
+                afterCaret: "",
+                selectionText: nil,
+                editorContents: ""
+            )
+            let snap = Snapshot(id: anchor.id, focus: dummyFocus, state: dummyState, web: false, menuOnly: false, textAtCapture: "")
+            let state = StreamingSessionState(anchor: anchor, target: snap, simulated: true)
+            streamingState = state
+            return true
+        }
+        guard deferredEditor == nil,
+              var target = snapshot,
+              target.id == anchor.id,
+              !target.menuOnly,
+              target.state.selection.map({ $0.length == 0 }) ?? true,
+              keyboardEventPoster != nil || CGPreflightPostEventAccess(),
+              validatedFocus(target, includeSelection: false) != nil else {
+            return false
+        }
+        if let correction, correction.focus.matches(target.focus), let before = target.textAtCapture {
+            target.prior = correction.observer.continuation(matching: target.web ? normalizeWebLineEndings(before) : before)
+            if target.prior != nil, target.placeholder == nil { target.placeholder = correction.placeholder }
+        }
+        stopObservingCorrection()
+        snapshot = nil
+        let state = StreamingSessionState(anchor: anchor, target: target)
+        armStreamingDisturbanceMonitors(state)
+        streamingState = state
+        return true
+    }
+
+    public func updateStreaming(_ text: StreamingTranscript) {
+        guard let state = streamingState, !state.disturbed else { return }
+        state.latestTranscript = text
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - state.lastFlushAt
+        if elapsed >= Self.streamingThrottleInterval {
+            state.throttleTimer?.invalidate()
+            state.throttleTimer = nil
+            flushStreamingTick()
+        } else if state.throttleTimer == nil {
+            let remaining = max(0.01, Self.streamingThrottleInterval - elapsed)
+            let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.streamingState?.throttleTimer = nil
+                    self?.flushStreamingTick()
+                }
+            }
+            timer.tolerance = 0.01
+            RunLoop.main.add(timer, forMode: .common)
+            state.throttleTimer = timer
+        }
+    }
+
+    public func finishStreaming(_ final: String) async -> DeliveryResult {
+        guard let state = streamingState else { return .previewRequired }
+        teardownStreamingMonitors(state)
+        streamingState = nil
+        guard !Task.isCancelled else { return .previewRequired }
+
+        if final.isEmpty {
+            if !state.disturbed, isStreamingFocusValid(state) {
+                let undo = state.plan.removeAll()
+                postStreamingEvents(Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false))
+            }
+            return .inserted
+        }
+
+        guard !state.disturbed, isStreamingFocusValid(state) else {
+            logger.notice("streaming finish routed to preview: disturbed=\(state.disturbed, privacy: .public)")
+            return .previewRequired
+        }
+
+        let previouslyWritten = state.plan.written
+        let edit = state.plan.finish(final)
+        if edit.isEmpty {
+            if !state.simulated {
+                armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: false)
+            }
+            return .inserted
+        }
+
+        delivering = true
+        defer { delivering = false }
+
+        // Path A: Native verified AXSelectedText suffix replacement with mandatory read-back check.
+        if !state.simulated,
+           !state.target.web,
+           let outcome = await tryNativeSelectedTextSuffixFix(edit: edit, previouslyWritten: previouslyWritten, final: final, target: state.target) {
+            if outcome == .inserted {
+                armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: false)
+            }
+            return outcome
+        }
+
+        // Path B: Backspace suffix + Unicode typing (single-line <= 32 chars) or clipboard paste (multiline / > 32 chars).
+        guard !state.disturbed,
+              isStreamingFocusValid(state),
+              state.simulated || keyboardEventPoster != nil || CGPreflightPostEventAccess() else {
+            return .previewRequired
+        }
+
+        if edit.deleteCount > 0 {
+            postStreamingEvents(Self.makeStreamingEvents(deleteCount: edit.deleteCount, insert: "", allowNewlines: false))
+        }
+
+        if !edit.insert.isEmpty {
+            let requiresPaste = !state.simulated && (
+                edit.insert.contains(where: \.isNewline) || edit.insert.count > Self.maxTypedSuffixCharacters
+            )
+            if requiresPaste {
+                if edit.deleteCount > 0 {
+                    await waitForDelivery(milliseconds: 25)
+                }
+                let pasteOutcome = await pasteStreamingSuffix(edit.insert, into: state.target)
+                if pasteOutcome == .inserted || pasteOutcome == .pasteRequested {
+                    armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: true)
+                }
+                return pasteOutcome
+            } else {
+                // In simulated mode or short single-line suffix, synthesize Unicode CGEvents directly.
+                postStreamingEvents(Self.makeStreamingEvents(
+                    deleteCount: 0,
+                    insert: edit.insert,
+                    allowNewlines: state.simulated
+                ))
+            }
+        }
+
+        if !state.simulated {
+            armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: true)
+        }
+        return .inserted
+    }
+
+    public func abortStreaming(removingText: Bool) async {
+        guard let state = streamingState else { return }
+        teardownStreamingMonitors(state)
+        streamingState = nil
+        if removingText, !state.disturbed, isStreamingFocusValid(state) {
+            let undo = state.plan.removeAll()
+            if undo.deleteCount > 0 {
+                postStreamingEvents(Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false))
+            }
+        }
+    }
+
+    public func retractStreamingForBatchFallback() async -> Bool {
+        guard let state = streamingState else { return false }
+        teardownStreamingMonitors(state)
+        streamingState = nil
+        guard !state.disturbed, isStreamingFocusValid(state) else { return false }
+        let undo = state.plan.removeAll()
+        if undo.deleteCount > 0 {
+            postStreamingEvents(Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false))
+        }
+        if !state.simulated {
+            snapshot = state.target
+        }
+        return true
+    }
+
+    func simulateStreamingDisturbance(reason: String = "test") {
+        noteStreamingDisturbance(reason: reason)
+    }
+
+    private func teardownStreamingState() {
+        if let state = streamingState {
+            teardownStreamingMonitors(state)
+            streamingState = nil
+        }
+    }
+
+    private func teardownStreamingMonitors(_ state: StreamingSessionState) {
+        state.throttleTimer?.invalidate()
+        state.throttleTimer = nil
+        if let monitor = state.eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            state.eventMonitor = nil
+        }
+        if let local = state.localMonitor {
+            NSEvent.removeMonitor(local)
+            state.localMonitor = nil
+        }
+    }
+
+    private func armStreamingDisturbanceMonitors(_ state: StreamingSessionState) {
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+        state.eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            let isOwn = event.cgEvent.map { WritebackEvent.isOwn($0) } ?? false
+            let type = event.type
+            let keyCode = type == .keyDown ? event.keyCode : 0
+            MainActor.assumeIsolated {
+                self?.handleStreamingMonitorEvent(type: type, keyCode: keyCode, isOwn: isOwn)
+            }
+        }
+        state.localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.noteStreamingDisturbance(reason: "local_mouse_down")
+            }
+            return event
+        }
+    }
+
+    private func handleStreamingMonitorEvent(type: NSEvent.EventType, keyCode: UInt16, isOwn: Bool) {
+        guard streamingState != nil, !isOwn else { return }
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            noteStreamingDisturbance(reason: "mouse_down")
+        case .keyDown:
+            noteStreamingDisturbance(reason: "user_key_\(keyCode)")
+        default:
+            break
+        }
+    }
+
+    private func noteStreamingDisturbance(reason: String) {
+        guard let state = streamingState, !state.disturbed else { return }
+        state.disturbed = true
+        state.throttleTimer?.invalidate()
+        state.throttleTimer = nil
+        logger.notice("streaming circuit breaker tripped reason=\(reason, privacy: .public) anchor=\(state.anchor.id.uuidString, privacy: .public)")
+    }
+
+    private func flushStreamingTick() {
+        guard let state = streamingState,
+              !state.disturbed,
+              let latest = state.latestTranscript else { return }
+        guard isStreamingFocusValid(state) else {
+            noteStreamingDisturbance(reason: "focus_invalid")
+            return
+        }
+        guard let edit = state.plan.update(latest.text) else { return }
+        let events = Self.makeStreamingEvents(deleteCount: edit.deleteCount, insert: edit.insert, allowNewlines: false)
+        postStreamingEvents(events)
+        state.lastFlushAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func isStreamingFocusValid(_ state: StreamingSessionState) -> Bool {
+        if state.simulated {
+            return simulatedStreamingFocusValid?() ?? true
+        }
+        return currentStreamingFocus(state.target) != nil
+    }
+
+    private func currentStreamingFocus(_ target: Snapshot) -> Focus? {
+        guard AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              let application = NSWorkspace.shared.frontmostApplication,
+              application.processIdentifier == target.focus.pid,
+              let current = focusedField(in: application),
+              target.focus.matches(current),
+              !isSecureField(current.field) else {
+            return nil
+        }
+        let capability = writebackCapability(of: current.field, web: target.web)
+        guard capability != .denied, capability != .menuOnly else {
+            return nil
+        }
+        return current
+    }
+
+    private func tryNativeSelectedTextSuffixFix(
+        edit: TextEdit,
+        previouslyWritten: String,
+        final: String,
+        target: Snapshot
+    ) async -> DeliveryResult? {
+        guard let current = currentStreamingFocus(target),
+              isSettable(kAXSelectedTextRangeAttribute, in: current.field),
+              isSettable(kAXSelectedTextAttribute, in: current.field),
+              let caret = selectionRange(in: current.field),
+              caret.length == 0 else {
+            return nil
+        }
+        let deletedSuffix = String(previouslyWritten.suffix(edit.deleteCount))
+        let deleteUTF16 = deletedSuffix.utf16.count
+        guard caret.location >= deleteUTF16 else { return nil }
+        let replaceStart = caret.location - deleteUTF16
+        if deleteUTF16 > 0 {
+            let info = textInfo(in: current.field)
+            guard readText(in: current.field, range: CFRange(location: replaceStart, length: deleteUTF16), info: info) == deletedSuffix else {
+                return nil
+            }
+            var range = CFRange(location: replaceStart, length: deleteUTF16)
+            guard let rangeValue = AXValueCreate(.cfRange, &range),
+                  AXUIElementSetAttributeValue(current.field, kAXSelectedTextRangeAttribute as CFString, rangeValue) == .success,
+                  let selected = selectionRange(in: current.field),
+                  selected.location == replaceStart,
+                  selected.length == deleteUTF16 else {
+                return nil
+            }
+        }
+        let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, edit.insert as CFString)
+        if status != .success {
+            return canUsePasteAfterSelectedTextError(status) ? nil : .unknown
+        }
+        // Mandatory read-back verification (`Mac V1.2 §3.4` / Sprint 0): never double-write if unconfirmed.
+        let insertedLen = edit.insert.utf16.count
+        for delay in [0, 80] {
+            if delay > 0 { await waitForDelivery(milliseconds: delay) }
+            guard let checkFocus = currentStreamingFocus(target) else { return .unknown }
+            if insertedLen == 0 {
+                if let afterCaret = selectionRange(in: checkFocus.field),
+                   afterCaret.location == replaceStart && afterCaret.length == 0 {
+                    return .inserted
+                }
+            } else {
+                let info = textInfo(in: checkFocus.field)
+                if readText(in: checkFocus.field, range: CFRange(location: replaceStart, length: insertedLen), info: info) == edit.insert {
+                    return .inserted
+                }
+            }
+            if let before = target.textAtCapture,
+               let after = boundedEditorContents(in: checkFocus.field, readWebChildren: false),
+               editorReceipt(final, before: before, after: after, range: target.state.selection).confirmsInsertion {
+                return .inserted
+            }
+        }
+        return .unknown
+    }
+
+    private func pasteStreamingSuffix(_ suffix: String, into target: Snapshot) async -> DeliveryResult {
+        let preferKeyboard = !target.menuOnly && CGPreflightPostEventAccess() && PasteShortcut.currentKeyCode() != nil
+        let menuItem = preferKeyboard ? nil : pasteMenuItem(pid: target.focus.pid)
+        if menuItem == nil {
+            for _ in 0..<8 {
+                if Task.isCancelled || !physicalPasteModifiersHeld() { break }
+                await waitForDelivery(milliseconds: 25)
+            }
+        }
+        return await withPasteboard(suffix, valid: {
+            self.currentStreamingFocus(target) != nil
+        }) { pasteboard, ownedCount in
+            guard self.currentStreamingFocus(target) != nil,
+                  !Task.isCancelled,
+                  pasteboard.changeCount == ownedCount,
+                  !IsSecureEventInputEnabled(),
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == target.focus.pid else {
+                return .previewRequired
+            }
+            if let menuItem, self.attribute(kAXEnabledAttribute, in: menuItem) as? Bool == true {
+                let status = AXUIElementPerformAction(menuItem, kAXPressAction as CFString)
+                if status == .success || status == .cannotComplete {
+                    await self.waitForDelivery(milliseconds: 120)
+                    return status == .success ? .inserted : .unknown
+                }
+                guard canUseKeyPasteAfterMenuError(status) else { return .unknown }
+            }
+            guard CGPreflightPostEventAccess(),
+                  !self.physicalPasteModifiersHeld(),
+                  let keyCode = PasteShortcut.currentKeyCode(),
+                  let events = self.makePasteEvents(keyCode: keyCode) else {
+                return .previewRequired
+            }
+            events.down.post(tap: .cgSessionEventTap)
+            events.up.post(tap: .cgSessionEventTap)
+            await self.waitForDelivery(milliseconds: 120)
+            return .inserted
+        }
+    }
+
+    private func postStreamingEvents(_ events: [CGEvent]) {
+        for event in events {
+            if let keyboardEventPoster {
+                keyboardEventPoster(event)
+            } else {
+                event.post(tap: .cgSessionEventTap)
+            }
+        }
+    }
+
+    /// Synthesizes `.privateState` Unicode typing and Backspace CGEvents with cleared flags (`event.flags = []`),
+    /// self-event marker, `<= 20` UTF-16 code units per event without splitting surrogate pairs, and newline stripping.
+    public static func makeStreamingEvents(
+        deleteCount: Int,
+        insert: String,
+        allowNewlines: Bool = false
+    ) -> [CGEvent] {
+        guard let source = CGEventSource(stateID: .privateState) else { return [] }
+        var events: [CGEvent] = []
+        if deleteCount > 0 {
+            events.reserveCapacity(deleteCount * 2 + 4)
+            for _ in 0..<deleteCount {
+                guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Delete), keyDown: true),
+                      let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Delete), keyDown: false) else {
+                    continue
+                }
+                down.flags = []
+                up.flags = []
+                WritebackEvent.markOwn(down)
+                WritebackEvent.markOwn(up)
+                events.append(down)
+                events.append(up)
+            }
+        }
+
+        let visible: String
+        if allowNewlines {
+            visible = insert
+        } else if let newline = insert.firstIndex(where: \.isNewline) {
+            visible = String(insert[..<newline])
+        } else {
+            visible = insert
+        }
+        guard !visible.isEmpty else { return events }
+
+        let chunks = utf16Chunks(of: visible, maxUnits: maxUnicodeUnitsPerEvent)
+        for var chunk in chunks where !chunk.isEmpty {
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                continue
+            }
+            down.flags = []
+            up.flags = []
+            down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            WritebackEvent.markOwn(down)
+            WritebackEvent.markOwn(up)
+            events.append(down)
+            events.append(up)
+        }
+        return events
+    }
+
+    static func utf16Chunks(of text: String, maxUnits: Int = maxUnicodeUnitsPerEvent) -> [[UniChar]] {
+        let limit = max(2, maxUnits)
+        var result: [[UniChar]] = []
+        var current: [UniChar] = []
+        current.reserveCapacity(limit)
+
+        func flush() {
+            if !current.isEmpty {
+                result.append(current)
+                current = []
+                current.reserveCapacity(limit)
+            }
+        }
+
+        for character in text {
+            let units = Array(String(character).utf16)
+            if units.count <= limit {
+                if current.count + units.count > limit {
+                    flush()
+                }
+                current.append(contentsOf: units)
+            } else {
+                // Mega-grapheme cluster (> 20 UTF-16 units): split strictly on Unicode.Scalar boundaries so no surrogate pair is ever split.
+                for scalar in character.unicodeScalars {
+                    let scalarUnits = Array(String(scalar).utf16)
+                    if current.count + scalarUnits.count > limit {
+                        flush()
+                    }
+                    current.append(contentsOf: scalarUnits)
+                }
+            }
+        }
+        flush()
+        return result
     }
 
     private func armCorrectionObservation(for text: String, in target: Snapshot, awaitingPasteReadback: Bool = false) {
@@ -651,6 +1315,34 @@ public final class MacTextTargeting: TextTargeting {
         let id: UUID
         let focus: Focus
         let contents: String?
+    }
+
+    private struct ImplicitRewriteSnapshot {
+        let anchor: FocusAnchor
+        let focus: Focus
+        let web: Bool
+        let menuOnly: Bool
+        let span: DictatedCorrectionSpan
+        let expectedText: String
+    }
+
+    private final class StreamingSessionState {
+        let anchor: FocusAnchor
+        var target: Snapshot
+        let simulated: Bool
+        var plan = StreamingTextPlan()
+        var latestTranscript: StreamingTranscript?
+        var throttleTimer: Timer?
+        var lastFlushAt: TimeInterval = 0
+        var eventMonitor: Any?
+        var localMonitor: Any?
+        var disturbed = false
+
+        init(anchor: FocusAnchor, target: Snapshot, simulated: Bool = false) {
+            self.anchor = anchor
+            self.target = target
+            self.simulated = simulated
+        }
     }
 
     private struct Focus {
@@ -1522,12 +2214,20 @@ private enum WritebackTransport: String {
 enum WritebackEvent {
     private static let marker = Int64.random(in: 1...Int64.max)
 
-    static func markPaste(_ event: CGEvent) {
+    static func markOwn(_ event: CGEvent) {
         event.setIntegerValueField(.eventSourceUserData, value: marker)
     }
 
-    static func isOwnPaste(_ event: CGEvent) -> Bool {
+    static func isOwn(_ event: CGEvent) -> Bool {
         event.getIntegerValueField(.eventSourceUserData) == marker
+    }
+
+    static func markPaste(_ event: CGEvent) {
+        markOwn(event)
+    }
+
+    static func isOwnPaste(_ event: CGEvent) -> Bool {
+        isOwn(event)
     }
 }
 

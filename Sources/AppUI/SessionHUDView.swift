@@ -20,6 +20,9 @@ struct ThinkingSweep {
 public final class SessionHUDModel: ObservableObject {
     @Published public private(set) var phase: SessionPhase = .idle
     @Published public private(set) var isOffline = false
+    @Published public var isPureOfflineLocked = false
+    @Published public var isWhispering = false
+    @Published public var streamingCaption: String?
     @Published private(set) var sweep: ThinkingSweep?
     private var completion: Task<Void, Never>?
     @Published public var countdown: Int?
@@ -32,6 +35,9 @@ public final class SessionHUDModel: ObservableObject {
         completion?.cancel()
         completion = nil
         isOffline = snapshot.isOffline
+        isPureOfflineLocked = snapshot.isPureOfflineLocked
+        isWhispering = snapshot.isWhispering
+        streamingCaption = snapshot.streamingCaption
         let now = ProcessInfo.processInfo.systemUptime
         let next = snapshot.phase
         if next == .processing || next == .delivering {
@@ -60,6 +66,19 @@ public final class SessionHUDModel: ObservableObject {
 public struct SessionHUDView: View {
     public static let size = CGSize(width: 144, height: 40)
 
+    public static func preferredSize(for model: SessionHUDModel) -> CGSize {
+        if let caption = model.streamingCaption, !caption.isEmpty {
+            return CGSize(width: 344, height: 60)
+        }
+        if model.phase == .recording && (model.isPureOfflineLocked || model.isWhispering) {
+            return CGSize(width: model.isPureOfflineLocked && model.isWhispering ? 268 : 216, height: 40)
+        }
+        if (model.phase == .processing || model.phase == .delivering) && model.isPureOfflineLocked {
+            return CGSize(width: 156, height: 40)
+        }
+        return size
+    }
+
     @ObservedObject private var model: SessionHUDModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -81,24 +100,75 @@ public struct SessionHUDView: View {
     }
 
     public var body: some View {
+        let currentSize = Self.preferredSize(for: model)
         Group {
             switch model.phase {
             case .recording:
-                recordingControls
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .modifier(HUDSurface())
+                VStack(spacing: 4) {
+                    if let caption = model.streamingCaption, !caption.isEmpty {
+                        Text(caption)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(HUDStyle.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                    }
+                    recordingControls
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(HUDSurface())
             case .processing, .delivering:
-                thinkingStatus
+                VStack(spacing: 4) {
+                    if let caption = model.streamingCaption, !caption.isEmpty {
+                        Text(caption)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(HUDStyle.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .modifier(HUDSurface())
+                    }
+                    thinkingStatus
+                }
             case .idle, .preview, .failed:
                 Color.clear.accessibilityHidden(true)
             }
         }
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: currentSize.width, height: currentSize.height)
     }
 
     private var recordingControls: some View {
         HStack(spacing: 6) {
             HUDIconButton(icon: "xmark", title: language.text("取消录音", "Cancel recording"), action: onCancel)
+            if model.isPureOfflineLocked {
+                HStack(spacing: 3) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(language.text("单机离线", "Offline"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(HUDStyle.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(HUDStyle.accent.opacity(0.15), in: Capsule())
+                .accessibilityLabel(language.text("单机纯离线隐私锁已开启", "Pure offline lock active"))
+            }
+            if model.isWhispering {
+                HStack(spacing: 3) {
+                    Image(systemName: "ear.and.waveform")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(language.text("耳语增强", "Whisper"))
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(HUDStyle.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.10), in: Capsule())
+                .accessibilityLabel(language.text("耳语增强已激活", "Whisper boost active"))
+            }
             if let seconds = model.countdown {
                 Text(String(format: "0:%02d", seconds))
                     .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit())
@@ -132,7 +202,14 @@ public struct SessionHUDView: View {
 
     private var thinkingStatus: some View {
         HStack(spacing: 5) {
-            if model.isOffline {
+            if model.isPureOfflineLocked {
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HUDStyle.accent)
+                Text(language.text("单机离线", "Offline"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HUDStyle.accent)
+            } else if model.isOffline {
                 Image(systemName: "icloud.slash")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(HUDStyle.accent)
@@ -141,7 +218,7 @@ public struct SessionHUDView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(HUDStyle.primaryText)
         }
-        .frame(width: model.isOffline ? 116 : 96, height: 34)
+        .frame(width: model.isPureOfflineLocked ? 148 : (model.isOffline ? 116 : 96), height: 34)
         .background {
             if !reduceMotion, let sweep = model.sweep {
                 TimelineView(.animation(minimumInterval: 1.0 / 60)) { _ in

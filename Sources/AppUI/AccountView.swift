@@ -2,6 +2,7 @@ import AppKit
 import DictationContracts
 import Foundation
 import HeyTypeCloud
+import MacIntegration
 import SwiftUI
 
 enum AccountDeletionConfirmation {
@@ -52,6 +53,10 @@ extension ConsentKind {
     @State private var renamingDevice: CloudDevice?
     @State private var deviceNameDraft = ""
     @State private var removingDevice: CloudDevice?
+    @State private var pairingCodeDraft = ""
+    @State private var recoveryImportDraft = ""
+    @State private var showRecoverySecret = false
+    @State private var showImportRecovery = false
 
     init(model: PreferencesModel) {
         self.model = model
@@ -156,6 +161,106 @@ extension ConsentKind {
             }
             debugServerBanner
         }
+
+        temporaryPairingSection
+    }
+
+    // MARK: - Temporary 6-Digit Pairing (P2-4, Unauthenticated Desktop Claimer)
+
+    @ViewBuilder private var temporaryPairingSection: some View {
+        HTSettingsGroup(l.text("临时跨端剪贴板匹配（免登录 · 24 小时有效）", "Temporary Clipboard Pairing (No Sign-In · 24h)")) {
+            Text(l.text(
+                "在陌生或公用 Mac 上无需登录完整账号：打开已登录 HeyType 的手机端生成 6 位匹配码，核对 6 位校验短语（SAS）后即可建立端到端加密的临时剪贴板通道，断开即销毁全部密钥与令牌。",
+                "Use E2EE clipboard relay without signing in on this Mac: generate a 6-digit code on your signed-in phone, verify the 6-digit SAS code, and disconnect anytime to wipe all temporary keys."
+            ))
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
+            switch cloud.pairingState {
+            case .idle, .failed:
+                HStack(spacing: 8) {
+                    BorderedEntry(
+                        prompt: l.text("输入手机上的 6 位匹配码", "Enter 6-digit pairing code"),
+                        text: $pairingCodeDraft,
+                        symbol: "link.badge.plus"
+                    )
+                    .frame(maxWidth: 230)
+                    .onSubmit { submitPairingCode() }
+
+                    Button(l.text("发起临时连接", "Connect")) {
+                        submitPairingCode()
+                    }
+                    .buttonStyle(HTButtonStyle(primary: true))
+                    .disabled(pairingCodeDraft.filter(\.isNumber).count != 6 || model.settings.pureOfflineMode)
+                }
+                if case .failed(let msg) = cloud.pairingState {
+                    Text(msg).font(.callout).foregroundStyle(.red)
+                }
+            case .claiming:
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(l.text("正在建立安全握手…", "Establishing X25519 handshake…"))
+                        .foregroundStyle(HTTheme.muted)
+                    Spacer()
+                    Button(l.text("取消", "Cancel")) { cloud.onCancelPairing() }
+                }
+            case .awaitingApproval(let sas):
+                VStack(alignment: .leading, spacing: 8) {
+                    if let sas {
+                        HStack(spacing: 12) {
+                            Text(l.text("请在手机端核对校验码：", "Verify SAS on your phone:"))
+                                .foregroundStyle(HTTheme.muted)
+                            Text(sas)
+                                .font(.system(size: 22, weight: .bold, design: .monospaced))
+                                .foregroundStyle(HTTheme.accent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(l.text("正在等待手机端响应随机数…", "Waiting for phone nonce…"))
+                                .foregroundStyle(HTTheme.muted)
+                        }
+                    }
+                    HStack {
+                        Text(l.text("确认两边数字完全一致后，在手机上点击「允许连接」。",
+                                    "Confirm the digits match on both devices, then tap Approve on your phone."))
+                            .font(.caption)
+                            .foregroundStyle(HTTheme.muted)
+                        Spacer()
+                        Button(l.text("取消", "Cancel")) { cloud.onCancelPairing() }
+                    }
+                }
+            case .active(let label, let expiresAt):
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.laptopcomputer")
+                        .foregroundStyle(HTTheme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l.text("已建立临时加密剪贴板（\(label)）", "Temporary E2EE clipboard active (\(label))"))
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(l.text("权限范围：仅剪贴板（clipboard_only）· 到期时间 \(CloudDate.text(expiresAt, l))",
+                                    "Scope: clipboard_only · Expires \(CloudDate.text(expiresAt, l))"))
+                            .font(.caption)
+                            .foregroundStyle(HTTheme.muted)
+                    }
+                    Spacer()
+                    Button(l.text("断开并清除密钥", "Disconnect & Wipe"), role: .destructive) {
+                        cloud.onDisconnectTemporaryPairing()
+                    }
+                    .foregroundStyle(.red)
+                }
+                .padding(10)
+                .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+    }
+
+    private func submitPairingCode() {
+        let digits = pairingCodeDraft.filter(\.isNumber)
+        guard digits.count == 6 else { return }
+        cloud.onClaimPairingCode(digits)
     }
 
     // MARK: - Signed In
@@ -258,7 +363,34 @@ extension ConsentKind {
                     .labelsHidden()
                 }
             }
+
+            Divider()
+
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l.text("常用语同步", "Snippets sync")).font(.headline)
+                    Text(l.text("跨设备同步快捷触发短语（当前共 \(model.snippetEntries.count) 条）。",
+                                "Sync quick trigger snippets across devices (\(model.snippetEntries.count) saved)."))
+                        .font(.callout).foregroundStyle(HTTheme.muted)
+                }
+                Spacer()
+                Button(l.text("管理常用语…", "Manage…")) {
+                    model.settingsPage = .personalization
+                }
+                .controlSize(.small)
+                if !cloud.featureAvailable(.snippetsSync) {
+                    unavailableBadge
+                } else {
+                    Toggle("", isOn: Binding(
+                        get: { model.settings.snippetsSyncEnabled },
+                        set: { cloud.onSetSnippetsSync($0) }
+                    ))
+                    .labelsHidden()
+                }
+            }
         }
+
+        clipboardRelaySection
 
         HTSettingsGroup(l.text("已登录设备", "Devices")) {
             if cloud.activeDevices.isEmpty {
@@ -427,6 +559,132 @@ extension ConsentKind {
     }
 
     // MARK: - Helpers
+
+    @ViewBuilder private var clipboardRelaySection: some View {
+        HTSettingsGroup(l.text("端到端加密跨端剪贴板", "End-to-End Encrypted Clipboard Relay")) {
+            if !cloud.featureAvailable(.clipboardRelay) {
+                HStack {
+                    Text(l.text("服务端尚未对此账号开启跨端剪贴板功能。", "Clipboard relay is not enabled on the server yet."))
+                        .foregroundStyle(HTTheme.muted)
+                    Spacer()
+                    unavailableBadge
+                }
+            } else {
+                Toggle(
+                    l.text("开启跨设备剪贴板接力（AES-256-GCM 端到端加密，服务端零明文）",
+                           "Enable E2EE Clipboard Relay across devices (AES-256-GCM)"),
+                    isOn: $model.settings.clipboardRelayEnabled
+                )
+                Toggle(
+                    l.text("同时同步截图与复制的图片（PNG / JPEG ≤ 10 MB）",
+                           "Also relay screenshots & copied images (PNG / JPEG ≤ 10 MB)"),
+                    isOn: $model.settings.clipboardRelayImages
+                )
+                .disabled(!model.settings.clipboardRelayEnabled)
+
+                if cloud.clipboardKeyMismatch {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.slash.fill").foregroundStyle(.orange)
+                        Text(l.text("检测到远端剪贴板密钥不一致，无法解密。请导入另一台设备的 55 位恢复码。",
+                                    "Remote clipboard key mismatch. Import the 55-character recovery code from your other device."))
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label(
+                            cloud.hasClipboardKey
+                                ? l.text("本机已配置端到端加密主密钥", "E2EE master key configured on this Mac")
+                                : l.text("尚未生成或导入加密主密钥", "No E2EE master key configured yet"),
+                            systemImage: cloud.hasClipboardKey ? "checkmark.shield.fill" : "key"
+                        )
+                        .foregroundStyle(cloud.hasClipboardKey ? HTTheme.accent : HTTheme.muted)
+
+                        Spacer()
+
+                        if !cloud.hasClipboardKey {
+                            Button(l.text("生成新主密钥", "Generate Key")) {
+                                cloud.onGenerateClipboardKey()
+                                showRecoverySecret = true
+                            }
+                            .buttonStyle(HTButtonStyle(primary: true))
+                            .controlSize(.small)
+                        } else {
+                            Button(showRecoverySecret
+                                   ? l.text("隐藏恢复码", "Hide Recovery Code")
+                                   : l.text("查看恢复码 / 配对串", "Show Recovery Code")) {
+                                showRecoverySecret.toggle()
+                            }
+                            .controlSize(.small)
+                        }
+
+                        Button(l.text("导入恢复码…", "Import Code…")) {
+                            showImportRecovery.toggle()
+                            recoveryImportDraft = ""
+                        }
+                        .controlSize(.small)
+                    }
+
+                    if showRecoverySecret, let code = cloud.clipboardRecoveryCode {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(l.text("55 位恢复码（在其他设备输入以共享剪贴板主密钥）：",
+                                        "55-character recovery code (enter on your other devices):"))
+                                .font(.caption)
+                                .foregroundStyle(HTTheme.muted)
+                            Text(code)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(HTTheme.rail, in: RoundedRectangle(cornerRadius: 8))
+                            if let qr = cloud.clipboardQRString {
+                                HStack {
+                                    Text(l.text("扫码载荷已就绪（\(qr.prefix(24))…）", "QR URI ready (\(qr.prefix(24))…)"))
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(HTTheme.muted)
+                                    Spacer()
+                                    Button(l.text("复制恢复码", "Copy Recovery Code")) {
+                                        MacClipboardPauseGate.shared.beginPause()
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(code, forType: .string)
+                                        MacClipboardPauseGate.shared.endPause(currentChangeCount: NSPasteboard.general.changeCount)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    if showImportRecovery {
+                        HStack(spacing: 8) {
+                            BorderedEntry(
+                                prompt: l.text("粘贴 55 位恢复码或 heytype-clip:v1: 串", "Paste 55-char recovery code or heytype-clip:v1: URI"),
+                                text: $recoveryImportDraft,
+                                symbol: "key.horizontal"
+                            )
+                            Button(l.text("确认导入", "Import")) {
+                                if cloud.onImportClipboardKey(recoveryImportDraft) {
+                                    showImportRecovery = false
+                                    recoveryImportDraft = ""
+                                }
+                            }
+                            .buttonStyle(HTButtonStyle(primary: true))
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if let msg = cloud.clipboardStatusMessage {
+                        Text(msg).font(.caption).foregroundStyle(HTTheme.muted)
+                    }
+                }
+            }
+        }
+    }
 
     private var unavailableBadge: some View {
         Text(l.text("暂不可用", "Unavailable"))

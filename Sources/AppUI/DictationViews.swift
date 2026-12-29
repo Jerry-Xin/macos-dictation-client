@@ -22,9 +22,12 @@ import SwiftUI
     }
     public let cloud: CloudAccountModel
     public let dictionary: DictionaryStore
+    public let snippets: SnippetsStore
     @Published public internal(set) var dictionaryEntries: [DictionaryEntry] = []
+    @Published public internal(set) var snippetEntries: [SnippetEntry] = []
     private var cloudCancellable: AnyCancellable?
     private var dictionaryObserver: UUID?
+    private var snippetsObserver: UUID?
     private var suppressSettingsCallback = false
     @Published public var microphonePermission: PermissionStep = .request
     @Published public var accessibilityPermission: PermissionStep = .request
@@ -34,6 +37,9 @@ import SwiftUI
     @Published public var writebackTestRunning = false
     @Published public var configuredProviders = Set<ProviderID>()
     @Published public var credentialMessage: String?
+    @Published public var testingConnection = false
+    @Published public var connectionTestMessage: String?
+    @Published public var connectionTestSucceeded = false
     @Published public var correctionStatus: String?
     @Published var learningIDs = Set<UUID>()
     var onRelearn: (UUID) -> Void = { _ in }
@@ -85,17 +91,30 @@ import SwiftUI
     public var onDeleteHistory: (UUID) -> Void = { _ in }
     public var onSaveKey: (String, ProviderID) -> Bool = { _, _ in false }
     public var onRemoveKey: (ProviderID) -> Void = { _ in }
+    public var onTestConnection: (ProviderID) -> Void = { _ in }
+    public var onOpenCommandBar: () -> Void = {}
     public var onRequestMicrophone: () -> Void = {}
     public var onRequestAccessibility: () -> Void = {}
     public var onTestWriteback: () -> Void = {}
     public var onSettingsChange: (DictationSettings) -> Void = { _ in }
 
-    public init(settings: DictationSettings, localDevice: UUID = UUID(), dictionary: DictionaryStore? = nil) {
+    public init(
+        settings: DictationSettings,
+        localDevice: UUID = UUID(),
+        dictionary: DictionaryStore? = nil,
+        snippets: SnippetsStore? = nil
+    ) {
         let store = dictionary ?? DictionaryStore(
             url: FileManager.default.temporaryDirectory
                 .appendingPathComponent("heytype-dict-\(UUID().uuidString)", isDirectory: true)
                 .appendingPathComponent("terms.json"),
             deviceID: localDevice
+        )
+        let snippetsStore = snippets ?? SnippetsStore(
+            url: FileManager.default.temporaryDirectory
+                .appendingPathComponent("heytype-snippets-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("snippets.json"),
+            deviceID: store.deviceID
         )
         var initial = settings
         if store.migrate(from: initial) {
@@ -104,12 +123,24 @@ import SwiftUI
         self.settings = initial
         self.cloud = CloudAccountModel(localDevice: store.deviceID)
         self.dictionary = store
+        self.snippets = snippetsStore
         self.dictionaryEntries = store.entries
+        self.snippetEntries = snippetsStore.entries
         self.cloudCancellable = cloud.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         self.dictionaryObserver = store.observe { [weak self] in
             Task { @MainActor in self?.syncDictionaryFromStore() }
+        }
+        self.snippetsObserver = snippetsStore.observe { [weak self] in
+            Task { @MainActor in self?.syncSnippetsFromStore() }
+        }
+    }
+
+    public func syncSnippetsFromStore() {
+        let current = snippets.entries
+        if snippetEntries != current {
+            snippetEntries = current
         }
     }
 

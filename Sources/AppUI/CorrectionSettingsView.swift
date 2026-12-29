@@ -1,11 +1,17 @@
+import AppKit
 import DictationContracts
+import HeyTypeCloud
 import SwiftUI
 
 @MainActor struct CorrectionSettingsView: View {
     @ObservedObject var model: PreferencesModel
+    @State private var triggerDraft = ""
+    @State private var contentDraft = ""
+    @State private var editingSnippetID: UUID?
+    @State private var snippetError: String?
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
     private var engine: CorrectionEngine { model.settings.correction.engine }
-    private var isOfflineRoute: Bool { model.settings.serviceRoute == .offline }
+    private var isOfflineRoute: Bool { model.settings.activeRoute == .offline }
 
     var body: some View {
         HTSettingsGroup(l.text("个人文风", "Writing style")) {
@@ -81,6 +87,81 @@ import SwiftUI
             }
         }
 
+        HTSettingsGroup(l.text("常用语（快捷短语）", "Snippets")) {
+            Text(l.text(
+                "配置短触发码（1–32 位小写英文字母 a-z），可在文字指令浮条（Fn + /）输入 /触发码 一键展开，也可在菜单栏直接插入。",
+                "Define short trigger codes (1–32 lowercase ASCII letters a-z). Type /trigger in the Command Bar (Fn + /) or pick from the menu bar."
+            ))
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    BorderedEntry(
+                        prompt: l.text("触发码（如 dz、email）", "Trigger (e.g. addr, email)"),
+                        text: $triggerDraft,
+                        symbol: "slash.circle"
+                    )
+                    .frame(width: 185)
+                    BorderedEntry(
+                        prompt: l.text("展开内容（最多 2,000 字）", "Expanded text (up to 2,000 chars)"),
+                        text: $contentDraft
+                    )
+                    Button(editingSnippetID == nil ? l.text("添加", "Add") : l.text("保存", "Save")) {
+                        saveSnippet()
+                    }
+                    .buttonStyle(HTButtonStyle(primary: true))
+                    if editingSnippetID != nil {
+                        Button(l.text("取消", "Cancel")) {
+                            resetSnippetDraft()
+                        }
+                    }
+                }
+                if let snippetError {
+                    Text(snippetError).font(.caption).foregroundStyle(.red)
+                }
+            }
+
+            if !model.snippetEntries.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(model.snippetEntries) { item in
+                        HStack(spacing: 10) {
+                            Text("/\(item.triggerCode)")
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(HTTheme.accent)
+                                .frame(width: 96, alignment: .leading)
+                            Text(item.content.replacingOccurrences(of: "\n", with: " "))
+                                .lineLimit(1)
+                                .foregroundStyle(HTTheme.ink)
+                            Spacer(minLength: 4)
+                            Button(l.text("复制", "Copy")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(item.content, forType: .string)
+                            }
+                            .controlSize(.small)
+                            Button(l.text("编辑", "Edit")) {
+                                editingSnippetID = item.id
+                                triggerDraft = item.triggerCode
+                                contentDraft = item.content
+                                snippetError = nil
+                            }
+                            .controlSize(.small)
+                            Button(role: .destructive) {
+                                _ = model.snippets.remove(item.id)
+                                model.syncSnippetsFromStore()
+                                if editingSnippetID == item.id { resetSnippetDraft() }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+        }
+
         DisclosureGroup(l.text("高级", "Advanced")) {
             VStack(alignment: .leading, spacing: 14) {
                 if !isOfflineRoute && model.settings.learnDictionaryCorrections && engine.provider != nil {
@@ -106,5 +187,37 @@ import SwiftUI
             }
             .padding(.vertical, 12)
         }
+    }
+
+    private func resetSnippetDraft() {
+        editingSnippetID = nil
+        triggerDraft = ""
+        contentDraft = ""
+        snippetError = nil
+    }
+
+    private func saveSnippet() {
+        guard let code = SnippetEntry.cleanTriggerCode(triggerDraft) else {
+            snippetError = l.text("触发码需为 1–32 位小写英文字母（a-z）。", "Trigger code must be 1–32 lowercase letters (a-z).")
+            return
+        }
+        guard let content = SnippetEntry.cleanContent(contentDraft) else {
+            snippetError = l.text("常用语内容不能为空，且不超过 2,000 字。", "Snippet content cannot be empty (max 2,000 characters).")
+            return
+        }
+        if model.snippetEntries.contains(where: { $0.triggerCode == code && $0.id != editingSnippetID }) {
+            snippetError = l.text("该触发码已存在。", "This trigger code already exists.")
+            return
+        }
+        if let id = editingSnippetID {
+            _ = model.snippets.update(id: id, triggerCode: code, content: content)
+        } else {
+            guard model.snippets.add(triggerCode: code, content: content) != nil else {
+                snippetError = l.text("常用语数量已达上限（500 条）。", "Maximum 500 snippets reached.")
+                return
+            }
+        }
+        model.syncSnippetsFromStore()
+        resetSnippetDraft()
     }
 }

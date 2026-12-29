@@ -1,5 +1,6 @@
 import AppKit
 import DictationContracts
+import MacIntegration
 import SwiftUI
 
 @MainActor struct SettingsPane: View {
@@ -115,7 +116,29 @@ import SwiftUI
     }
 
     @ViewBuilder private var shortcuts: some View {
-        HTSettingsGroup(l.text("按一次开始，再按一次结束。按 Esc 取消。", "Press once to start and again to finish. Press Esc to cancel.")) {
+        if FeishuConflictDetector.usesPlainFn(model.settings.shortcuts) {
+            feishuConflictBanner
+        }
+
+        HTSettingsGroup(l.text("触发手势", "Trigger Gesture")) {
+            Picker(l.text("录音触发方式", "Trigger Mode"), selection: $model.settings.triggerGesture) {
+                Text(l.text("点按切换（按一次开始，再按一次结束）", "Tap to Toggle (press to start, press to stop)"))
+                    .tag(ShortcutTriggerGesture.tapToToggle)
+                Text(l.text("按住说话（按住录音，松开立即结束）", "Hold to Talk (hold to speak, release to finish)"))
+                    .tag(ShortcutTriggerGesture.holdToTalk)
+                Text(l.text("智能混合 Hybrid（短按锁定 · 长按松手即停，推荐）", "Hybrid (short tap locks, hold releases to stop — Recommended)"))
+                    .tag(ShortcutTriggerGesture.hybrid)
+            }
+            Text(l.text(
+                "Hybrid 模式下：按住超过 0.28 秒后松手立即停止并转写；轻点一下则锁定录音，再按一次结束。与 Fn 组合键（如 Fn + Space）自动消歧，零误触。",
+                "In Hybrid mode, holding longer than 0.28 s stops on release, while a quick tap locks recording until tapped again. Fn combos are disambiguated automatically."
+            ))
+            .font(.callout)
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        HTSettingsGroup(l.text("语音模式快捷键（按 Esc 取消）", "Voice Mode Shortcuts (Press Esc to cancel)")) {
             ForEach(DictationMode.allCases) { mode in
                 HStack(alignment: .top) {
                     Text(mode.title(in: l)).font(.headline).padding(.top, 3)
@@ -144,6 +167,87 @@ import SwiftUI
                 model.settings.shortcuts = DictationSettings.defaultShortcuts
             }
         }
+
+        HTSettingsGroup(l.text("文字指令浮条（静默 AI 输入）", "Text Command Bar (Silent AI Input)")) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(l.text("呼出/收起文字指令浮条", "Toggle Command Bar")).font(.headline)
+                    Text(l.text("无需开口，随时对选中文字润色、翻译、提问或输入 / 展开常用语。",
+                                "Silently rewrite selections, translate, ask questions, or expand /snippets."))
+                        .font(.callout)
+                        .foregroundStyle(HTTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                HStack(spacing: 8) {
+                    ShortcutCaptureButton(
+                        title: l.text("修改快捷键", "Change Shortcut"),
+                        value: model.settings.commandBarShortcut ?? MacHotkeyMonitor.defaultCommandBarShortcut,
+                        onCaptureChange: model.onCaptureShortcut,
+                        onCommit: { binding in
+                            for (mode, list) in model.settings.shortcuts where list.contains(where: { $0.matches(binding) }) {
+                                return l.text("已用于 \(mode.title(in: l))。", "Already assigned to \(mode.title(in: l)).")
+                            }
+                            model.settings.commandBarShortcut = binding.matches(MacHotkeyMonitor.defaultCommandBarShortcut) ? nil : binding
+                            return nil
+                        },
+                        language: l
+                    )
+                    if model.settings.commandBarShortcut != nil {
+                        Button(l.text("恢复默认", "Reset")) {
+                            model.settings.commandBarShortcut = nil
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var feishuConflictBanner: some View {
+        let detected = FeishuConflictDetector.isFeishuInstalledOrRunning()
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: detected ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    .foregroundStyle(detected ? .orange : HTTheme.accent)
+                Text(detected
+                     ? l.text("检测到本机安装了飞书 / Lark（飞书 143+ 默认占用「按住 fn 说话」）",
+                              "Feishu / Lark detected (Feishu 143+ binds “Hold Fn to Talk” by default)")
+                     : l.text("快捷键兼容提示：如同时使用飞书 143+，可一键改为右 Option 或右 Command",
+                              "Compatibility tip: If you use Feishu 143+, you can rebind Fn to Right Option or Right Command"))
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            Text(l.text(
+                "避免与飞书内置语音快捷键同时触发，建议将 HeyType 的单键 Fn 一键切换为「右 Option」或「右 Command」（同样支持短按锁定与长按松手即停），也可在飞书设置中关闭「按住 fn 说话」。",
+                "To avoid triggering both apps at once, switch HeyType's solo Fn trigger to Right Option or Right Command (both support Tap and Hold-to-Talk), or disable Hold Fn in Feishu settings."
+            ))
+            .font(.callout)
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button(l.text("一键改为右 Option（推荐）", "Switch to Right Option")) {
+                    rebindPlainFn(to: FunctionShortcutGesture.rightOption)
+                }
+                .buttonStyle(HTButtonStyle(primary: true))
+                Button(l.text("一键改为右 Command", "Switch to Right Command")) {
+                    rebindPlainFn(to: FunctionShortcutGesture.rightCommand)
+                }
+            }
+        }
+        .padding(12)
+        .background((detected ? Color.orange.opacity(0.11) : HTTheme.mint), in: RoundedRectangle(cornerRadius: 11))
+    }
+
+    private func rebindPlainFn(to replacement: ShortcutBinding) {
+        var next = model.settings.shortcuts
+        for mode in DictationMode.allCases {
+            guard var list = next[mode] else { continue }
+            for idx in list.indices where list[idx].matches(FunctionShortcutGesture.fnOnly) {
+                list[idx] = replacement
+            }
+            next[mode] = list
+        }
+        model.settings.shortcuts = next
     }
 
     @ViewBuilder private var languages: some View {
@@ -153,9 +257,17 @@ import SwiftUI
                 Text("简体中文").tag(InterfaceLanguage.chinese)
                 Text("English").tag(InterfaceLanguage.english)
             }
-            Picker(l.text("语音识别语言", "Speech Language"), selection: $model.settings.languageHint) {
+            Picker(l.text("语音识别语言与方言", "Speech Language & Dialect"), selection: $model.settings.languageHint) {
                 Text(l.text("自动检测", "Detect Automatically")).tag(nil as String?)
                 ForEach(LanguageChoices.speech, id: \.self) { Text(localeName($0)).tag(Optional($0)) }
+                Divider()
+                ForEach(SpokenDialect.all.filter { $0.tag != "yue-Hant-HK" }) { dialect in
+                    Text(l.usesChinese ? "\(dialect.chinese)（方言识别）" : "\(dialect.english)").tag(Optional(dialect.tag))
+                }
+            }
+            Picker(l.text("方言输出风格", "Dialect Output"), selection: $model.settings.dialectOutput) {
+                Text(l.text("转为标准普通话书面语", "Standard written Mandarin")).tag(DialectOutput.mandarin)
+                Text(l.text("保留地道方言词汇（如粤语唔该/边度）", "Preserve dialect vocabulary")).tag(DialectOutput.preserve)
             }
             Picker(l.text("输出书写变体", "Writing Variant"), selection: $model.settings.writingVariant) {
                 Text(l.text("自动", "Automatic")).tag(nil as String?)
@@ -221,6 +333,9 @@ import SwiftUI
             .font(.callout).foregroundStyle(HTTheme.muted)
         HTSettingsGroup(l.text("声音", "Sounds")) {
             Toggle(l.text("开始与结束录音时播放提示音", "Play sounds when recording starts and stops"), isOn: $model.settings.interactionSounds)
+            Toggle(l.text("录音时自动将媒体音量压低至 20%（结束后自动恢复）",
+                          "Automatically duck media volume to 20% while recording"),
+                   isOn: $model.settings.duckMediaOnRecord)
         }
     }
 
@@ -242,6 +357,11 @@ import SwiftUI
         HTSettingsGroup(l.text("输入行为", "Input Behavior")) {
             Picker(l.text("默认模式", "Default Mode"), selection: $model.settings.mode) {
                 ForEach(DictationMode.allCases) { Text($0.title(in: l)).tag($0) }
+            }
+            Picker(l.text("听写整理预设", "Dictation Preset"), selection: $model.settings.dictationPreset) {
+                Text(l.text("默认（自然段落与口述列表）", "Default (natural prose)")).tag(nil as TextPreset?)
+                Text(TextPreset.organizePoints.title(l)).tag(Optional(TextPreset.organizePoints))
+                Text(TextPreset.organizeTodo.title(l)).tag(Optional(TextPreset.organizeTodo))
             }
             Toggle(l.text("把听写、翻译和随便问写回原输入框", "Insert dictation, translation, and Ask results at the original cursor"), isOn: $model.settings.autoPaste)
             Toggle(l.text("语音提问可引用原选区", "Allow Ask by Voice to use the selection"), isOn: $model.settings.useSelectionForAsk)
@@ -278,6 +398,30 @@ import SwiftUI
     }
 
     @ViewBuilder private var privacy: some View {
+        HTSettingsGroup(l.text("单机纯离线隐私锁", "Pure Offline Privacy Lock")) {
+            Toggle(l.text("开启单机纯离线模式（物理阻断一切外发网络请求）",
+                          "Enable Pure Offline Mode (physically block all outbound network traffic)"),
+                   isOn: $model.settings.pureOfflineMode)
+            Text(l.text(
+                "开启后，传输层门闸会物理拦截全部云端与第三方 API 请求，所有听写与改词学习强制在此 Mac 本地运行；关闭后自动恢复原有的服务方式。",
+                "When enabled, a transport-level network gate blocks all cloud and third-party API calls, running dictation and learning strictly on this Mac."
+            ))
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
+        HTSettingsGroup(l.text("上下文感知（默认关闭）", "Context Awareness (Off by default)")) {
+            Toggle(l.text("参考输入框前文（优化专有名词拼写与半句续写标点）",
+                          "Reference preceding text before cursor (improves names & mid-sentence punctuation)"),
+                   isOn: $model.settings.contextAwareDictation)
+            Text(l.text(
+                "默认关闭。开启后仅读取当前焦点输入框光标前最多 120 个字符，并在本机先行脱敏 API Key、口令、高熵令牌（替换为 [REDACTED]）及手机号、身份证号、银行卡号（替换为 [NUM]），密码框与终端永不读取。",
+                "Off by default. When enabled, reads up to 120 characters before the cursor and locally redacts API keys, passwords, tokens ([REDACTED]) and phone/ID/card numbers ([NUM]) before sending. Password fields and terminals are never read."
+            ))
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+
         HTSettingsGroup(l.text("本地历史记录", "Local history")) {
             LabeledContent(l.text("录音与文字", "Recordings and text")) {
                 HistoryRetentionPicker(model: model)
@@ -353,6 +497,10 @@ import SwiftUI
             value: value,
             onCaptureChange: model.onCaptureShortcut,
             onCommit: { binding in
+                let cmdShortcut = model.settings.commandBarShortcut ?? MacHotkeyMonitor.defaultCommandBarShortcut
+                if binding.matches(cmdShortcut) {
+                    return l.text("已用于文字指令浮条。", "Already assigned to Command Bar.")
+                }
                 var assignments = model.settings.shortcuts
                 if let otherMode = ShortcutEditor.assign(binding, to: mode, index: index, in: &assignments) {
                     return l.text("已用于 \(otherMode.title(in: l))。", "Already assigned to \(otherMode.title(in: l)).")
@@ -380,6 +528,9 @@ import SwiftUI
     }
 
     private func localeName(_ identifier: String) -> String {
+        if let dialect = SpokenDialect.find(identifier), identifier != "yue-Hant-HK" {
+            return l.usesChinese ? dialect.chinese : dialect.english
+        }
         let locale = Locale(identifier: l.usesChinese ? "zh-Hans" : "en")
         let speechNames: [String: String] = [
             "cmn-Hans-CN": l.text("普通话（中国大陆）", "Mandarin (Mainland China)"),

@@ -41,6 +41,11 @@ import ZipformerProvider
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("heytype-fallback-terms.json")
         return DictionaryStore(url: url, deviceID: deviceIdentity.id)
     }()
+    private lazy var snippets: SnippetsStore = {
+        let url = CloudPaths.snippetsFile
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("heytype-fallback-snippets.json")
+        return SnippetsStore(url: url, deviceID: deviceIdentity.id)
+    }()
     private lazy var history = HistoryController(model: preferences, localDevice: deviceIdentity.id)
     private lazy var cloudClient: (client: CloudClient, server: CloudServerAddress) = {
         let resolved = MacCloudServer.resolve()
@@ -59,6 +64,11 @@ import ZipformerProvider
         client: cloudClient.client,
         history: history,
         dictionary: dictionary,
+        snippets: snippets,
+        clipboardKeyStore: storage.clipboardKeyStore(),
+        temporaryPairingStore: storage.temporaryPairingStore(),
+        deviceInfo: deviceInfo,
+        enableLiveClipboardWatcher: true,
         syncRoot: CloudPaths.syncRoot,
         server: cloudClient.server,
         hasAnyKey: { [storage] in ProviderID.allCases.contains { storage.hasKey($0) } }
@@ -68,8 +78,24 @@ import ZipformerProvider
     private let recorder = MacAudioRecorder()
     private let hotkey = MacHotkeyMonitor()
     private let textTarget = MacTextTargeting()
+    private let mediaDucker = MacMediaDucker()
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "app")
     private let dictionaryLogger = Logger(subsystem: "com.jerryxin.voicedraft", category: "dictionary")
+    private lazy var httpTransport: HTTPTransport = URLSessionHTTPTransport.make(gate: .shared)
+    private lazy var wsConnector: RealtimeConnector = URLSessionRealtimeSocket.connector(gate: .shared)
+    private lazy var googleRealtime = GoogleRealtimeProvider(connector: wsConnector, transport: httpTransport, gate: .shared)
+    private lazy var openAIRealtime = OpenAIRealtimeProvider(connector: wsConnector, transport: httpTransport, gate: .shared)
+    private lazy var qwenRealtime = QwenRealtimeProvider(connector: wsConnector, transport: httpTransport, gate: .shared)
+    private lazy var byokRealtimeProviders: [ProviderID: any RealtimeSpeechProvider] = [
+        .google: googleRealtime,
+        .openAI: openAIRealtime,
+        .qwen: qwenRealtime,
+    ]
+    private lazy var byokTextProviders: [ProviderID: any TextTaskProvider] = [
+        .google: googleRealtime,
+        .openAI: openAIRealtime,
+        .qwen: qwenRealtime,
+    ]
     private lazy var services: [any SpeechProvider & CorrectionProvider] = {
         [GoogleSpeechProvider(), OpenAISpeechProvider(), QwenSpeechProvider { [weak preferences] in
             preferences?.settings.qwenEndpoint
@@ -77,11 +103,15 @@ import ZipformerProvider
     }()
     private let appleOffline = AppleSpeechProvider()
     private let zipformerOffline = ZipformerSpeechProvider()
+    private let appleRealtimeOffline = AppleRealtimeProvider()
+    private let zipformerRealtimeOffline = ZipformerRealtimeProvider()
     private let zipformerManager = ZipformerModelManager.shared
     private var zipformerCancellable: AnyCancellable?
     private lazy var offlineService = OfflineSessionService(
         provider: appleOffline,
         zipformerProvider: zipformerOffline,
+        realtimeProvider: appleRealtimeOffline,
+        zipformerRealtimeProvider: zipformerRealtimeOffline,
         isZipformerInstalled: { ZipformerModelStore.isInstalled() },
         isOnline: { AppleNetworkReachability.shared.isOnline },
         canProcessOffline: { [appleOffline] mode in appleOffline.canProcessOffline(mode: mode) },
@@ -94,10 +124,21 @@ import ZipformerProvider
         learner: CorrectionLearner(providers: services),
         cloud: { [weak self] in self?.cloudCoordinator.learnerCloud },
         isOffline: { [weak preferences] in
-            preferences?.settings.serviceRoute == .offline
+            preferences?.settings.pureOfflineMode == true
+                || preferences?.settings.serviceRoute == .offline
                 || (preferences?.settings.offlineFallback == true && !AppleNetworkReachability.shared.isOnline)
         },
         loadKey: { [storage] in try storage.loadKey($0) }
+    )
+    private lazy var commandBar = CommandBarController(
+        textTarget: textTarget,
+        settingsProvider: { [weak self] in self?.preferences.settings ?? DictationSettings() },
+        snippetsProvider: { [weak self] in self?.preferences.snippetEntries ?? [] },
+        isAvailableProvider: { [weak self] in self?.isTextCommandBarAvailable() ?? false },
+        runner: { [weak self] request, onText in
+            guard let self else { throw DictationError.unsupportedMode }
+            return try await self.runTextTask(request, onText: onText)
+        }
     )
     private var learnedAdditions: [DictionaryAddition] = []
     private var learnedTerms: [String] { learnedAdditions.map(\.term) }
@@ -126,12 +167,13 @@ import ZipformerProvider
             dictionary.project(into: &loaded)
             storage.save(loaded)
         }
-        return PreferencesModel(settings: loaded, localDevice: deviceIdentity.id, dictionary: dictionary)
+        return PreferencesModel(settings: loaded, localDevice: deviceIdentity.id, dictionary: dictionary, snippets: snippets)
     }()
     private lazy var coordinator = SessionCoordinator(
         recorder: recorder,
         target: textTarget,
         providers: services,
+        realtimeProviders: byokRealtimeProviders,
         maximumDuration: MacAudioRecorder.maximumDuration,
         accessibilityAllowed: { MacHotkeyMonitor.isTrusted },
         cloud: cloudCoordinator.sessionService,
@@ -140,6 +182,8 @@ import ZipformerProvider
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NetworkGate.shared.isBlocked = preferences.settings.pureOfflineMode
+        mediaDucker.recoverIfNeeded()
         AppleNetworkReachability.shared.start()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
         logger.notice("launch version=\(version, privacy: .public) microphone=\(MacAudioRecorder.isMicrophoneAuthorized, privacy: .public) accessibility=\(MacHotkeyMonitor.isTrusted, privacy: .public)")
@@ -186,6 +230,8 @@ import ZipformerProvider
         meterTimer?.invalidate()
         writebackTestTask?.cancel()
         dismissLearnedTermTask?.cancel()
+        commandBar.close(discardAnchor: true)
+        mediaDucker.restore()
         cancelLearning()
         cloudCoordinator.stop()
         hotkey.stop()
@@ -254,6 +300,8 @@ import ZipformerProvider
         }
         preferences.onRequestAccessibility = { [weak self] in self?.requestAccessibility() }
         preferences.onTestWriteback = { [weak self] in self?.testWriteback() }
+        preferences.onTestConnection = { [weak self] provider in self?.testBYOKConnection(provider) }
+        preferences.onOpenCommandBar = { [weak self] in self?.commandBar.toggle() }
         preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
         preferences.onSetLoginEnabled = { [weak self] in self?.setLoginEnabled($0) }
         learning.onAdded = { [weak self] in self?.showLearnedTerm($0, ids: $1) }
@@ -320,7 +368,17 @@ import ZipformerProvider
     }
 
     private func applySettings(_ settings: DictationSettings) {
+        NetworkGate.shared.isBlocked = settings.pureOfflineMode
         if previousSettings?.shortcuts != settings.shortcuts { hotkey.bindings = settings.shortcuts }
+        hotkey.triggerGesture = settings.triggerGesture
+        hotkey.commandBarShortcut = settings.commandBarShortcut ?? MacHotkeyMonitor.defaultCommandBarShortcut
+        if !settings.duckMediaOnRecord {
+            mediaDucker.restore()
+        }
+        if settings.pureOfflineMode {
+            commandBar.close(discardAnchor: true)
+        }
+        cloudCoordinator.settingsDidUpdate(settings)
         if previousSettings?.appearance != settings.appearance {
             switch settings.appearance {
             case .system: NSApp.appearance = nil
@@ -459,7 +517,16 @@ import ZipformerProvider
         if accessibilityAllowed, !hotkeyStarted {
             hotkeyStarted = hotkey.start(
                 onToggle: { [weak self] mode in self?.performToggle(mode: mode) },
-                onCancel: { [weak self] in self?.coordinator.cancel() }
+                onStartHold: { [weak self] mode in self?.performStartHold(mode: mode) },
+                onStopHold: { [weak self] _ in self?.coordinator.stopHold() },
+                onCommandBar: { [weak self] in self?.commandBar.toggle() },
+                onCancel: { [weak self] in
+                    if self?.commandBar.isOpen == true {
+                        self?.commandBar.close(discardAnchor: true)
+                    } else {
+                        self?.coordinator.cancel()
+                    }
+                }
             )
             if hotkeyStarted {
                 logger.notice("global shortcut monitor started")
@@ -478,6 +545,9 @@ import ZipformerProvider
 
     private func performToggle(mode: DictationMode?) {
         guard writebackTestTask == nil else { return }
+        if commandBar.isOpen {
+            commandBar.close(discardAnchor: true)
+        }
         if coordinator.snapshot.phase == .recording {
             coordinator.toggle(settings: preferences.settings)
             return
@@ -493,6 +563,110 @@ import ZipformerProvider
         if let mode { settings.mode = mode }
         recorder.preferredInputDeviceID = settings.microphoneID
         coordinator.toggle(settings: settings)
+    }
+
+    private func performStartHold(mode: DictationMode?) {
+        guard writebackTestTask == nil else { return }
+        if commandBar.isOpen {
+            commandBar.close(discardAnchor: true)
+        }
+        guard coordinator.snapshot.phase != .recording,
+              coordinator.snapshot.phase != .processing,
+              coordinator.snapshot.phase != .delivering else { return }
+        if !MacAudioRecorder.isMicrophoneAuthorized {
+            logger.notice("hold shortcut blocked: microphone permission missing")
+            if MacAudioRecorder.microphonePermission == .request { requestMicrophone() }
+            else { openPage(.audio) }
+            return
+        }
+        let settings = preferences.settings
+        recorder.preferredInputDeviceID = settings.microphoneID
+        coordinator.startHold(mode: mode, settings: settings)
+    }
+
+    private func isTextCommandBarAvailable() -> Bool {
+        let settings = preferences.settings
+        guard !settings.pureOfflineMode else { return false }
+        switch settings.serviceRoute {
+        case .cloud:
+            return preferences.cloud.signedIn && preferences.cloud.textTasksAvailable
+        case .byok:
+            return storage.hasKey(settings.provider)
+        case .offline:
+            return false
+        }
+    }
+
+    private func runTextTask(
+        _ request: TextTaskRequest,
+        onText: @escaping @Sendable (String) -> Void
+    ) async throws -> String {
+        let settings = preferences.settings
+        if settings.pureOfflineMode {
+            throw DictationError.offlineUnsupportedMode
+        }
+        if settings.serviceRoute == .cloud {
+            guard preferences.cloud.signedIn else { throw DictationError.signInRequired }
+            let token = try await cloudCoordinator.sessionService.token()
+            return try await cloudCoordinator.textTaskProvider.run(request, credential: token, onText: onText)
+        }
+        guard settings.serviceRoute == .byok,
+              let provider = byokTextProviders[settings.provider] else {
+            throw DictationError.offlineUnsupportedMode
+        }
+        guard let key = try storage.loadKey(settings.provider), !key.isEmpty else {
+            throw DictationError.invalidCredential
+        }
+        return try await provider.run(request, credential: key, onText: onText)
+    }
+
+    private func testBYOKConnection(_ provider: ProviderID) {
+        let l = preferences.settings.interfaceLanguage
+        guard !preferences.testingConnection else { return }
+        guard !preferences.settings.pureOfflineMode else {
+            preferences.connectionTestSucceeded = false
+            preferences.connectionTestMessage = l.text("单机纯离线已开启，外发网络请求已锁定。", "Pure Offline Mode is locked.")
+            return
+        }
+        guard let key = (try? storage.loadKey(provider)) ?? nil, !key.isEmpty else {
+            preferences.connectionTestSucceeded = false
+            preferences.connectionTestMessage = l.text("请先保存 \(provider.title) API Key。", "Save your \(provider.title) API key first.")
+            return
+        }
+        if provider == .qwen, preferences.settings.qwenEndpoint == nil {
+            preferences.connectionTestSucceeded = false
+            preferences.connectionTestMessage = l.text("请先配置有效的百炼业务空间 API URL。", "Configure a valid Bailian workspace URL first.")
+            return
+        }
+        guard let textProvider = byokTextProviders[provider] else { return }
+
+        preferences.testingConnection = true
+        preferences.connectionTestMessage = nil
+        var probeSettings = preferences.settings
+        probeSettings.provider = provider
+        let modelID = probeSettings.modelID(provider, .text)
+
+        Task { [weak self] in
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                let req = try TextTaskRequest(mode: .ask, text: "Reply with the single word OK.", settings: probeSettings)
+                _ = try await textProvider.run(req, credential: key) { _ in }
+                let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+                guard let self else { return }
+                self.preferences.testingConnection = false
+                self.preferences.connectionTestSucceeded = true
+                self.preferences.connectionTestMessage = l.text(
+                    "连接成功（模型 \(modelID) · 响应 \(ms) ms）",
+                    "Connected (model \(modelID) · \(ms) ms)"
+                )
+            } catch {
+                guard let self else { return }
+                self.preferences.testingConnection = false
+                self.preferences.connectionTestSucceeded = false
+                let desc = (error as? DictationError)?.description(in: l) ?? error.localizedDescription
+                self.preferences.connectionTestMessage = l.text("连接测试失败：\(desc)", "Connection test failed: \(desc)")
+            }
+        }
     }
 
     private func refreshWindowServices() {
@@ -529,6 +703,11 @@ import ZipformerProvider
     @objc private func refreshMeter() {
         let remaining = coordinator.countdown
         if hudModel.countdown != remaining { hudModel.countdown = remaining }
+        coordinator.syncLiveRecorderState()
+        if hudModel.isWhispering != recorder.isWhispering {
+            hudModel.isWhispering = recorder.isWhispering
+            showPanel(coordinator.snapshot)
+        }
         let level = recorder.inputLevel
         let displayed = hudModel.level
         let response = level > displayed ? 0.72 : 0.24
@@ -717,8 +896,59 @@ import ZipformerProvider
             menu.addItem(.separator())
         }
         menu.addItem(menuItem(language.text("打开 HeyType 主页", "Open HeyType Home"), #selector(showHome)))
+        let cmdLabel = (preferences.settings.commandBarShortcut ?? MacHotkeyMonitor.defaultCommandBarShortcut).label
+        let cmdItem = menuItem(language.text("文字指令浮条（\(cmdLabel)）", "Command Bar (\(cmdLabel))"), #selector(toggleCommandBar))
+        cmdItem.isEnabled = isTextCommandBarAvailable()
+        menu.addItem(cmdItem)
         menu.addItem(menuItem(language.text("显示历史记录", "Show History"), #selector(showHistory)))
         menu.addItem(menuItem(language.text("将词汇添加到词典", "Add a Word…"), #selector(showDictionary)))
+        menu.addItem(.separator())
+
+        let pureOfflineItem = menuItem(language.text("单机纯离线隐私锁", "Pure Offline Lock"), #selector(togglePureOfflineMode))
+        pureOfflineItem.state = preferences.settings.pureOfflineMode ? .on : .off
+        menu.addItem(pureOfflineItem)
+
+        let presetRoot = NSMenuItem(title: language.text("文字整理预设", "Dictation Preset"), action: nil, keyEquivalent: "")
+        let presetMenu = NSMenu()
+        let nonePreset = menuItem(language.text("默认（不额外结构化）", "Default"), #selector(selectDictationPreset(_:)))
+        nonePreset.representedObject = ""
+        nonePreset.state = preferences.settings.dictationPreset == nil ? .on : .off
+        presetMenu.addItem(nonePreset)
+        for preset in [TextPreset.organizePoints, .organizeTodo] {
+            let item = menuItem(preset.title(language), #selector(selectDictationPreset(_:)))
+            item.representedObject = preset.rawValue
+            item.state = preferences.settings.dictationPreset == preset ? .on : .off
+            presetMenu.addItem(item)
+        }
+        presetRoot.submenu = presetMenu
+        menu.addItem(presetRoot)
+
+        let dialectRoot = NSMenuItem(title: language.text("方言输出风格", "Dialect Output"), action: nil, keyEquivalent: "")
+        let dialectMenu = NSMenu()
+        let mandarinItem = menuItem(language.text("标准普通话书面语", "Standard Written Mandarin"), #selector(selectDialectOutput(_:)))
+        mandarinItem.representedObject = DialectOutput.mandarin.rawValue
+        mandarinItem.state = preferences.settings.dialectOutput == .mandarin ? .on : .off
+        dialectMenu.addItem(mandarinItem)
+        let preserveItem = menuItem(language.text("保留地道方言词汇", "Preserve Dialect Vocabulary"), #selector(selectDialectOutput(_:)))
+        preserveItem.representedObject = DialectOutput.preserve.rawValue
+        preserveItem.state = preferences.settings.dialectOutput == .preserve ? .on : .off
+        dialectMenu.addItem(preserveItem)
+        dialectRoot.submenu = dialectMenu
+        menu.addItem(dialectRoot)
+
+        if !preferences.snippetEntries.isEmpty {
+            let snippetsRoot = NSMenuItem(title: language.text("复制常用语", "Copy Snippet"), action: nil, keyEquivalent: "")
+            let snippetsMenu = NSMenu()
+            for entry in preferences.snippetEntries.prefix(15) {
+                let preview = String(entry.content.replacingOccurrences(of: "\n", with: " ").prefix(24))
+                let item = menuItem("/\(entry.triggerCode) · \(preview)", #selector(copyMenuSnippet(_:)))
+                item.representedObject = entry.content
+                snippetsMenu.addItem(item)
+            }
+            snippetsRoot.submenu = snippetsMenu
+            menu.addItem(snippetsRoot)
+        }
+
         menu.addItem(.separator())
         let accountLabel = preferences.cloud.account.map { language.text("账号：\($0.email)", "Account: \($0.email)") }
             ?? language.text("账号：未登录", "Account: Not Signed In")
@@ -766,6 +996,31 @@ import ZipformerProvider
         preferences.settings.microphoneID = id.isEmpty ? nil : id
     }
 
+    @objc private func toggleCommandBar() {
+        commandBar.toggle()
+    }
+
+    @objc private func togglePureOfflineMode() {
+        preferences.settings.pureOfflineMode.toggle()
+    }
+
+    @objc private func selectDictationPreset(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String else { return }
+        preferences.settings.dictationPreset = raw.isEmpty ? nil : TextPreset(rawValue: raw)
+    }
+
+    @objc private func selectDialectOutput(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String,
+              let choice = DialectOutput(rawValue: raw) else { return }
+        preferences.settings.dialectOutput = choice
+    }
+
+    @objc private func copyMenuSnippet(_ item: NSMenuItem) {
+        guard let content = item.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(content, forType: .string)
+    }
+
     @objc private func cancelRecording() { coordinator.cancel() }
 
     @objc private func showUpdate() {
@@ -776,6 +1031,15 @@ import ZipformerProvider
     private func checkForUpdates() {
         guard !preferences.checkingUpdates,
               let url = URL(string: "https://api.github.com/repos/Jerry-Xin/macos-dictation-client/releases") else { return }
+        do {
+            try NetworkGate.shared.check()
+        } catch {
+            preferences.updateMessage = preferences.settings.interfaceLanguage.text(
+                "单机纯离线模式已开启，已拦截更新检查请求。",
+                "Pure Offline Mode is active. Outbound update check was blocked."
+            )
+            return
+        }
         preferences.checkingUpdates = true
         preferences.updateMessage = nil
         Task { [weak self] in
@@ -810,9 +1074,15 @@ import ZipformerProvider
 
     private func updateSession(_ snapshot: SessionSnapshot) {
         dismissLearnedTerm()
-        hotkey.cancellationEnabled = snapshot.phase != .idle && snapshot.phase != .delivering
+        hotkey.cancellationEnabled = snapshot.phase != .idle && snapshot.phase != .delivering || commandBar.isOpen
         let recording = snapshot.phase == .recording
-        if recording, !wasRecording { hudScreen = screenUnderPointer() }
+        hotkey.isRecordingActive = recording
+        if recording, !wasRecording {
+            hudScreen = screenUnderPointer()
+            mediaDucker.duckIfEnabled(preferences.settings.duckMediaOnRecord)
+        } else if !recording, wasRecording {
+            mediaDucker.restore()
+        }
         if recording != wasRecording, preferences.settings.interactionSounds {
             NSSound(named: NSSound.Name(recording ? "Tink" : "Pop"))?.play()
         }
@@ -883,7 +1153,7 @@ import ZipformerProvider
             }
             guard let hudContent else { return }
             content = hudContent
-            size = SessionHUDView.size
+            size = SessionHUDView.preferredSize(for: hudModel)
         } else if !learnedTerms.isEmpty {
             let terms = learnedTerms
             content = HUDHostingView(rootView: DictionaryLearnedHUD(

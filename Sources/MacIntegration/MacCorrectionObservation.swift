@@ -37,6 +37,8 @@ struct DictatedCorrectionSpan {
         DictatedCorrectionSpan(insertedText: text, in: fullDraft(containing: text), at: prefix.count)
     }
 
+    var utf16PrefixCount: Int { prefix.count }
+
     /// An AX attachment or a trailing editor paragraph may disappear on the next edit.
     /// Never relax a boundary containing visible text from before dictation.
     func observationBounds() -> DictatedCorrectionSpan {
@@ -491,6 +493,22 @@ final class MacCorrectionObservation {
         guard !stopped, lostFocusAt == nil, pending == nil, click == nil, now <= expiry, canRead(),
               draft.continuation(matching: contents) != nil else { return nil }
         return group
+    }
+
+    /// Locates the still-valid observed dictated span for `P1-2` 60 s no-selection follow-up voice rewrite.
+    func activeImplicitSelection(
+        at now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> (span: DictatedCorrectionSpan, currentText: String, fullContents: String)? {
+        guard !stopped, pending == nil, click == nil, now <= expiry, canRead() else { return nil }
+        let read = readDraft(nil)
+        guard !read.pausesObservation,
+              let contents = read.text,
+              !contents.isEmpty,
+              let current = group.span.editedText(in: contents),
+              !correctionText(current).isEmpty else {
+            return nil
+        }
+        return (group.span, current, contents)
     }
 
     func stop(reason: String = "scope closed") {

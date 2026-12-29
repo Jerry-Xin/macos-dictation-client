@@ -176,11 +176,22 @@ public enum DeliveryResult: Equatable, Sendable {
     func stop() throws -> AudioRecording
     func cancel()
     var processesOffMain: Bool { get }
+    var isWhispering: Bool { get }
+    var hasDetectedWhisper: Bool { get }
+    var onStreamingChunk: (@Sendable (Data) -> Void)? { get set }
+    func flushStreamingChunk() -> Data?
     func detachRecording() throws -> @Sendable () throws -> AudioRecording
 }
 
 public extension AudioRecorder {
     var processesOffMain: Bool { false }
+    var isWhispering: Bool { false }
+    var hasDetectedWhisper: Bool { false }
+    var onStreamingChunk: (@Sendable (Data) -> Void)? {
+        get { nil }
+        set {}
+    }
+    func flushStreamingChunk() -> Data? { nil }
     func detachRecording() throws -> @Sendable () throws -> AudioRecording {
         let recording = try stop()
         return { recording }
@@ -191,6 +202,15 @@ public extension AudioRecorder {
     func capture(includeSelection: Bool) -> FocusAnchor?
     func deliver(_ text: String, to anchor: FocusAnchor, replaceSelection: Bool) async -> DeliveryResult
     func discard(_ anchor: FocusAnchor)
+    func captureImplicitRewriteSelection() -> (anchor: FocusAnchor, text: String)?
+    func deliverImplicitRewrite(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult
+}
+
+public extension TextTargeting {
+    func captureImplicitRewriteSelection() -> (anchor: FocusAnchor, text: String)? { nil }
+    func deliverImplicitRewrite(_ text: String, to anchor: FocusAnchor) async -> DeliveryResult {
+        await deliver(text, to: anchor, replaceSelection: true)
+    }
 }
 
 @MainActor public protocol StreamingTextTargeting: TextTargeting {
@@ -199,6 +219,15 @@ public extension AudioRecorder {
     func updateStreaming(_ text: StreamingTranscript)
     func finishStreaming(_ final: String) async -> DeliveryResult
     func abortStreaming(removingText: Bool) async
+    /// Retracts any undisturbed live draft and restores the pre-streaming target snapshot for seamless batch fallback.
+    func retractStreamingForBatchFallback() async -> Bool
+}
+
+public extension StreamingTextTargeting {
+    func retractStreamingForBatchFallback() async -> Bool {
+        await abortStreaming(removingText: true)
+        return false
+    }
 }
 
 public protocol SpeechProvider: Sendable {
@@ -294,11 +323,17 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var canReplace: Bool
     public var needsAccessibility: Bool
     public var isOffline = false
+    public var isPureOfflineLocked = false
+    public var isWhispering = false
+    /// Live caption shown in the expanded HUD capsule when target field cannot be written directly (e.g. Ask question, terminal, or non-editable target).
+    public var streamingCaption: String?
 
     public init(
         phase: SessionPhase = .idle, message: String = "就绪", result: String? = nil,
         sourceText: String? = nil, canRetry: Bool = false, canReplace: Bool = false,
-        needsAccessibility: Bool = false, isOffline: Bool = false
+        needsAccessibility: Bool = false, isOffline: Bool = false,
+        isPureOfflineLocked: Bool = false, isWhispering: Bool = false,
+        streamingCaption: String? = nil
     ) {
         self.phase = phase
         self.message = message
@@ -308,5 +343,8 @@ public struct SessionSnapshot: Equatable, Sendable {
         self.canReplace = canReplace
         self.needsAccessibility = needsAccessibility
         self.isOffline = isOffline
+        self.isPureOfflineLocked = isPureOfflineLocked
+        self.isWhispering = isWhispering
+        self.streamingCaption = streamingCaption
     }
 }

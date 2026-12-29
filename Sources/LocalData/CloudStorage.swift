@@ -24,6 +24,9 @@ public enum CloudPaths {
     public static var dictionaryFile: URL? {
         support?.appendingPathComponent("Dictionary", isDirectory: true).appendingPathComponent("terms.json")
     }
+    public static var snippetsFile: URL? {
+        support?.appendingPathComponent("Snippets", isDirectory: true).appendingPathComponent("snippets.json")
+    }
     /// Per-account sync state lives under `Sync/<user_id>/`.
     public static var syncRoot: URL? { support?.appendingPathComponent("Sync", isDirectory: true) }
 }
@@ -86,9 +89,80 @@ public struct MacDeviceInfo: DeviceInfoProvider {
     }
 }
 
+/// Sealed 32-byte Clipboard Relay E2EE master key stored inside `CredentialVault` (`heytype-clipboard-key`).
+public final class VaultClipboardKeyStore: @unchecked Sendable {
+    public static let entryName = "heytype-clipboard-key"
+    private let vault: CredentialVault
+    private let lock = NSLock()
+
+    init(vault: CredentialVault) { self.vault = vault }
+
+    public convenience init(credentialsDirectory: URL?) {
+        self.init(vault: CredentialVault(directory: credentialsDirectory))
+    }
+
+    public func loadKey() throws -> Data? {
+        try lock.withLock {
+            guard let key = try vault.loadSecret(entry: Self.entryName) else { return nil }
+            guard key.count == ClipboardCrypto.keyByteCount else { throw ClipboardCryptoError.invalidKeyLength }
+            return key
+        }
+    }
+
+    public func saveKey(_ key: Data) throws {
+        guard key.count == ClipboardCrypto.keyByteCount else { throw ClipboardCryptoError.invalidKeyLength }
+        try lock.withLock {
+            try vault.saveSecret(key, entry: Self.entryName)
+        }
+    }
+
+    public func clearKey() throws {
+        try lock.withLock {
+            try vault.remove(entry: Self.entryName)
+        }
+    }
+}
+
+/// Isolated `clipboard_only` temporary pairing session stored inside `CredentialVault` (`heytype-temp-pairing`),
+/// completely separate from `VaultSessionTokenStore` (`heytype-session`).
+public final class VaultTemporaryPairingStore: TemporaryPairingStore, @unchecked Sendable {
+    public static let entryName = "heytype-temp-pairing"
+    private let vault: CredentialVault
+    private let lock = NSLock()
+
+    init(vault: CredentialVault) { self.vault = vault }
+
+    public convenience init(credentialsDirectory: URL?) {
+        self.init(vault: CredentialVault(directory: credentialsDirectory))
+    }
+
+    public func load() throws -> StoredTemporaryPairing? {
+        try lock.withLock {
+            guard let data = try vault.loadSecret(entry: Self.entryName) else { return nil }
+            return try JSONDecoder().decode(StoredTemporaryPairing.self, from: data)
+        }
+    }
+
+    public func save(_ session: StoredTemporaryPairing) throws {
+        try lock.withLock {
+            try vault.saveSecret(JSONEncoder().encode(session), entry: Self.entryName)
+        }
+    }
+
+    public func clear() throws {
+        try lock.withLock {
+            try vault.remove(entry: Self.entryName)
+        }
+    }
+}
+
 public extension LocalSettings {
     /// The session store sharing this settings object's credential directory and device binding.
     func sessionStore() -> VaultSessionTokenStore { VaultSessionTokenStore(vault: vault) }
+    /// The E2EE clipboard master key store sharing this settings object's credential directory and device binding.
+    func clipboardKeyStore() -> VaultClipboardKeyStore { VaultClipboardKeyStore(vault: vault) }
+    /// The isolated temporary pairing store sharing this settings object's credential directory and device binding.
+    func temporaryPairingStore() -> VaultTemporaryPairingStore { VaultTemporaryPairingStore(vault: vault) }
 }
 
 /// Resolves the HeyType application API address (`heytype-api`, never `heytype-admin`, Mac design 9.1).

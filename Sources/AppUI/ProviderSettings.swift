@@ -79,7 +79,8 @@ import SwiftUI
     }
 
     var body: some View {
-        if !cloud.signedIn {
+        pureOfflineLockBanner
+        if !cloud.signedIn && !model.settings.pureOfflineMode {
             signedOutBanner
         }
         serviceModeSection
@@ -95,6 +96,21 @@ import SwiftUI
         case .offline:
             offlineEngineSection
             dataSecuritySection(for: .offline)
+        }
+    }
+
+    private var pureOfflineLockBanner: some View {
+        HTSettingsGroup(l.text("单机纯离线隐私锁", "Pure Offline Privacy Lock")) {
+            Toggle(
+                l.text("开启单机纯离线模式（物理阻断一切外发网络请求）",
+                       "Pure Offline Mode (physically block all outbound network requests)"),
+                isOn: $model.settings.pureOfflineMode
+            )
+            note(model.settings.pureOfflineMode
+                ? l.text("当前已锁定为单机纯离线：所有网络请求均在传输层被物理拦截，听写临时强制走本机离线引擎，关闭后自动恢复原服务方式。",
+                         "Locked to Pure Offline: outbound network traffic is blocked at the transport gate and dictation runs strictly on-device until unlocked.")
+                : l.text("开启后立即阻断所有云端与第三方 API 网络连接，强制仅使用本机离线识别与本地改词学习。",
+                         "When enabled, blocks all cloud and third-party network calls and runs strictly on-device."))
         }
     }
 
@@ -454,26 +470,162 @@ import SwiftUI
                 }
                 .labelsHidden().pickerStyle(.segmented)
             }
-            if provider == .qwen { qwenURLRow }
+            if provider == .qwen {
+                qwenURLRow
+            } else {
+                BYOKBaseURLRow(model: model, provider: provider)
+                    .id("baseurl-\(provider.rawValue)")
+            }
             keyRow(for: provider)
                 .id(provider)
+            if model.configuredProviders.contains(provider) {
+                connectionTestRow(for: provider)
+            }
+        }
+    }
+
+    @ViewBuilder private func connectionTestRow(for id: ProviderID) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            row(l.text("连通性检测", "Connectivity")) {
+                HStack(spacing: 10) {
+                    Button(model.testingConnection
+                           ? l.text("正在测试…", "Testing…")
+                           : l.text("测试连接", "Test Connection")) {
+                        model.onTestConnection(id)
+                    }
+                    .disabled(model.testingConnection || model.settings.pureOfflineMode)
+                    if model.settings.pureOfflineMode {
+                        Text(l.text("单机纯离线已开启", "Pure Offline active"))
+                            .font(.caption)
+                            .foregroundStyle(HTTheme.muted)
+                    }
+                }
+            }
+            if let testMsg = model.connectionTestMessage {
+                Text(testMsg)
+                    .font(.callout)
+                    .foregroundStyle(model.connectionTestSucceeded ? HTTheme.accent : .red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
     @ViewBuilder private var byokModelsSection: some View {
-        HTSettingsGroup(l.text("模型配置", "Models")) {
-            if provider == .google {
-                googleModels
-            } else if provider == .qwen {
-                qwenModels
-            } else {
-                fixedModel(l.text("智能听写与随便问", "Dictation & Ask"), "GPT Audio 1.5")
-                fixedModel(l.text("翻译与选区改写", "Translate & rewrite"), "GPT Audio 1.5")
-                fixedModel(l.text("逐字转写", "Verbatim"), "GPT Transcribe")
-                if model.settings.vocabulary.count > 997 {
-                    note(l.text("OpenAI 逐字稿最多参考最近 998 条，指定语言时为 997 条。",
-                                "OpenAI verbatim uses the latest 998 terms, or 997 with a language hint."))
+        HTSettingsGroup(l.text("实时流式与多模型配置", "Realtime Streaming & Models")) {
+            Toggle(
+                l.text("实时流式边说边出字（WebSocket）", "Live streaming dictation while speaking (WebSocket)"),
+                isOn: $model.settings.realtimeStreamingEnabled
+            )
+            Toggle(
+                l.text("流式结束后自动二段智能润色", "Automatically polish streaming draft on stop"),
+                isOn: $model.settings.realtimePolishEnabled
+            )
+            .disabled(!model.settings.realtimeStreamingEnabled)
+
+            if model.settings.realtimeStreamingEnabled {
+                BYOKModelSlotEditor(
+                    model: model,
+                    provider: provider,
+                    slot: .stream,
+                    label: l.text("流式语音模型", "Streaming model")
+                )
+                .id("slot-\(provider.rawValue)-stream")
+
+                if provider == .qwen, qwenUS {
+                    note(l.text("美国（us-east-1）工作空间暂不支持流式 WebSocket，录音结束后将自动无缝回退至整段识别。",
+                                "US (us-east-1) workspaces do not support realtime WebSockets and automatically fall back to batch processing."))
                 }
+            }
+
+            Divider()
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .dictate,
+                label: l.text("智能听写（整段）", "Smart dictation (batch)")
+            )
+            .id("slot-\(provider.rawValue)-dictate")
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .polish,
+                label: l.text("文风与二段润色", "Polishing model")
+            )
+            .id("slot-\(provider.rawValue)-polish")
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .text,
+                label: l.text("静默文字指令", "Text Command Bar")
+            )
+            .id("slot-\(provider.rawValue)-text")
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .verbatim,
+                label: l.text("逐字转写", "Verbatim")
+            )
+            .id("slot-\(provider.rawValue)-verbatim")
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .ask,
+                label: l.text("随便问", "Ask by Voice")
+            )
+            .id("slot-\(provider.rawValue)-ask")
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .translate,
+                label: l.text("翻译", "Translation")
+            )
+            .id("slot-\(provider.rawValue)-translate")
+
+            BYOKModelSlotEditor(
+                model: model,
+                provider: provider,
+                slot: .rewrite,
+                label: l.text("选区改写", "Rewrite selection")
+            )
+            .id("slot-\(provider.rawValue)-rewrite")
+
+            byokHotwordCapabilityNote
+        }
+    }
+
+    @ViewBuilder private var byokHotwordCapabilityNote: some View {
+        switch provider {
+        case .google:
+            let dictateID = model.settings.modelID(.google, .dictate)
+            if ModelCatalog.isTranscriptionModel(dictateID) {
+                note(l.text("当前专用转写模型与逐字转写最多参考最近添加的 1,000 个词条。",
+                            "Dedicated transcription models use up to 1,000 of the most recently added terms."))
+            } else {
+                note(l.text("逐字转写最多参考最近添加的 1,000 个词条；通用多模态听写最多参考 5,000 个词条。",
+                            "Verbatim uses up to 1,000 recent terms; multimodal dictation uses up to 5,000 terms."))
+            }
+        case .qwen:
+            let dictateID = model.settings.modelID(.qwen, .dictate)
+            if ModelCatalog.isTranscriptionModel(dictateID) {
+                note(l.text("ASR 转写阶段最多注入最近 2,000 个有效热词，随后使用润色模型整理。",
+                            "ASR stage injects up to 2,000 recent eligible hotwords before polishing."))
+            } else {
+                note(l.text("逐字转写最多使用最近 2,000 个有效热词。",
+                            "Verbatim uses up to 2,000 recent eligible terms."))
+            }
+        case .openAI:
+            if model.settings.vocabulary.count > 997 {
+                note(l.text("OpenAI 逐字转写模型最多参考最近 998 条词条（指定语言时为 997 条）。",
+                            "OpenAI transcription models use up to 998 recent terms (997 with a language hint)."))
+            } else {
+                note(l.text("支持从预设列表切换模型或输入自定义模型 ID（流式专用模型与整段请求模型自动隔离校验）。",
+                            "Switch between preset models or enter a custom model ID (streaming and batch IDs are validated separately)."))
             }
         }
     }
@@ -668,6 +820,341 @@ import SwiftUI
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: symbol).frame(width: 14).foregroundStyle(HTTheme.muted)
             note(text)
+        }
+    }
+}
+
+// MARK: - Custom HTTPS Base URL Editor with API Key Destination Warning
+
+@MainActor private struct BYOKBaseURLRow: View {
+    @ObservedObject var model: PreferencesModel
+    let provider: ProviderID
+    @State private var draft = ""
+    @State private var editing = false
+    @State private var error: String?
+
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+    private var savedURL: String { model.settings.baseURLs[provider.rawValue] ?? "" }
+    private var officialURL: String { ServiceBaseURL.standard(provider) ?? "" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Base URL").frame(width: l.usesChinese ? 94 : 124, alignment: .leading)
+                if !editing {
+                    HStack(spacing: 8) {
+                        Text(savedURL.isEmpty ? l.text("官方默认（\(officialURL)）", "Official (\(officialURL))") : savedURL)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(savedURL.isEmpty ? HTTheme.muted : HTTheme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Button(l.text("自定义…", "Customize…")) {
+                            draft = savedURL
+                            error = nil
+                            editing = true
+                        }
+                        .controlSize(.small)
+                        if !savedURL.isEmpty {
+                            Button(l.text("恢复官方", "Reset")) {
+                                model.settings.baseURLs.removeValue(forKey: provider.rawValue)
+                                model.connectionTestMessage = nil
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        TextField(officialURL, text: $draft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        Button(l.text("确认并保存", "Confirm & Save")) {
+                            commit()
+                        }
+                        .buttonStyle(HTButtonStyle(primary: true))
+                        .controlSize(.small)
+                        Button(l.text("取消", "Cancel")) {
+                            editing = false
+                            error = nil
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+            if editing {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    Text(l.text(
+                        "安全警告：保存自定义地址后，你的 \(provider.title) API Key 与音频/文本内容将发送到该服务器。仅支持 HTTPS。",
+                        "Security warning: Your \(provider.title) API key and audio/text payloads will be sent to this custom HTTPS host."
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func commit() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            model.settings.baseURLs.removeValue(forKey: provider.rawValue)
+            model.connectionTestMessage = nil
+            editing = false
+            error = nil
+            return
+        }
+        guard let normalized = ServiceBaseURL.normalize(trimmed, provider: provider) else {
+            error = l.text("请输入有效的 HTTPS 根地址（不含查询参数或明文 HTTP）。",
+                           "Enter a valid HTTPS origin URL without query parameters.")
+            return
+        }
+        if normalized == officialURL {
+            model.settings.baseURLs.removeValue(forKey: provider.rawValue)
+        } else {
+            model.settings.baseURLs[provider.rawValue] = normalized
+        }
+        model.connectionTestMessage = nil
+        editing = false
+        error = nil
+    }
+}
+
+// MARK: - Unified BYOK Multi-Model Slot Picker + Custom Model ID + Protocol Family
+
+@MainActor private struct BYOKModelSlotEditor: View {
+    private static let customTag = "__custom_model_id__"
+
+    @ObservedObject var model: PreferencesModel
+    let provider: ProviderID
+    let slot: ModelSlot
+    let label: String
+
+    @State private var isCustomMode = false
+    @State private var customDraft = ""
+    @State private var selectedFamily: ModelFamily?
+    @State private var validationError: String?
+
+    private var l: InterfaceLanguage { model.settings.interfaceLanguage }
+    private var presets: [String] { ModelCatalog.presets(provider, slot) }
+    private var activeID: String { model.settings.modelID(provider, slot) }
+
+    private var pickerSelection: Binding<String> {
+        Binding(
+            get: {
+                if isCustomMode || !presets.contains(activeID) {
+                    return Self.customTag
+                }
+                return activeID
+            },
+            set: { chosen in
+                validationError = nil
+                if chosen == Self.customTag {
+                    isCustomMode = true
+                    customDraft = presets.contains(activeID) ? "" : activeID
+                    selectedFamily = model.settings.models.streamFamily(provider)
+                } else {
+                    isCustomMode = false
+                    applyPreset(chosen)
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
+                Text(label).frame(width: l.usesChinese ? 94 : 124, alignment: .leading)
+                Picker(label, selection: pickerSelection) {
+                    ForEach(presets, id: \.self) { id in
+                        Text(displayName(for: id)).tag(id)
+                    }
+                    Divider()
+                    Text(l.text("自定义模型 ID…", "Custom model ID…")).tag(Self.customTag)
+                }
+                .labelsHidden()
+            }
+
+            if isCustomMode || !presets.contains(activeID) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Spacer().frame(width: l.usesChinese ? 94 : 124)
+                        TextField(
+                            l.text("输入模型 ID（如 \(presets.first ?? "model-id")）", "Enter model ID"),
+                            text: $customDraft
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onAppear {
+                            if customDraft.isEmpty && !presets.contains(activeID) {
+                                customDraft = activeID
+                            }
+                            if selectedFamily == nil {
+                                selectedFamily = model.settings.models.streamFamily(provider)
+                            }
+                        }
+
+                        if slot == .stream {
+                            Picker(
+                                l.text("协议族", "Protocol"),
+                                selection: Binding(
+                                    get: { selectedFamily ?? ModelFamily.options(for: provider)[0] },
+                                    set: { selectedFamily = $0 }
+                                )
+                            ) {
+                                ForEach(ModelFamily.options(for: provider), id: \.self) { family in
+                                    Text(familyTitle(family)).tag(family)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
+
+                        Button(l.text("应用", "Apply")) {
+                            saveCustomID()
+                        }
+                        .buttonStyle(HTButtonStyle(primary: true))
+                        .controlSize(.small)
+
+                        if model.settings.modelOverrides[slot.key(provider)] != nil {
+                            Button(l.text("重置", "Reset")) {
+                                resetOverride()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if let validationError {
+                        HStack {
+                            Spacer().frame(width: l.usesChinese ? 106 : 136)
+                            Text(validationError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyPreset(_ presetID: String) {
+        let key = slot.key(provider)
+        model.settings.modelFamilies.removeValue(forKey: key)
+        if presetID == ModelCatalog.defaultModel(provider, slot) {
+            model.settings.modelOverrides.removeValue(forKey: key)
+        } else {
+            model.settings.modelOverrides[key] = presetID
+        }
+        // Keep legacy enum fields aligned when a matching standard enum case is chosen.
+        switch (provider, slot) {
+        case (.google, .dictate):
+            if let m = GoogleDictationModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.googleModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.google, .polish):
+            if let m = GoogleFlashModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.googlePolishModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.google, .ask):
+            if let m = GoogleFlashModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.googleAskModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.google, .translate):
+            if let m = GoogleFlashModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.googleTranslationModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.google, .rewrite):
+            if let m = GoogleFlashModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.googleRewriteModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.qwen, .dictate):
+            if let m = QwenDictationModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.qwenModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.qwen, .ask):
+            if let m = QwenOmniModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.qwenAskModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.qwen, .translate):
+            if let m = QwenOmniModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.qwenTranslationModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        case (.qwen, .rewrite):
+            if let m = QwenOmniModel.allCases.first(where: { $0.modelID == presetID }) {
+                model.settings.qwenRewriteModel = m
+                model.settings.modelOverrides.removeValue(forKey: key)
+            }
+        default:
+            break
+        }
+    }
+
+    private func saveCustomID() {
+        let family = slot == .stream ? (selectedFamily ?? ModelFamily.options(for: provider).first) : nil
+        guard let cleaned = ModelCatalog.cleanID(customDraft),
+              ModelCatalog.accepts(cleaned, provider: provider, slot: slot, family: family) else {
+            if slot != .stream, let cleaned = ModelCatalog.cleanID(customDraft), ModelCatalog.isStreamingOnly(cleaned) {
+                validationError = l.text("流式专用模型（live/realtime/streaming）不能填入整段请求槽位。",
+                                         "Realtime streaming models cannot be assigned to batch/request slots.")
+            } else if slot == .stream {
+                validationError = l.text("请输入有效的实时流式模型 ID 并选择匹配的协议族。",
+                                         "Enter a valid streaming model ID and choose its protocol family.")
+            } else {
+                validationError = l.text("模型 ID 格式无效（仅允许字母、数字及 ._:/@-）。",
+                                         "Invalid model ID format.")
+            }
+            return
+        }
+        let key = slot.key(provider)
+        model.settings.modelOverrides[key] = cleaned
+        if slot == .stream, let family {
+            model.settings.modelFamilies[key] = family.rawValue
+        }
+        validationError = nil
+        if presets.contains(cleaned) {
+            isCustomMode = false
+        }
+    }
+
+    private func resetOverride() {
+        let key = slot.key(provider)
+        model.settings.modelOverrides.removeValue(forKey: key)
+        model.settings.modelFamilies.removeValue(forKey: key)
+        isCustomMode = false
+        customDraft = ""
+        validationError = nil
+    }
+
+    private func displayName(for id: String) -> String {
+        if let m = GoogleDictationModel.allCases.first(where: { $0.modelID == id }) { return "\(m.title) (\(id))" }
+        if let m = GoogleFlashModel.allCases.first(where: { $0.modelID == id }) { return "\(m.title) (\(id))" }
+        if let m = QwenDictationModel.allCases.first(where: { $0.modelID == id }) { return "\(m.title) (\(id))" }
+        if let m = QwenOmniModel.allCases.first(where: { $0.modelID == id }) { return "\(m.title) (\(id))" }
+        return id
+    }
+
+    private func familyTitle(_ family: ModelFamily) -> String {
+        switch family {
+        case .dashscopeASR: "DashScope ASR"
+        case .qwenRealtime: "Qwen Omni Realtime"
+        case .geminiTranscribeLive: "Gemini Transcribe Live"
+        case .geminiLive: "Gemini Live"
+        case .openAITranscription: "OpenAI Transcription"
+        case .openAIRealtime: "OpenAI Realtime"
         }
     }
 }

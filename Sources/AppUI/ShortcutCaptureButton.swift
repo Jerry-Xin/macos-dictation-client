@@ -107,10 +107,15 @@ private final class ShortcutRecorder: ObservableObject {
         end()
         guard let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged], handler: { [weak self] event in
             guard let self else { return event }
-            return MainActor.assumeIsolated {
-                self.handleLocal(event)
-                return nil
+            let type = event.type
+            let keyCode = event.keyCode
+            let flags = event.cgEvent?.flags ?? CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+            let repeated = type == .keyDown && event.isARepeat
+            let chars = (type == .keyDown || type == .keyUp) ? event.charactersIgnoringModifiers : nil
+            MainActor.assumeIsolated {
+                self.handleLocalExtracted(type: type, keyCode: keyCode, flags: flags, repeated: repeated, characters: chars)
             }
+            return nil
         }) else {
             onFeedback(language.text("无法开始录入快捷键。", "Could not start recording a shortcut."))
             return
@@ -154,17 +159,21 @@ private final class ShortcutRecorder: ObservableObject {
                characters: { NSEvent(cgEvent: event)?.charactersIgnoringModifiers })
     }
 
-    private func handleLocal(_ event: NSEvent) {
-        let type: CGEventType
-        switch event.type {
-        case .keyDown: type = .keyDown
-        case .keyUp: type = .keyUp
-        case .flagsChanged: type = .flagsChanged
+    private func handleLocalExtracted(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        flags: CGEventFlags,
+        repeated: Bool,
+        characters: String?
+    ) {
+        let cgType: CGEventType
+        switch type {
+        case .keyDown: cgType = .keyDown
+        case .keyUp: cgType = .keyUp
+        case .flagsChanged: cgType = .flagsChanged
         default: return
         }
-        let flags = event.cgEvent?.flags ?? CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
-        handle(type, key: event.keyCode, flags: flags, repeated: event.type == .keyDown && event.isARepeat,
-               characters: { event.charactersIgnoringModifiers })
+        handle(cgType, key: keyCode, flags: flags, repeated: repeated, characters: { characters })
     }
 
     private func handle(
@@ -236,7 +245,10 @@ private final class ShortcutRecorder: ObservableObject {
             (ShortcutModifier.command, "⌘"),
         ]
         guard modifiers != 0 else {
-            return .invalid(language.text("可单按 Fn，或按住修饰键再按另一个键。", "Press Fn alone, or hold a modifier and press another key."))
+            return .invalid(language.text(
+                "可单按 Fn / 右 Option / 右 Command，或按住修饰键再按另一个键。",
+                "Press Fn, Right Option, or Right Command alone, or hold a modifier and press another key."
+            ))
         }
         guard modifiers != ShortcutModifier.command else {
             return .invalid(language.text("请再加一个修饰键，保留系统的 ⌘ 快捷键。", "Add another modifier to preserve system ⌘ shortcuts."))
