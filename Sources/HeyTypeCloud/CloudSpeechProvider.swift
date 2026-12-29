@@ -47,6 +47,9 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
         }
     }
 
+    /// The server applies spelling instructions and returns the finished text.
+    static let rewriteSchema = "instruction_v1"
+
     public static let learnModel = "heytype-learn"
 
     /// The documented request body. Only one `user` message; prompts are built on the server.
@@ -57,11 +60,13 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
         let terms = Array(request.vocabulary.suffix(DictionaryVocabulary.capacity))
         let vocabulary: VocabularySource = cloudVocabulary() ? .cloud : (terms.isEmpty ? .none : .inline(terms))
         let style = request.mode == .dictate || request.mode == .translate ? request.style : nil
-        let ext = HeyTypeExtension(
+        var ext = HeyTypeExtension(
             entryId: request.entryID?.uuidString.lowercased(),
             languageHint: request.languageHint, writingVariant: request.writingVariant,
             targetLanguage: request.mode == .translate ? request.targetLanguage : nil,
-            style: style, whisper: false, vocabulary: vocabulary)
+            style: style, vocabulary: vocabulary)
+        ext.apply(request.options, mode: request.mode)
+        if request.mode == .rewrite { ext.rewriteSchema = Self.rewriteSchema }
         return ChatRequest(model: Self.model(for: request.mode),
                            messages: [ChatMessage(content: .parts(parts))], heytype: ext)
     }
@@ -69,7 +74,7 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
     /// `apiKey` is the access token resolved for this request.
     public func process(_ request: ProviderRequest, apiKey: String) async throws -> String {
         let body = chatRequest(for: request)
-        let response = try await send(body, token: apiKey, timeout: timeout)
+        let response = try await send(body, token: apiKey, timeout: timeout, key: request.options.idempotencyKey)
         let calls = response.heytype?.calls ?? []
         for (index, call) in calls.enumerated() {
             request.trace.record(call.model, transcript: index == 0 && calls.count > 1 ? response.heytype?.transcript : nil)
@@ -79,6 +84,7 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
                                    models: calls.map(\.model), quota: response.heytype?.quota,
                                    words: response.heytype?.words))
         guard let text = response.text else { throw DictationError.invalidResponse }
+        if request.mode == .rewrite { request.trace.recordCloudRewrite(response.heytype, text: text) }
         return text
     }
 
@@ -99,8 +105,8 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
     public static let learnFormat = "multi"
 
     /// One attempt ID per request; a network resend reuses it so the server never bills twice.
-    private func send(_ body: ChatRequest, token: String, timeout: TimeInterval) async throws -> ChatResponse {
-        let attemptID = UUID().uuidString.lowercased()
+    private func send(_ body: ChatRequest, token: String, timeout: TimeInterval, key: String? = nil) async throws -> ChatResponse {
+        let attemptID = key ?? UUID().uuidString.lowercased()
         var retries = networkRetries
         while true {
             do {
@@ -112,5 +118,12 @@ public struct CloudSpeechProvider: SpeechProvider, CorrectionProvider {
                 throw CloudErrorMapping.dictationError(error)
             }
         }
+    }
+}
+
+extension RequestTrace {
+    func recordCloudRewrite(_ result: HeyTypeResult?, text: String) {
+        recordServerRewrite(kind: result?.rewriteKind,
+                            scalars: result?.spellingRange.map { ($0.start, $0.length) }, in: text)
     }
 }

@@ -137,11 +137,7 @@ final class ProviderTests: XCTestCase {
             let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: String])
             XCTAssertEqual(context["selected_text"], " 周二下午三点。 ")
             XCTAssertNil(context["spoken_text"])
-            return (200, """
-            {"status":"completed","steps":[{"type":"model_output","content":[
-              {"type":"text","text":"周三下午三点。"}
-            ]}]}
-            """)
+            return (200, try Self.flashResponse(#"{"kind":"edit","original":"","examples":[],"positions":[],"replacement":"周三下午三点。"}"#))
         }
         let request = ProviderRequest(audio: audio, mode: .rewrite, selectedText: " 周二下午三点。 ")
         let result = try await GoogleSpeechProvider(session: session).process(request, apiKey: "test-key")
@@ -280,7 +276,10 @@ final class ProviderTests: XCTestCase {
                     XCTAssertEqual(context["input_language_hint"] as? String, "cmn-Hans-CN")
                     XCTAssertEqual(context["writing_variant"] as? String, "ja-JP")
                     XCTAssertNil(context["spoken_text"])
-                    return (200, Self.interactionText("こんにちは"))
+                    let reply = translating
+                        ? Self.interactionText("こんにちは")
+                        : (try Self.flashResponse(#"{"kind":"edit","original":"","examples":[],"positions":[],"replacement":"こんにちは"}"#))
+                    return (200, reply)
                 }
                 let other: GoogleFlashModel = model == .flash36 ? .flash38 : .flash36
                 let request = ProviderRequest(audio: audio, mode: mode, vocabulary: words, targetLanguage: " Japanese ",
@@ -323,7 +322,7 @@ final class ProviderTests: XCTestCase {
                         return (200, Self.interactionText("source"))
                     }
                     XCTAssertEqual(body["model"] as? String, model.modelID)
-                    XCTAssertEqual(body["generation_config"] as? [String: String], ["thinking_level": "low"])
+                    XCTAssertEqual(body["generation_config"] as? [String: String], ["thinking_level": "minimal"])
                     let input = try XCTUnwrap(body["input"] as? String)
                     XCTAssertTrue(input.contains("source"))
                     XCTAssertFalse(input.contains("SecretSample"))
@@ -1046,7 +1045,10 @@ extension ProviderTests {
                 let wav = try XCTUnwrap(Data(base64Encoded: data))
                 XCTAssertEqual(wav.count, original.wav.count + (mode == .dictate ? 48_000 : 0))
                 if mode != .dictate { XCTAssertTrue(wav == original.wav) }
-                return (200, try Self.completionText(Self.envelope("Orange")))
+                let json = mode == .rewrite
+                    ? #"{"kind":"edit","original":"","examples":[],"positions":[],"replacement":"Orange"}"#
+                    : (try Self.envelope("Orange"))
+                return (200, try Self.completionText(json))
             }
             let provider = OpenAISpeechProvider(session: session)
             for _ in 0..<2 {
@@ -1201,7 +1203,10 @@ extension ProviderTests {
                     XCTAssertTrue(prompt.contains("DemoWord"))
                     let audio = try XCTUnwrap(parts.last?["input_audio"] as? [String: String])
                     XCTAssertEqual(audio["data"], "data:audio/wav;base64,UklGRg==")
-                    return (200, try Self.omniStream(Self.envelope("Done")))
+                    let json = mode == .rewrite
+                        ? #"{"kind":"edit","original":"","examples":[],"positions":[],"replacement":"Done"}"#
+                        : (try Self.envelope("Done"))
+                    return (200, try Self.omniStream(json))
                 }
                 let req = ProviderRequest(audio: audio, mode: mode, vocabulary: ["DemoWord"],
                                           targetLanguage: "Korean", selectedText: "ExampleSelection", qwenEndpoint: endpoint)
@@ -1255,7 +1260,10 @@ extension ProviderTests {
                 XCTAssertEqual(body["model"] as? String, "qwen3.5-omni-plus")
                 XCTAssertEqual(body["stream"] as? Bool, true)
                 XCTAssertEqual(body["reasoning_effort"] as? String, "none")
-                return (200, try Self.omniStream(Self.envelope("PlusOK")))
+                let json = mode == .rewrite
+                    ? #"{"kind":"edit","original":"","examples":[],"positions":[],"replacement":"PlusOK"}"#
+                    : (try Self.envelope("PlusOK"))
+                return (200, try Self.omniStream(json))
             }
             let req = ProviderRequest(
                 audio: audio, mode: mode, vocabulary: ["HeyType"],

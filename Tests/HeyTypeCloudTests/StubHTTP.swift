@@ -1,8 +1,5 @@
 import Foundation
 @testable import HeyTypeCloud
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 
 /// URLProtocol stub: tests register a handler and inspect the requests the client sent.
 final class StubProtocol: URLProtocol {

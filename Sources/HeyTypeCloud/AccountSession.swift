@@ -243,6 +243,17 @@ public actor AccountSession {
         accessExpiresAt = 0
     }
 
+    /// Reloads session state from `store` (used after activating an approved temporary pairing session).
+    public func reloadFromStore(initialAccessToken: (token: String, expiresAt: Int64)? = nil) {
+        stored = try? store.load()
+        needsPersist = false
+        accessToken = initialAccessToken?.token
+        accessExpiresAt = initialAccessToken?.expiresAt ?? 0
+        if let stored {
+            emit(.signedIn(AccountSummary(stored), isNewUser: false))
+        }
+    }
+
     // MARK: Sign-out
 
     /// Revokes the server session (best effort) and clears the local one.

@@ -22,7 +22,35 @@ public struct SyncState: Codable, Sendable, Equatable {
     /// Records the user deleted on this device that still need a `delete` push (ID → time).
     public var pendingHistoryDeletes: [UUID: Int64] = [:]
 
+    public var snippetsCursor: Int64 = 0
+    /// Snippet ID → fingerprint of the content last confirmed by the server.
+    public var uploadedSnippets: [UUID: String] = [:]
+    /// Snippets deleted locally that still need a `delete` push (ID → Unix ms).
+    public var pendingSnippetDeletes: [UUID: Int64] = [:]
+    /// Snippets rejected by the server (`id → fingerprint|reason`), skipped until edited locally.
+    public var rejectedSnippets: [UUID: String] = [:]
+
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case dictionaryCursor, links, rejected
+        case historyCursor, uploaded, pendingHistoryDeletes
+        case snippetsCursor, uploadedSnippets, pendingSnippetDeletes, rejectedSnippets
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dictionaryCursor = (try? c.decodeIfPresent(Int64.self, forKey: .dictionaryCursor)) ?? 0
+        links = (try? c.decodeIfPresent([UUID: TermLink].self, forKey: .links)) ?? [:]
+        rejected = (try? c.decodeIfPresent([UUID: String].self, forKey: .rejected)) ?? [:]
+        historyCursor = (try? c.decodeIfPresent(Int64.self, forKey: .historyCursor)) ?? 0
+        uploaded = (try? c.decodeIfPresent([UUID: String].self, forKey: .uploaded)) ?? [:]
+        pendingHistoryDeletes = (try? c.decodeIfPresent([UUID: Int64].self, forKey: .pendingHistoryDeletes)) ?? [:]
+        snippetsCursor = (try? c.decodeIfPresent(Int64.self, forKey: .snippetsCursor)) ?? 0
+        uploadedSnippets = (try? c.decodeIfPresent([UUID: String].self, forKey: .uploadedSnippets)) ?? [:]
+        pendingSnippetDeletes = (try? c.decodeIfPresent([UUID: Int64].self, forKey: .pendingSnippetDeletes)) ?? [:]
+        rejectedSnippets = (try? c.decodeIfPresent([UUID: String].self, forKey: .rejectedSnippets)) ?? [:]
+    }
 
     public func localID(forTerm termID: String) -> UUID? {
         links.first { $0.value.termID == termID }?.key

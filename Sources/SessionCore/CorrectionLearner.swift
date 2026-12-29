@@ -41,7 +41,7 @@ public struct CorrectionLearner: Sendable {
 
     public func identify(
         original: String, edited: String, settings: CorrectionSettings, anchor: UUID = UUID(),
-        cloud: Cloud? = nil,
+        cloud: Cloud? = nil, modelOverride: String? = nil,
         loadKey: @MainActor @Sendable (ProviderID) throws -> String?
     ) async -> Result {
         func local(_ route: Route) -> Result {
@@ -63,7 +63,7 @@ public struct CorrectionLearner: Sendable {
             return await requestAll(edits, provider: cloud.provider, key: token, label: "heytype", settings: settings,
                                     anchor: anchor, local: local)
         }
-        guard settings.isValid, let found = providers.first(where: { $0.id == id }) else {
+        guard modelOverride != nil || settings.isValid, let found = providers.first(where: { $0.id == id }) else {
             return local(.invalidModel)
         }
         provider = found
@@ -74,19 +74,20 @@ public struct CorrectionLearner: Sendable {
             return local(.missingKey)
         }
         key = saved
-        return await requestAll(edits, provider: provider, key: key, label: label, settings: settings, anchor: anchor, local: local)
+        return await requestAll(edits, provider: provider, key: key, label: label, settings: settings,
+                                modelOverride: modelOverride, anchor: anchor, local: local)
     }
 
     private func requestAll(
         _ edits: [CorrectionEdit], provider: any CorrectionProvider, key: String, label: String,
-        settings: CorrectionSettings, anchor: UUID, local: (Route) -> Result
+        settings: CorrectionSettings, modelOverride: String? = nil, anchor: UUID, local: (Route) -> Result
     ) async -> Result {
         var terms: [String] = []
         var keys = Set<String>()
         var failure: Result?
         for edit in edits {
             let outcome = await request(edit, provider: provider, key: key, label: label,
-                                        settings: settings, anchor: anchor, local: local)
+                                        settings: settings, model: modelOverride ?? settings.model, anchor: anchor, local: local)
             if outcome.route == .cancelled { return outcome }
             if outcome.route == .model {
                 for term in outcome.terms where keys.insert(DictionaryVocabulary.matchKey(term)).inserted {
@@ -104,16 +105,16 @@ public struct CorrectionLearner: Sendable {
 
     private func request(
         _ edit: CorrectionEdit, provider: any CorrectionProvider, key: String, label: String,
-        settings: CorrectionSettings, anchor: UUID, local: (Route) -> Result
+        settings: CorrectionSettings, model: String, anchor: UUID, local: (Route) -> Result
     ) async -> Result {
         let cancelled = Result(term: nil, route: .cancelled)
         guard !Task.isCancelled else { return cancelled }
         for attempt in 1...2 {
             guard !Task.isCancelled else { return cancelled }
             let start = ProcessInfo.processInfo.systemUptime
-            Self.log.notice("request anchor=\(anchor.uuidString, privacy: .public) provider=\(label, privacy: .public) model=\(settings.model, privacy: .public) attempt=\(attempt, privacy: .public) timeout_s=\(settings.timeoutSeconds, privacy: .public)")
+            Self.log.notice("request anchor=\(anchor.uuidString, privacy: .public) provider=\(label, privacy: .public) model=\(model, privacy: .public) attempt=\(attempt, privacy: .public) timeout_s=\(settings.timeoutSeconds, privacy: .public)")
             do {
-                let terms = try await provider.identifyTerms(edit, model: settings.model, apiKey: key,
+                let terms = try await provider.identifyTerms(edit, model: model, apiKey: key,
                                                              timeoutSeconds: settings.timeoutSeconds)
                 // A valid negative answer must not turn into a local false positive.
                 return Task.isCancelled ? cancelled : Result(terms: terms, route: .model)

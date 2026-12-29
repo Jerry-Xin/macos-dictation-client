@@ -1,8 +1,5 @@
 import DictationContracts
 import Foundation
-#if canImport(FoundationNetworking)
-import FoundationNetworking
-#endif
 
 /// An error response of the application API (`{"error": {...}}`).
 public struct CloudAPIError: Error, Sendable, Equatable {
@@ -56,7 +53,7 @@ public enum CloudClientError: Error, Sendable, Equatable {
 public enum CloudErrorMapping {
     /// Maps any HeyType Cloud failure to the error the dictation pipeline displays (Mac design 4.5).
     public static func dictationError(_ error: Error) -> Error {
-        if error is CancellationError { return error }
+        if error is CancellationError || error is NetworkBlockedError { return error }
         if let error = error as? DictationError { return error }
         guard let error = error as? CloudClientError else { return DictationError.invalidResponse }
         switch error {
@@ -80,6 +77,7 @@ public enum CloudErrorMapping {
         case (_, "upgrade_required"), (426, _): .upgradeRequired
         case (_, "no_speech"), (422, _): .noTranscript
         case (429, _): .rateLimited
+        case (_, "provider_timeout"): .requestTimedOut
         case (502, _): .providerUnavailable(status: api.details?.status ?? 502)
         case (504, _): .requestTimedOut
         case (400, _), (403, _), (404, _), (409, _), (413, _): .invalidRequest
@@ -95,19 +93,36 @@ public struct CloudTransport: @unchecked Sendable {
     public let clientHeader: String
     public let session: URLSession
     public let timeout: TimeInterval
+    /// Every request of the account, models, sync and clipboard passes this check.
+    public let gate: NetworkGate
 
-    public init(baseURL: URL, clientHeader: String, session: URLSession = .shared, timeout: TimeInterval = 30) {
+    public init(baseURL: URL, clientHeader: String, session: URLSession = .shared, timeout: TimeInterval = 30,
+                gate: NetworkGate = .shared) {
+        self.gate = gate
         self.baseURL = baseURL
         self.clientHeader = clientHeader
         self.session = session
         self.timeout = timeout
     }
 
+    private static let strictQueryAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~")
+        return set
+    }()
+
     public func url(_ path: String, query: [URLQueryItem] = []) -> URL {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
         let base = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
         components.path = base + path
-        if !query.isEmpty { components.queryItems = query }
+        if !query.isEmpty {
+            components.percentEncodedQuery = query.map { item in
+                let name = item.name.addingPercentEncoding(withAllowedCharacters: Self.strictQueryAllowed) ?? item.name
+                guard let value = item.value else { return name }
+                let encoded = value.addingPercentEncoding(withAllowedCharacters: Self.strictQueryAllowed) ?? value
+                return "\(name)=\(encoded)"
+            }.joined(separator: "&")
+        }
         return components.url!
     }
 
@@ -115,6 +130,43 @@ public struct CloudTransport: @unchecked Sendable {
         _ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil, bearer: String? = nil,
         headers: [String: String] = [:], timeout: TimeInterval? = nil
     ) async throws -> Data {
+        let request = request(method, path, query: query, body: body, bearer: bearer, headers: headers, timeout: timeout)
+        let (data, response) = try await perform { try await session.data(for: request) }
+        try Self.checkStatus(response, data)
+        return data
+    }
+
+    /// Calls `onChunk` with pieces of a successful response as they arrive.
+    public func stream(
+        _ method: String, _ path: String, body: Data? = nil, bearer: String? = nil,
+        headers: [String: String] = [:], timeout: TimeInterval? = nil, onChunk: @escaping @Sendable (Data) throws -> Void
+    ) async throws {
+        let request = request(method, path, body: body, bearer: bearer, headers: headers, timeout: timeout)
+        let (bytes, response) = try await perform { try await session.bytes(for: request) }
+        defer { bytes.task.cancel() }
+        let succeeded = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+        // `perform` maps transport errors; errors thrown by `onChunk` pass through unchanged.
+        var iterator = bytes.makeAsyncIterator()
+        var buffer = Data()
+        while true {
+            let byte: UInt8?
+            do { byte = try await iterator.next() } catch { throw Self.transportError(error) }
+            guard let byte else { break }
+            buffer.append(byte)
+            if succeeded, byte == 10 {
+                try gate.check()
+                try onChunk(buffer)
+                buffer.removeAll(keepingCapacity: true)
+            } else if buffer.count > 1_048_576 {
+                throw CloudClientError.invalidResponse
+            }
+        }
+        try Self.checkStatus(response, buffer)
+        if !buffer.isEmpty { try onChunk(buffer) }
+    }
+
+    private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data?, bearer: String?,
+                         headers: [String: String], timeout: TimeInterval?) -> URLRequest {
         var request = URLRequest(url: url(path, query: query), timeoutInterval: timeout ?? self.timeout)
         request.httpMethod = method
         request.setValue(clientHeader, forHTTPHeaderField: "X-HeyType-Client")
@@ -125,26 +177,29 @@ public struct CloudTransport: @unchecked Sendable {
         }
         if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        let data: Data, response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let error as URLError {
-            if error.code == .cancelled, Task.isCancelled { throw CancellationError() }
-            throw error.code == .timedOut ? CloudClientError.timedOut : CloudClientError.network
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw CloudClientError.network
-        }
+        return request
+    }
+
+    private func perform<T>(_ operation: () async throws -> T) async throws -> T {
+        try gate.check()
+        do { return try await operation() } catch { throw Self.transportError(error) }
+    }
+
+    private static func transportError(_ error: Error) -> Error {
+        if error is CancellationError { return error }
+        guard let error = error as? URLError else { return CloudClientError.network }
+        if error.code == .cancelled, Task.isCancelled { return CancellationError() }
+        return error.code == .timedOut ? CloudClientError.timedOut : CloudClientError.network
+    }
+
+    private static func checkStatus(_ response: URLResponse, _ data: Data) throws {
         guard let http = response as? HTTPURLResponse else { throw CloudClientError.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else {
-            let body = try? CloudJSON.decoder().decode(CloudErrorEnvelope.self, from: data).error
-            let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            throw CloudClientError.api(CloudAPIError(
-                status: http.statusCode, code: body?.code ?? "http_\(http.statusCode)", type: body?.type,
-                message: body?.message, param: body?.param, details: body?.details, retryAfter: retry))
-        }
-        return data
+        guard !(200..<300).contains(http.statusCode) else { return }
+        let body = try? CloudJSON.decoder().decode(CloudErrorEnvelope.self, from: data).error
+        let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
+        throw CloudClientError.api(CloudAPIError(
+            status: http.statusCode, code: body?.code ?? "http_\(http.statusCode)", type: body?.type,
+            message: body?.message, param: body?.param, details: body?.details, retryAfter: retry))
     }
 }
 
@@ -165,21 +220,33 @@ public final class CloudClient: Sendable {
         _ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
         headers: [String: String] = [:], timeout: TimeInterval? = nil, token: String? = nil
     ) async throws -> Data {
+        try await authorized(token) { bearer in
+            try await self.transport.send(method, path, query: query, body: body, bearer: bearer,
+                                          headers: headers, timeout: timeout)
+        }
+    }
+
+    /// The streaming variant of `send`. A `401` can only happen before the first chunk.
+    public func stream(
+        _ method: String, _ path: String, body: Data? = nil, headers: [String: String] = [:],
+        timeout: TimeInterval? = nil, token: String? = nil, onChunk: @escaping @Sendable (Data) throws -> Void
+    ) async throws {
+        try await authorized(token) { bearer in
+            try await self.transport.stream(method, path, body: body, bearer: bearer, headers: headers,
+                                            timeout: timeout, onChunk: onChunk)
+        }
+    }
+
+    private func authorized<T: Sendable>(_ token: String?, _ operation: (String) async throws -> T) async throws -> T {
         let first: String
         if let token { first = token } else { first = try await account.validAccessToken() }
         do {
-            return try await checked {
-                try await transport.send(method, path, query: query, body: body, bearer: first,
-                                         headers: headers, timeout: timeout)
-            }
+            return try await checked { try await operation(first) }
         } catch CloudClientError.api(let error) where error.status == 401 && error.code != "session_revoked" {
             // An expired or invalid access token: refresh once and retry.
             let fresh = try await account.validAccessToken(after: first)
             do {
-                return try await checked {
-                    try await transport.send(method, path, query: query, body: body, bearer: fresh,
-                                             headers: headers, timeout: timeout)
-                }
+                return try await checked { try await operation(fresh) }
             } catch CloudClientError.api(let again) where again.status == 401 {
                 await account.end(again.code == "session_revoked" ? .revoked : .expired)
                 throw CloudClientError.signInRequired
@@ -188,7 +255,7 @@ public final class CloudClient: Sendable {
     }
 
     /// Ends the local session for responses that revoke it, whatever the endpoint.
-    private func checked(_ operation: () async throws -> Data) async throws -> Data {
+    private func checked<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
         do {
             return try await operation()
         } catch CloudClientError.api(let error) where error.code == "session_revoked" {

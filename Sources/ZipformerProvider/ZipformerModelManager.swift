@@ -21,6 +21,7 @@ import OSLog
     nonisolated public let rootDirectory: URL?
 
     private let fetcher: ArchiveFetcher
+    private let gate: NetworkGate
     private let onUnloadRuntime: @Sendable () async -> Void
     private let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "zipformer-model")
     private var downloadTask: Task<Void, Never>?
@@ -28,11 +29,13 @@ import OSLog
     public init(
         descriptor: ZipformerModelDescriptor = .bilingualZhEnPunctInt8,
         rootDirectory: URL? = ZipformerModelStore.defaultRootDirectory(),
+        gate: NetworkGate = .shared,
         fetcher: ArchiveFetcher? = nil,
         onUnloadRuntime: (@Sendable () async -> Void)? = nil
     ) {
         self.descriptor = descriptor
         self.rootDirectory = rootDirectory
+        self.gate = gate
         self.fetcher = fetcher ?? Self.defaultArchiveFetcher
         self.onUnloadRuntime = onUnloadRuntime ?? { await ZipformerRuntime.shared.unloadNow() }
         if ZipformerModelStore.isInstalled(descriptor: descriptor, in: rootDirectory) {
@@ -65,12 +68,19 @@ import OSLog
     /// Starts an asynchronous download + extraction + SHA-256 verification transaction.
     public func startDownload() {
         guard !state.isBusy else { return }
+        do {
+            try gate.check()
+        } catch {
+            state = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            return
+        }
         guard let rootDirectory, let finalDir = modelDirectory else {
             state = .failed("无法访问本地模型存储目录。")
             return
         }
         let descriptor = self.descriptor
         let fetcher = self.fetcher
+        let gate = self.gate
         state = .downloading(downloadedBytes: 0, totalBytes: descriptor.approximateDownloadBytes)
 
         downloadTask = Task { [weak self] in
@@ -92,10 +102,12 @@ import OSLog
                     guard let self, case .downloading = self.state else { return }
                     self.state = .downloading(downloadedBytes: done, totalBytes: max(done, total))
                 }
-                try await fetcher(descriptor.archiveURL, archiveFile, descriptor.approximateDownloadBytes) { done, total in
-                    guard throttle.shouldEmit(done: done, total: total) else { return }
-                    Task { @MainActor in
-                        reportProgress(done, total)
+                try await gate.run {
+                    try await fetcher(descriptor.archiveURL, archiveFile, descriptor.approximateDownloadBytes) { done, total in
+                        guard throttle.shouldEmit(done: done, total: total) else { return }
+                        Task { @MainActor in
+                            reportProgress(done, total)
+                        }
                     }
                 }
                 try Task.checkCancellation()

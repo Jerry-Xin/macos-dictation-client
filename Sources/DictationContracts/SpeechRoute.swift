@@ -95,14 +95,17 @@ public struct SpeechRoute: Sendable {
     public let qwenTranslationModel: QwenOmniModel
     public let qwenRewriteModel: QwenOmniModel
     public let languageHint: String?
+    public let overrides: ModelOverrides
 
     public init(provider: ProviderID, mode: DictationMode, googleModel: GoogleDictationModel,
                 googleAskModel: GoogleFlashModel = .hydrogen4, googleTranslationModel: GoogleFlashModel = .hydrogen4,
                 googleRewriteModel: GoogleFlashModel = .hydrogen4,
                 qwenModel: QwenDictationModel = .omni38Flash, qwenAskModel: QwenOmniModel = .omni38Flash,
                 qwenTranslationModel: QwenOmniModel = .omni38Flash, qwenRewriteModel: QwenOmniModel = .omni38Flash,
-                languageHint: String? = nil, qwenEndpoint: QwenEndpoint? = nil) {
+                languageHint: String? = nil, qwenEndpoint: QwenEndpoint? = nil,
+                overrides: ModelOverrides = ModelOverrides()) {
         _ = qwenEndpoint
+        self.overrides = overrides
         self.provider = provider
         self.mode = mode
         self.googleModel = googleModel
@@ -116,13 +119,16 @@ public struct SpeechRoute: Sendable {
         self.languageHint = languageHint
     }
 
+    // Decided by what the effective model can do, so a custom model ID takes the matching branch.
     public var usesGoogleTranscribe: Bool {
-        provider == .google && (mode == .verbatim || (mode == .dictate && googleModel == .transcribe))
+        provider == .google && (mode == .verbatim || (mode == .dictate && ModelCatalog.isTranscriptionModel(modelID)))
     }
     public var usesQwenASRPolish: Bool {
-        provider == .qwen && mode == .dictate && qwenModel == .asrPolish
+        provider == .qwen && mode == .dictate && ModelCatalog.isTranscriptionModel(modelID)
     }
-    public var modelID: String {
+    public var hasCustomModel: Bool { overrides.model(provider, ModelSlot(mode)) != nil }
+    public var modelID: String { overrides.model(provider, ModelSlot(mode)) ?? standardModelID }
+    private var standardModelID: String {
         if provider == .qwen {
             switch mode {
             case .verbatim: return "qwen-audio-3.1-asr-flash"
@@ -132,7 +138,7 @@ public struct SpeechRoute: Sendable {
             case .rewrite: return qwenRewriteModel.modelID
             }
         }
-        if provider == .openAI { return mode == .verbatim ? "gpt-transcribe" : "gpt-audio-1.5" }
+        if provider == .openAI { return ModelCatalog.defaultModel(.openAI, ModelSlot(mode)) }
         switch mode {
         case .ask: return googleAskModel.modelID
         case .translate: return googleTranslationModel.modelID
@@ -146,11 +152,14 @@ public struct SpeechRoute: Sendable {
             return (mode == .verbatim || usesQwenASRPolish) ? nil : "none"
         }
         guard provider == .google, !usesGoogleTranscribe else { return nil }
-        return mode == .dictate ? googleModel.thinkingLevel : "low"
+        guard mode == .dictate else { return "low" }
+        return GoogleDictationModel(rawValue: modelID)?.thinkingLevel ?? "low"
     }
 
     public var displayName: String {
-        if usesQwenASRPolish { return QwenDictationModel.asrPolish.title }
+        if usesQwenASRPolish, !hasCustomModel || modelID == QwenDictationModel.asrPolish.modelID {
+            return QwenDictationModel.asrPolish.title
+        }
         switch modelID {
         case "qwen3.8-omni-flash": return QwenOmniModel.omni38Flash.title
         case "qwen3.5-omni-plus": return QwenOmniModel.omni35Plus.title

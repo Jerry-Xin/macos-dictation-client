@@ -5,10 +5,12 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
     public let id: ProviderID = .qwen
     private let session: URLSession
     private let endpoint: @MainActor @Sendable () -> QwenEndpoint?
+    private let gate: NetworkGate
 
-    public init(session: URLSession? = nil, endpoint: @escaping @MainActor @Sendable () -> QwenEndpoint?) {
+    public init(session: URLSession? = nil, gate: NetworkGate = .shared, endpoint: @escaping @MainActor @Sendable () -> QwenEndpoint?) {
         self.session = session ?? URLSession(configuration: .ephemeral)
         self.endpoint = endpoint
+        self.gate = gate
     }
 
     public func process(_ request: ProviderRequest, apiKey: String) async throws -> String {
@@ -31,15 +33,16 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
 
             try Task.checkCancellation()
             let contract = try DictationPrompt(request, terms: terms, provider: id)
-            let polishModel = CorrectionEngine.qwen.defaultModel
+            let polishModel = request.options.models.model(.qwen, .polish) ?? ModelCatalog.defaultModel(.qwen, .polish)
             request.trace.record(polishModel, transcript: rawTranscript)
             let polishBody: [String: Any] = [
                 "model": polishModel,
                 "enable_thinking": false,
                 "messages": [
-                    ["role": "system", "content": DictationPrompt.qwenPolishInstruction],
+                    ["role": "system", "content": DictationPrompt.polishInstruction(request.options, languageHint: request.languageHint)],
                     ["role": "user", "content": try DictationPrompt.qwenPolishInput(
-                        transcript: rawTranscript, terms: terms, style: request.style, writingVariant: request.writingVariant
+                        transcript: rawTranscript, terms: terms, style: request.style, writingVariant: request.writingVariant,
+                        options: request.options
                     )]
                 ],
                 "response_format": ["type": "json_object"]
@@ -68,7 +71,16 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
             "messages": [["role": "user", "content": content]], "stream": true
         ]
         let data = try await post(body, to: destination, key: apiKey, trace: request.trace)
-        let text = try contract.finalText(from: String(decoding: data, as: UTF8.self))
+        let raw = String(decoding: data, as: UTF8.self)
+        if request.mode == .rewrite {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw DictationError.noTranscript }
+            guard trimmed.count <= 32_000 else { throw DictationError.invalidResponse }
+            let text = try VoiceInstruction.apply(trimmed, to: request)
+            guard !AudioTaskPrompt.echoesContext(text, context: reference) else { throw DictationError.invalidResponse }
+            return text
+        }
+        let text = try contract.finalText(from: raw)
         guard !AudioTaskPrompt.echoesContext(text, context: reference) else { throw DictationError.invalidResponse }
         return text
     }
@@ -86,7 +98,7 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
     private func asrLanguage(_ hint: String?) -> String? {
         guard var code = DictationPrompt.languageTag(hint)?.split(separator: "-").first?.lowercased()
         else { return nil }
-        if ["cmn", "zho", "yue"].contains(code) { code = "zh" }
+        if ["cmn", "zho", "yue"].contains(code) || SpokenDialect.find(hint) != nil { code = "zh" }
         if code == "fil" { code = "tl" }
         let supported = "zh en ja ko vi th id ms tl hi ar fr de es pt ru it nl sv da fi no el pl cs hu ro bg hr sk tr fa mr ml ne ky az ka hy sl sq et lv lt ca eu gl or dv as kmr tig fy ba be tt ia mhr tok"
         return supported.split(separator: " ").contains(Substring(code)) ? code : nil
@@ -110,7 +122,7 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
 
     public func identifyTerms(_ edit: CorrectionEdit, model: String, apiKey: String,
                               timeoutSeconds: Int = CorrectionSettings.defaultTimeout) async throws -> [String] {
-        guard model == CorrectionEngine.qwen.defaultModel, let destination = await endpoint() else { throw DictationError.invalidRequest }
+        guard ModelCatalog.cleanID(model) != nil, !ModelCatalog.isStreamingOnly(model), let destination = await endpoint() else { throw DictationError.invalidRequest }
         let body: [String: Any] = [
             "model": model, "enable_thinking": false, "max_tokens": 256,
             "messages": [["role": "system", "content": CorrectionEdit.instruction + CorrectionEdit.qwenSuffix],
@@ -132,6 +144,7 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
 
     private func post(_ payload: [String: Any], to destination: QwenEndpoint, key: String, asr: Bool = false,
                       trace: RequestTrace? = nil, correctionTimeout: Int? = nil) async throws -> Data {
+        try gate.check()
         let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw DictationError.invalidCredential

@@ -144,7 +144,7 @@ public enum HistoryPipeline {
             googlePolishModel: settings.googlePolishModel,
             qwenModel: settings.qwenModel, qwenAskModel: settings.qwenAskModel,
             qwenTranslationModel: settings.qwenTranslationModel, qwenRewriteModel: settings.qwenRewriteModel,
-            qwenEndpoint: settings.qwenEndpoint, entryID: entry.id)
+            qwenEndpoint: settings.qwenEndpoint, entryID: entry.id, options: settings.requestOptions())
     }
 }
 

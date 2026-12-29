@@ -44,6 +44,11 @@ public struct ShortcutBinding: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// How the shortcut starts and stops a recording (Mac; iOS ignores it).
+public enum ShortcutTriggerGesture: String, CaseIterable, Codable, Sendable {
+    case tapToToggle, holdToTalk, hybrid
+}
+
 public struct MicrophoneDevice: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
@@ -133,6 +138,74 @@ public struct DictationSettings: Codable, Equatable, Sendable {
     public var offlineFallback = true
     /// Which local speech recognition engine (`apple` vs `zipformer`) handles offline requests.
     public var offlineEngine: OfflineEngine = .apple
+    /// BYOK model choices. Keys are `"<provider>.<slot>"` (`ModelSlot.key`). The enum fields above keep their
+    /// meaning and stay the fallback, so older and newer versions can read each other's settings.
+    public var modelOverrides: [String: String] = [:]
+    /// Protocol family of custom realtime models (`ModelFamily.rawValue`), with the same keys.
+    public var modelFamilies: [String: String] = [:]
+    /// `"openai"` / `"google"`. Qwen keeps using `qwenBaseURL`.
+    public var baseURLs: [String: String] = [:]
+    public var realtimeStreamingEnabled = true
+    public var realtimePolishEnabled = true
+    /// Sends the redacted text before the cursor with a request. Off until the new privacy notice is published.
+    public var contextAwareDictation = false
+    /// Alias matching CONTRACT.md §7 ("参考输入框前文", default false).
+    public var referencePrecedingText: Bool {
+        get { contextAwareDictation }
+        set { contextAwareDictation = newValue }
+    }
+    /// A network lock on top of the offline route. `serviceRoute` is kept and applies again when it is off.
+    public var pureOfflineMode = false
+    public var triggerGesture: ShortcutTriggerGesture = .tapToToggle
+    public var duckMediaOnRecord = false
+    public var dialectOutput: DialectOutput = .mandarin
+    /// Applies to dictation. Only presets with `organizesDictation` are valid.
+    public var dictationPreset: TextPreset?
+    public var textPreset: TextPreset? {
+        get { dictationPreset }
+        set { dictationPreset = newValue?.organizesDictation == true ? newValue : nil }
+    }
+    /// End-to-end encrypted clipboard between the user's devices.
+    public var clipboardRelayEnabled = false
+    public var clipboardRelayImages = false
+    public var snippetsSyncEnabled = false
+    /// Opens the text command bar (Mac). `nil` = the default, Fn + /.
+    public var commandBarShortcut: ShortcutBinding?
+
+    public var models: ModelOverrides {
+        ModelOverrides(models: modelOverrides, families: modelFamilies, baseURLs: baseURLs)
+    }
+
+    /// The model a BYOK slot uses: override, then the existing setting, then the default.
+    public func modelID(_ provider: ProviderID, _ slot: ModelSlot) -> String {
+        if slot == .stream { return models.streamModel(provider) }
+        if let custom = models.model(provider, slot) { return custom }
+        switch (provider, slot) {
+        case (.google, .dictate): return googleModel.modelID
+        case (.google, .polish), (.google, .text): return googlePolishModel.modelID
+        case (.google, .translate): return googleTranslationModel.modelID
+        case (.google, .ask): return googleAskModel.modelID
+        case (.google, .rewrite): return googleRewriteModel.modelID
+        case (.qwen, .dictate): return qwenModel.modelID
+        case (.qwen, .translate): return qwenTranslationModel.modelID
+        case (.qwen, .ask): return qwenAskModel.modelID
+        case (.qwen, .rewrite): return qwenRewriteModel.modelID
+        default: return ModelCatalog.defaultModel(provider, slot)
+        }
+    }
+
+    /// The route requests run with right now.
+    public var activeRoute: ServiceRoute { pureOfflineMode ? .offline : serviceRoute }
+
+    /// A copy to run one session with. Never save it: it replaces the user's route and learning engine
+    /// while the offline lock is on.
+    public func resolvedForSession() -> Self {
+        guard pureOfflineMode else { return self }
+        var copy = self
+        copy.serviceRoute = .offline
+        copy.correction.engine = .local
+        return copy
+    }
 
     public init() {}
 
@@ -143,11 +216,19 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         case provider, googleModel, googleAskModel, mode, targetLanguage, translationTargets, vocabulary, style, autoPaste, useSelectionForAsk
         case correction, learnDictionaryCorrections, shortcuts, shortcutDefaultsRevision, interfaceLanguage, languageHint, writingVariant, microphoneID, interactionSounds, appearance, showInDock, historyRetention
         case serviceRoute, routeChosenByUser, offlineFallback, offlineEngine
+        case modelOverrides, modelFamilies, baseURLs, realtimeStreamingEnabled, realtimePolishEnabled
+        case contextAwareDictation, pureOfflineMode, triggerGesture, duckMediaOnRecord
+        case dialectOutput, dictationPreset, clipboardRelayEnabled, clipboardRelayImages, snippetsSyncEnabled, commandBarShortcut
+    }
+
+    private enum ExtraDecodingKeys: String, CodingKey {
+        case referencePrecedingText, textPreset
     }
 
     public init(from decoder: any Decoder) throws {
         self.init()
         let data = try decoder.container(keyedBy: CodingKeys.self)
+        let extra = try? decoder.container(keyedBy: ExtraDecodingKeys.self)
         provider = try data.decodeIfPresent(ProviderID.self, forKey: .provider) ?? provider
         qwenBaseURL = try data.decodeIfPresent(String.self, forKey: .qwenBaseURL) ?? ""
         qwenModel = (try? data.decodeIfPresent(QwenDictationModel.self, forKey: .qwenModel)) ?? .omni38Flash
@@ -215,6 +296,26 @@ public struct DictationSettings: Codable, Equatable, Sendable {
         routeChosenByUser = (try? data.decodeIfPresent(Bool.self, forKey: .routeChosenByUser)) ?? false
         offlineFallback = (try? data.decodeIfPresent(Bool.self, forKey: .offlineFallback)) ?? true
         offlineEngine = (try? data.decodeIfPresent(OfflineEngine.self, forKey: .offlineEngine)) ?? .apple
+        modelOverrides = (try? data.decodeIfPresent([String: String].self, forKey: .modelOverrides)) ?? [:]
+        modelFamilies = (try? data.decodeIfPresent([String: String].self, forKey: .modelFamilies)) ?? [:]
+        baseURLs = (try? data.decodeIfPresent([String: String].self, forKey: .baseURLs)) ?? [:]
+        realtimeStreamingEnabled = (try? data.decodeIfPresent(Bool.self, forKey: .realtimeStreamingEnabled)) ?? true
+        realtimePolishEnabled = (try? data.decodeIfPresent(Bool.self, forKey: .realtimePolishEnabled)) ?? true
+        contextAwareDictation = (try? data.decodeIfPresent(Bool.self, forKey: .contextAwareDictation))
+            ?? (try? extra?.decodeIfPresent(Bool.self, forKey: .referencePrecedingText))
+            ?? false
+        pureOfflineMode = (try? data.decodeIfPresent(Bool.self, forKey: .pureOfflineMode)) ?? false
+        triggerGesture = (try? data.decodeIfPresent(ShortcutTriggerGesture.self, forKey: .triggerGesture)) ?? .tapToToggle
+        duckMediaOnRecord = (try? data.decodeIfPresent(Bool.self, forKey: .duckMediaOnRecord)) ?? false
+        dialectOutput = (try? data.decodeIfPresent(DialectOutput.self, forKey: .dialectOutput)) ?? .mandarin
+        let preset = (try? data.decodeIfPresent(TextPreset.self, forKey: .dictationPreset))
+            ?? (try? extra?.decodeIfPresent(TextPreset.self, forKey: .textPreset))
+            ?? nil
+        dictationPreset = preset?.organizesDictation == true ? preset : nil
+        clipboardRelayEnabled = (try? data.decodeIfPresent(Bool.self, forKey: .clipboardRelayEnabled)) ?? false
+        clipboardRelayImages = (try? data.decodeIfPresent(Bool.self, forKey: .clipboardRelayImages)) ?? false
+        snippetsSyncEnabled = (try? data.decodeIfPresent(Bool.self, forKey: .snippetsSyncEnabled)) ?? false
+        commandBarShortcut = (try? data.decodeIfPresent(ShortcutBinding.self, forKey: .commandBarShortcut)) ?? nil
     }
 
     private mutating func migratePreviousShortcutDefaults() {

@@ -5,12 +5,18 @@ import OSLog
 public struct OpenAISpeechProvider: SpeechProvider {
     public let id: ProviderID = .openAI
 
-    private static let completionURL = URL(string: "https://api.openai.com/v1/chat/completions")!
-    private static let transcriptionURL = URL(string: "https://api.openai.com/v1/audio/transcriptions")!
+    private static let completionPath = "/v1/chat/completions"
+    private static let transcriptionPath = "/v1/audio/transcriptions"
     private static let logger = Logger(subsystem: "com.jerryxin.voicedraft", category: "openai")
     private let session: URLSession
+    private let gate: NetworkGate
+    /// Addresses for dictionary learning, which has no `ProviderRequest`.
+    private let models: @Sendable () -> ModelOverrides
 
-    public init(session: URLSession? = nil) {
+    public init(session: URLSession? = nil, gate: NetworkGate = .shared,
+                models: @escaping @Sendable () -> ModelOverrides = { ModelOverrides() }) {
+        self.gate = gate
+        self.models = models
         self.session = session ?? URLSession(configuration: .ephemeral)
     }
 
@@ -36,7 +42,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
                 model: model,
                 vocabulary: vocabulary,
                 language: Self.transcriptionLanguage(request.languageHint),
-                key: key
+                key: key, models: request.options.models
             )
         }
         return try await complete(request, model: model, vocabulary: vocabulary, key: key)
@@ -84,7 +90,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
 
         request.trace.record(model)
         let data = try await post(
-            to: Self.completionURL,
+            to: Self.completionPath, models: request.options.models,
             body: JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes]),
             contentType: "application/json",
             key: key
@@ -100,7 +106,9 @@ public struct OpenAISpeechProvider: SpeechProvider {
         }
         let response = try Self.validText(first.message.content ?? "")
         guard !response.contains("<|im_sep|>") else { throw DictationError.invalidResponse }
-        let text = try Self.completionText(response)
+        let text = request.mode == .rewrite
+            ? try VoiceInstruction.apply(response, to: request)
+            : try Self.completionText(response)
         guard !text.contains("<|im_sep|>"), !AudioTaskPrompt.echoesContext(text, context: context) else {
             throw DictationError.invalidResponse
         }
@@ -108,7 +116,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
     }
 
     private func transcribe(
-        _ wav: Data, model: String, vocabulary: [String], language: String?, key: String
+        _ wav: Data, model: String, vocabulary: [String], language: String?, key: String, models: ModelOverrides
     ) async throws -> String {
         let boundary = UUID().uuidString
         var fields = [("model", model)] + vocabulary.map { ("keywords[]", $0) }
@@ -131,7 +139,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
         let data = try await post(
-            to: Self.transcriptionURL,
+            to: Self.transcriptionPath, models: models,
             body: body,
             contentType: "multipart/form-data; boundary=\(boundary)",
             key: key
@@ -142,7 +150,10 @@ public struct OpenAISpeechProvider: SpeechProvider {
         return try Self.validText(output)
     }
 
-    private func post(to url: URL, body: Data, contentType: String, key: String, correctionTimeout: Int? = nil) async throws -> Data {
+    private func post(to path: String, models: ModelOverrides, body: Data, contentType: String, key: String,
+                      correctionTimeout: Int? = nil) async throws -> Data {
+        try gate.check()
+        guard let url = models.endpoint(.openAI, path) else { throw DictationError.invalidRequest }
         let interval: TimeInterval = body.count > 4 * 1_024 * 1_024 ? 180 : TimeInterval(correctionTimeout ?? 45)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: interval)
         request.httpMethod = "POST"
@@ -222,7 +233,7 @@ public struct OpenAISpeechProvider: SpeechProvider {
     }
 
     private static func transcriptionLanguage(_ value: String?) -> String? {
-        guard let primary = DictationPrompt.languageTag(value)?.split(separator: "-").first?.lowercased()
+        guard let primary = DictationPrompt.languageTag(SpokenDialect.find(value).map { $0.tag.hasPrefix("yue") ? "yue" : "zh" } ?? value)?.split(separator: "-").first?.lowercased()
         else { return nil }
         switch primary {
         case "cmn", "yue": return primary
@@ -293,7 +304,7 @@ extension OpenAISpeechProvider: CorrectionProvider {
             ]]
         ]
         if model.hasPrefix("gpt-6") || model.hasPrefix("gpt-5.4") { body["reasoning_effort"] = "none" }
-        let data = try await post(to: Self.completionURL, body: JSONSerialization.data(withJSONObject: body),
+        let data = try await post(to: Self.completionPath, models: models(), body: JSONSerialization.data(withJSONObject: body),
                                   contentType: "application/json", key: apiKey, correctionTimeout: timeoutSeconds)
         guard let first = try? JSONDecoder().decode(CompletionResponse.self, from: data).choices.first,
               first.finishReason == "stop", first.message.refusal == nil, let text = first.message.content else {

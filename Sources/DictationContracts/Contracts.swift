@@ -55,11 +55,14 @@ public struct FocusAnchor: Sendable {
     public let isEditable: Bool
     public let isProtected: Bool
     public let selectedText: String?
+    /// Text before the cursor (raw, on this Mac only). `""` = the field is empty, `nil` = unreadable.
+    public let precedingText: String?
 
     public init(
         id: UUID = UUID(), appName: String, bundleIdentifier: String?,
-        isEditable: Bool, isProtected: Bool = false, selectedText: String? = nil
+        isEditable: Bool, isProtected: Bool = false, selectedText: String? = nil, precedingText: String? = nil
     ) {
+        self.precedingText = precedingText
         self.id = id
         self.appName = appName
         self.bundleIdentifier = bundleIdentifier
@@ -80,6 +83,13 @@ public final class RequestTrace: @unchecked Sendable {
             raw = transcript
         }
     }
+    public enum RewriteCheck: Sendable { case general, unverified, verified, repaired, anchorRejected, shapeRejected }
+    private var check: RewriteCheck?
+    public var rewriteCheck: RewriteCheck? { lock.withLock { check } }
+    private var wordRange: Range<Int>?
+    public var spellingRange: Range<Int>? { lock.withLock { wordRange } }
+    func recordSpellingRange(_ range: Range<Int>) { lock.withLock { wordRange = range } }
+    func recordRewrite(_ result: RewriteCheck) { lock.withLock { check = result; wordRange = nil } }
     public var models: [String] { lock.withLock { steps } }
     public var transcript: String? { lock.withLock { raw } }
 }
@@ -102,7 +112,7 @@ public struct ProviderRequest: Sendable {
                     googleTranslationModel: googleTranslationModel, googleRewriteModel: googleRewriteModel,
                     qwenModel: qwenModel, qwenAskModel: qwenAskModel,
                     qwenTranslationModel: qwenTranslationModel, qwenRewriteModel: qwenRewriteModel,
-                    languageHint: languageHint, qwenEndpoint: qwenEndpoint)
+                    languageHint: languageHint, qwenEndpoint: qwenEndpoint, overrides: options.models)
     }
 
     public func terms(for provider: ProviderID) -> [String] { route(for: provider).terms(vocabulary) }
@@ -116,6 +126,8 @@ public struct ProviderRequest: Sendable {
     public let writingVariant: String?
     /// The history entry this request belongs to (HeyType Cloud links usage to it). BYOK providers ignore it.
     public let entryID: UUID?
+    /// Custom models, context and output choices.
+    public let options: RequestOptions
 
     public init(
         audio: AudioRecording, mode: DictationMode, vocabulary: [String] = [],
@@ -127,8 +139,9 @@ public struct ProviderRequest: Sendable {
         qwenModel: QwenDictationModel = .omni38Flash, qwenAskModel: QwenOmniModel = .omni38Flash,
         qwenTranslationModel: QwenOmniModel = .omni38Flash, qwenRewriteModel: QwenOmniModel = .omni38Flash,
         qwenEndpoint: QwenEndpoint? = nil,
-        entryID: UUID? = nil
+        entryID: UUID? = nil, options: RequestOptions = RequestOptions()
     ) {
+        self.options = options
         self.entryID = entryID
         self.qwenEndpoint = qwenEndpoint
         self.qwenModel = qwenModel
@@ -178,6 +191,14 @@ public extension AudioRecorder {
     func capture(includeSelection: Bool) -> FocusAnchor?
     func deliver(_ text: String, to anchor: FocusAnchor, replaceSelection: Bool) async -> DeliveryResult
     func discard(_ anchor: FocusAnchor)
+}
+
+@MainActor public protocol StreamingTextTargeting: TextTargeting {
+    /// `false` = show the text in the capsule only.
+    func beginStreaming(at anchor: FocusAnchor) -> Bool
+    func updateStreaming(_ text: StreamingTranscript)
+    func finishStreaming(_ final: String) async -> DeliveryResult
+    func abortStreaming(removingText: Bool) async
 }
 
 public protocol SpeechProvider: Sendable {

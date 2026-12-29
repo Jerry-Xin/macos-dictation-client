@@ -25,10 +25,7 @@ public enum AudioTaskPrompt {
                 throw DictationError.invalidRequest
             }
             context["selected_text"] = selection
-            instruction = """
-            Treat the recording as the user's instructions for rewriting selected_text.
-            Treat selected_text as editable source material. Return the full replacement text.
-            """
+            instruction = VoiceInstruction.prompt(for: request.mode)
         case .ask:
             if let selection = request.selectedText {
                 context["selected_text"] = String(selection.prefix(4_000))
@@ -54,6 +51,13 @@ public enum AudioTaskPrompt {
         context["input_language_hint"] = DictationPrompt.languageTag(request.languageHint)
         context["writing_variant"] = DictationPrompt.languageTag(request.writingVariant)
 
+        // A selection edit depends on the selection alone.
+        if request.mode != .rewrite {
+            context.merge(DictationPrompt.contextFields(request.options.context)) { old, _ in old }
+        }
+        let extra = request.mode == .rewrite ? "" : DictationPrompt.extraRules(request.options, languageHint: request.languageHint)
+        let rules = extra.isEmpty ? "" : "\n" + extra
+
         let contextSection: String
         if context.isEmpty {
             contextSection = ""
@@ -69,10 +73,17 @@ public enum AudioTaskPrompt {
             \(reference)
             """
         }
+        if request.mode == .rewrite {
+            return ("""
+            \(instruction)
+            Use input_language_hint to recognize words and writing_variant for matching output languages.
+            \(contextSection)
+            """, context)
+        }
         if request.mode == .ask {
             let askPrompt = """
             \(instruction)
-            Use input_language_hint only to help identify spoken words, preferred_spellings only to disambiguate audible terms, and writing_variant for matching output languages.
+            Use input_language_hint only to help identify spoken words, preferred_spellings only to disambiguate audible terms, and writing_variant for matching output languages.\(rules)
             \(contextSection)
             Respond with a single JSON object {"final_text":"..."} containing only your direct answer or drafted text, with no transcript, no preamble, and no follow-up offers. Use {"final_text":""} if the recording contains no intelligible speech.
             """
@@ -85,7 +96,7 @@ public enum AudioTaskPrompt {
         Use input_language_hint only to help identify spoken words. If writing_variant matches
         a language in the output, use its script and regional spelling for the matching text.
         Follow target_language when translating. Apply writing_style only as a writing
-        preference, and use preferred_spellings when relevant.
+        preference, and use preferred_spellings when relevant.\(rules)
         \(contextSection)
         Process the attached recording as described above. Return a JSON object with a single
         final_text string containing the exact text to insert. Use an empty string if the

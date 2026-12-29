@@ -1,3 +1,4 @@
+import DictationContracts
 import Foundation
 
 // Request and response models of the HeyType application API (backend design doc, section 5).
@@ -122,6 +123,10 @@ public struct MeResponse: Decodable, Sendable {
     public let usage: CloudUsage?
     public let consents: [String: CloudConsentState?]?
     public let device: CloudSessionDevice?
+    /// `"clipboard_only"` for temporary paired devices (`server-wire.md` §4).
+    public let scope: String?
+    public let expiresAt: Int64?
+    public let pairingId: String?
 }
 
 /// `/v1/me` reports consent state either as a version string or as an object with `version`.
@@ -178,6 +183,7 @@ public struct CloudDevice: Decodable, Sendable, Equatable, Identifiable {
     public let removedAt: Int64?
     public let historySync: Bool?
     public let isCurrent: Bool?
+    public let temporary: Bool?
 }
 
 struct DeviceList: Decodable {
@@ -269,9 +275,21 @@ public struct CloudFeatures: Codable, Sendable, Equatable {
     public var stats: Bool
     public var settingsSync: Bool
     public var stream: Bool
+    // Each of these is off unless the server says otherwise; the client then keeps its batch behavior.
+    public var realtimeWs: Bool
+    public var textTasks: Bool
+    public var clipboardRelay: Bool
+    public var snippetsSync: Bool
+    public var pairing: Bool
 
     public init(historySync: Bool = true, dictionarySync: Bool = true, stats: Bool = false,
-                settingsSync: Bool = false, stream: Bool = false) {
+                settingsSync: Bool = false, stream: Bool = false, realtimeWs: Bool = false, textTasks: Bool = false,
+                clipboardRelay: Bool = false, snippetsSync: Bool = false, pairing: Bool = false) {
+        self.realtimeWs = realtimeWs
+        self.textTasks = textTasks
+        self.clipboardRelay = clipboardRelay
+        self.snippetsSync = snippetsSync
+        self.pairing = pairing
         self.historySync = historySync
         self.dictionarySync = dictionarySync
         self.stats = stats
@@ -286,12 +304,20 @@ public struct CloudFeatures: Codable, Sendable, Equatable {
         stats = (try? c.decodeIfPresent(Bool.self, forKey: .stats)) ?? false
         settingsSync = (try? c.decodeIfPresent(Bool.self, forKey: .settingsSync)) ?? false
         stream = (try? c.decodeIfPresent(Bool.self, forKey: .stream)) ?? false
+        realtimeWs = (try? c.decodeIfPresent(Bool.self, forKey: .realtimeWs)) ?? false
+        textTasks = (try? c.decodeIfPresent(Bool.self, forKey: .textTasks)) ?? false
+        clipboardRelay = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardRelay)) ?? false
+        snippetsSync = (try? c.decodeIfPresent(Bool.self, forKey: .snippetsSync)) ?? false
+        pairing = (try? c.decodeIfPresent(Bool.self, forKey: .pairing)) ?? false
     }
 
     public func isEnabled(_ feature: CloudFeature) -> Bool {
         switch feature {
         case .historySync: historySync
         case .dictionarySync: dictionarySync
+        case .clipboardRelay: clipboardRelay
+        case .snippetsSync: snippetsSync
+        case .pairing: pairing
         }
     }
 }
@@ -300,6 +326,9 @@ public struct CloudFeatures: Codable, Sendable, Equatable {
 public enum CloudFeature: String, Codable, Sendable {
     case historySync = "history_sync"
     case dictionarySync = "dictionary_sync"
+    case clipboardRelay = "clipboard_relay"
+    case snippetsSync = "snippets_sync"
+    case pairing
 }
 
 public struct CloudConfig: Decodable, Sendable, Equatable {
@@ -397,9 +426,16 @@ public struct HeyTypeExtension: Encodable, Sendable {
     public var vocabulary: VocabularySource?
     /// `heytype-learn` only: the reply shape the client accepts. When set, nothing else is sent.
     public var learnFormat: String?
+    /// `"text"` for tasks without audio.
+    public var inputModality: String?
+    public var dialectOutput: String?
+    public var textPreset: String?
+    public var rewriteSchema: String?
+    public var context: HeyTypeContext?
 
     private enum Keys: String, CodingKey {
         case entryId, languageHint, writingVariant, targetLanguage, style, whisper, vocabulary, learnFormat
+        case inputModality, dialectOutput, textPreset, rewriteSchema, context
     }
 
     // Explicit nulls keep the request shape identical to the backend documentation.
@@ -416,6 +452,33 @@ public struct HeyTypeExtension: Encodable, Sendable {
         try c.encode(style ?? "", forKey: .style)
         try c.encode(whisper, forKey: .whisper)
         try c.encodeIfPresent(vocabulary, forKey: .vocabulary)
+        try c.encodeIfPresent(inputModality, forKey: .inputModality)
+        try c.encodeIfPresent(dialectOutput, forKey: .dialectOutput)
+        try c.encodeIfPresent(textPreset, forKey: .textPreset)
+        try c.encodeIfPresent(rewriteSchema, forKey: .rewriteSchema)
+        try c.encodeIfPresent(context, forKey: .context)
+    }
+
+    /// Adds the options shared by audio, realtime and text requests. Defaults are left out.
+    mutating func apply(_ options: RequestOptions, mode: DictationMode) {
+        context = HeyTypeContext(options.context)
+        dialectOutput = options.dialectOutput == .mandarin ? nil : options.dialectOutput.rawValue
+        whisper = options.whisper
+        if mode == .dictate || mode == .rewrite { textPreset = options.textPreset?.rawValue }
+    }
+}
+
+public struct HeyTypeContext: Codable, Equatable, Sendable {
+    public var appCategory: String?
+    public var precedingText: String?
+    public var recentSessionUtterance: String?
+
+    /// `DictationContext` is already redacted and within the length limits.
+    public init?(_ context: DictationContext) {
+        guard !context.isEmpty else { return nil }
+        appCategory = context.appCategory?.rawValue
+        precedingText = context.precedingText
+        recentSessionUtterance = context.recentUtterance
     }
 }
 
@@ -475,6 +538,15 @@ public struct HeyTypeResult: Decodable, Sendable {
     public let vocabulary: HeyTypeVocabularyReport?
     public let words: Int?
     public let quota: CloudUsage?
+    /// `rewrite_schema: instruction_v1` only: `"spelling"` or `"edit"`.
+    public let rewriteKind: String?
+    /// Position of the corrected word, in Unicode scalars of the final text.
+    public let spellingRange: ScalarRange?
+
+    public struct ScalarRange: Decodable, Sendable, Equatable {
+        public let start: Int
+        public let length: Int
+    }
 }
 
 public struct HeyTypeCall: Decodable, Sendable {
@@ -660,4 +732,66 @@ public struct HistoryOperation: Encodable, Sendable {
 public struct HistoryPushResult: Decodable, Sendable {
     public let status: String
     public let id: String?
+}
+
+/// Snippet record as exchanged with `/v1/sync/snippets` (`server-wire.md` §1).
+public struct RemoteSnippetEntry: Codable, Sendable, Equatable {
+    public var id: String
+    public var triggerCode: String
+    public var content: String
+    public var sortOrder: Int
+    public var deviceId: String?
+    public var createdAt: Int64
+    public var updatedAt: Int64
+    public var deletedAt: Int64?
+    public var deleted: Bool?
+    public var seq: Int64?
+
+    public init(id: String, triggerCode: String, content: String, sortOrder: Int, deviceId: String? = nil,
+                createdAt: Int64, updatedAt: Int64, deletedAt: Int64? = nil, deleted: Bool? = nil, seq: Int64? = nil) {
+        self.id = id
+        self.triggerCode = triggerCode
+        self.content = content
+        self.sortOrder = sortOrder
+        self.deviceId = deviceId
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+        self.deleted = deleted
+        self.seq = seq
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, triggerCode, content, sortOrder, deviceId, createdAt, updatedAt, deletedAt, deleted, seq
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(triggerCode, forKey: .triggerCode)
+        try c.encode(content, forKey: .content)
+        try c.encode(sortOrder, forKey: .sortOrder)
+        try c.encodeIfPresent(deviceId, forKey: .deviceId)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
+}
+
+public struct SnippetOperation: Encodable, Sendable, Equatable {
+    public var op: String
+    public var entry: RemoteSnippetEntry?
+    public var id: String?
+    public var at: Int64?
+
+    public static func upsert(_ entry: RemoteSnippetEntry) -> Self { Self(op: "upsert", entry: entry) }
+    public static func delete(_ id: UUID, at: Date) -> Self {
+        Self(op: "delete", id: id.uuidString.lowercased(), at: at.cloudMillis)
+    }
+}
+
+public struct SnippetPushResult: Decodable, Sendable, Equatable {
+    public let id: String
+    public let status: String
+    public let entry: RemoteSnippetEntry?
+    public let error: String?
 }

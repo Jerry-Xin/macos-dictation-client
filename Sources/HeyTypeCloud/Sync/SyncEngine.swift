@@ -10,6 +10,7 @@ public struct SyncStatus: Sendable, Equatable {
     public var disabledByServer: Set<String> = []
     public var dictionary: DictionarySyncReport?
     public var history: HistorySyncReport?
+    public var snippets: SnippetsSyncReport?
     public var lastError: String?
     public var lastRun: Date?
 
@@ -20,17 +21,19 @@ public struct SyncStatus: Sendable, Equatable {
     }
 }
 
-/// Schedules dictionary and history sync: launch, foreground, debounced after changes, timer.
+/// Schedules dictionary, history and snippets sync: launch, foreground, debounced after changes, timer.
 /// Feature switches come from `/v1/config` and from `403 forbidden` responses; local data is never
 /// deleted when a feature is switched off, and sync resumes when it comes back.
 public actor SyncEngine {
     public typealias Settings = @Sendable () -> (dictionary: Bool, history: Bool)
+    public typealias FullSettings = @Sendable () -> (dictionary: Bool, history: Bool, snippets: Bool)
 
     private let client: CloudClient
     private let dictionary: DictionarySync?
     private let history: HistorySync?
+    private let snippets: SnippetsSync?
     /// Whether the user enabled each kind on this device/account.
-    private let wanted: Settings
+    private let wanted: FullSettings
     private var pending: Task<Void, Never>?
     private var running = false
     private var again = false
@@ -41,6 +44,24 @@ public actor SyncEngine {
         self.client = client
         self.dictionary = dictionary
         self.history = history
+        self.snippets = nil
+        self.wanted = {
+            let w = wanted()
+            return (w.dictionary, w.history, false)
+        }
+    }
+
+    public init(
+        client: CloudClient,
+        dictionary: DictionarySync?,
+        history: HistorySync?,
+        snippets: SnippetsSync?,
+        wanted: @escaping FullSettings
+    ) {
+        self.client = client
+        self.dictionary = dictionary
+        self.history = history
+        self.snippets = snippets
         self.wanted = wanted
     }
 
@@ -80,16 +101,18 @@ public actor SyncEngine {
     }
 
     private func runOnce(_ trigger: SyncTrigger) async {
-        guard await client.account.isSignedIn else { return }
+        guard !client.transport.gate.isBlocked, await client.account.isSignedIn else { return }
         var next = status
         next.lastError = nil
         next.dictionary = nil
         next.history = nil
+        next.snippets = nil
         do {
             let config = try await client.config()
             next.features = config.features
             // A switch turned back on by the administrator clears the server-reported block.
-            for feature in [CloudFeature.dictionarySync, .historySync] where config.features.isEnabled(feature) {
+            for feature in [CloudFeature.dictionarySync, .historySync, .snippetsSync, .clipboardRelay, .pairing]
+                where config.features.isEnabled(feature) {
                 next.disabledByServer.remove(feature.rawValue)
             }
             if let me = try? await client.me() { await client.account.apply(me) }
@@ -105,6 +128,9 @@ public actor SyncEngine {
         let historyOn = await client.account.account?.historySync == true
         if want.history, historyOn, let history, next.available(.historySync) {
             do { next.history = try await history.run() } catch { record(error, .historySync, &next) }
+        }
+        if want.snippets, let snippets, next.available(.snippetsSync) {
+            do { next.snippets = try await snippets.run() } catch { record(error, .snippetsSync, &next) }
         }
         next.lastRun = Date()
         publish(next)

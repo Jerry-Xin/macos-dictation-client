@@ -1,3 +1,4 @@
+import DictationContracts
 import Foundation
 
 /// Where the HeyType application API address came from.
@@ -69,7 +70,9 @@ public enum CloudServerProbeError: Error, Equatable, Sendable {
 
 /// Checks that an address answers `GET /healthz` with HTTP 200 before the app switches to it.
 public enum CloudServerProbe {
-    public static func check(_ base: URL, session: URLSession = .shared, timeout: TimeInterval = 8) async throws {
+    public static func check(_ base: URL, session: URLSession = .shared, timeout: TimeInterval = 8,
+                             gate: NetworkGate = .shared) async throws {
+        try gate.check()
         var request = URLRequest(url: base.appendingPathComponent("healthz"), timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let response: URLResponse
