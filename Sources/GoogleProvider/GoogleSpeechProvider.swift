@@ -175,7 +175,7 @@ public struct GoogleSpeechProvider: SpeechProvider {
     ) async throws -> String {
         var transcriptionConfig: [String: Any] = [
             "mode": smart ? "smart" : "verbatim",
-            "custom_vocabulary": vocabulary
+            "custom_vocabulary": Array(vocabulary.suffix(DictionaryVocabulary.transcribeLimit))
         ]
         if let languageHint {
             transcriptionConfig["language_codes"] = [languageHint]

@@ -549,6 +549,55 @@ final class ExperienceUpgradeSessionTests: XCTestCase {
         XCTAssertEqual(try clipKeyStore.loadKey(), masterKey)
     }
 
+    func testTextTaskAndRealtimeSecondStepForwardFiveThousandVocabularyTerms() async throws {
+        let terms = (1...5_001).map { "专有名词\($0)" }
+        for provider in [ProviderID.qwen, .google, .openAI] {
+            var settings = DictationSettings()
+            settings.serviceRoute = .byok
+            settings.provider = provider
+            settings.qwenBaseURL = "https://llm-demo.cn-beijing.maas.aliyuncs.com"
+            settings.vocabulary = terms
+
+            let task = try TextTaskRequest(mode: .translate, text: "请翻译这段文字", settings: settings, targetLanguage: "English")
+            let prompt = try TextTaskPrompt.make(task)
+            let userObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(prompt.user.utf8)) as? [String: Any])
+            let spellings = try XCTUnwrap(userObj["preferred_spellings"] as? [String])
+            if provider == .openAI {
+                XCTAssertGreaterThan(spellings.count, 3_000)
+                XCTAssertLessThanOrEqual(spellings.count, 5_000)
+                XCTAssertEqual(spellings.last, "专有名词5001")
+            } else {
+                XCTAssertEqual(spellings.count, 5_000)
+                XCTAssertEqual(spellings.first, "专有名词2")
+                XCTAssertEqual(spellings.last, "专有名词5001")
+            }
+
+            let captured = LockedBox<TextPrompt?>(nil)
+            let client = CapturingTextCompletionClient { p in
+                captured.withValue { $0 = p }
+                return #"{"final_text":"整理后结果"}"#
+            }
+            let audio = AudioRecording(wav: Data([1, 2, 3, 4]), duration: 1.0, hasSpeech: true)
+            let req = ProviderRequest(audio: audio, mode: .dictate, vocabulary: terms, qwenEndpoint: settings.qwenEndpoint)
+            let step = try XCTUnwrap(TextTaskRunner(client: client).secondStep(
+                for: RealtimeRequest(req, polish: true), provider: provider, credential: "test-key"
+            ))
+            let polished = try await step.run("初稿文本") { _ in }
+            XCTAssertEqual(polished, "整理后结果")
+            let polishUser = try XCTUnwrap(captured.value?.user)
+            let polishObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(polishUser.utf8)) as? [String: Any])
+            let polishSpellings = try XCTUnwrap(polishObj["preferred_spellings"] as? [String])
+            if provider == .openAI {
+                XCTAssertGreaterThan(polishSpellings.count, 3_000)
+                XCTAssertEqual(polishSpellings.last, "专有名词5001")
+            } else {
+                XCTAssertEqual(polishSpellings.count, 5_000)
+                XCTAssertEqual(polishSpellings.first, "专有名词2")
+                XCTAssertEqual(polishSpellings.last, "专有名词5001")
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     @MainActor private func waitCondition(
@@ -731,6 +780,15 @@ private actor FakeRealtimeSession: RealtimeSpeechSession {
 
     func cancel() async {
         continuation.finish()
+    }
+}
+
+private struct CapturingTextCompletionClient: TextCompletionClient {
+    let handler: @Sendable (TextPrompt) async throws -> String
+    func complete(_ prompt: TextPrompt, credential: String, onDelta: (@Sendable (String) -> Void)?) async throws -> String {
+        _ = credential
+        _ = onDelta
+        return try await handler(prompt)
     }
 }
 

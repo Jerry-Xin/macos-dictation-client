@@ -150,10 +150,11 @@ final class DictionaryCapacityTests: XCTestCase {
         for choice in GoogleDictationModel.allCases {
             let route = SpeechRoute(provider: .google, mode: .dictate, googleModel: choice)
             let verbatim = SpeechRoute(provider: .google, mode: .verbatim, googleModel: choice)
-            XCTAssertEqual(route.terms(snapshot), lastThousand)
+            XCTAssertEqual(route.terms(snapshot), choice == .transcribe ? lastThousand : snapshot)
             XCTAssertEqual(verbatim.terms(snapshot), lastThousand)
         }
-        XCTAssertEqual(SpeechRoute(provider: .qwen, mode: .dictate, googleModel: .hydrogen4).terms(snapshot), lastTwoThousand)
+        XCTAssertEqual(SpeechRoute(provider: .qwen, mode: .dictate, googleModel: .hydrogen4).terms(snapshot), snapshot)
+        XCTAssertEqual(SpeechRoute(provider: .qwen, mode: .verbatim, googleModel: .hydrogen4).terms(snapshot), lastTwoThousand)
         XCTAssertEqual(SpeechRoute(provider: .openAI, mode: .dictate, googleModel: .hydrogen4).terms(snapshot), snapshot)
         XCTAssertEqual(settings.vocabulary, snapshot)
     }
@@ -161,19 +162,19 @@ final class DictionaryCapacityTests: XCTestCase {
     func testProviderFollowingEffectiveLimitsAndOverLimitNotices() {
         var settings = DictationSettings()
 
-        // HeyType Cloud falls back to 1,000 when /v1/config has not been fetched, and uses server limit when present.
+        // HeyType Cloud defaults to 5,000 when /v1/config has not been fetched, and uses server limit when present.
         settings.serviceRoute = .cloud
         settings.provider = .openAI
-        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 1_000)
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 5_000)
         XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 2_000), 2_000)
         XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 5_000), 5_000)
 
-        // Own API Key follows active provider: Google 1,000, Qwen 2,000, OpenAI 5,000.
+        // Own API Key supports unified 5,000 dictionary terms across Google, Qwen, and OpenAI.
         settings.serviceRoute = .byok
         settings.provider = .google
-        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 2_000), 1_000)
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: 2_000), 5_000)
         settings.provider = .qwen
-        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 2_000)
+        XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 5_000)
         settings.provider = .openAI
         XCTAssertEqual(DictionaryCapacity.effectiveLimit(for: settings, cloudLimit: nil), 5_000)
 
@@ -237,13 +238,13 @@ final class DictionaryCapacityTests: XCTestCase {
         settings.provider = .google
         let googleInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
         XCTAssertEqual(googleInfo.serviceHeader(.chinese), "当前服务：自定义 Key · Google")
-        XCTAssertFalse(googleInfo.explanation(.chinese).contains("5,000"))
+        XCTAssertTrue(googleInfo.explanation(.chinese).contains("5,000"))
         XCTAssertTrue(googleInfo.explanation(.chinese).contains("1,000"))
 
         settings.provider = .qwen
         let qwenInfo = DictionaryCapacity.current(count: 34, totalCount: 34, settings: settings)
         XCTAssertEqual(qwenInfo.serviceHeader(.chinese), "当前服务：自定义 Key · Qwen")
-        XCTAssertFalse(qwenInfo.explanation(.chinese).contains("5,000"))
+        XCTAssertTrue(qwenInfo.explanation(.chinese).contains("5,000"))
         XCTAssertTrue(qwenInfo.explanation(.chinese).contains("2,000"))
 
         settings.provider = .openAI

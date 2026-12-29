@@ -184,8 +184,12 @@ public struct SpeechRoute: Sendable {
         let hotwords = provider == .qwen && mode == .verbatim
         if provider == .openAI && mode == .verbatim {
             limit = languageHint == nil ? 998 : 997
+        } else if hotwords {
+            limit = DictionaryVocabulary.qwenHotwordLimit
+        } else if usesGoogleTranscribe {
+            limit = DictionaryVocabulary.transcribeLimit
         } else {
-            limit = DictionaryVocabulary.providerLimit(provider)
+            limit = DictionaryVocabulary.capacity
         }
         // Cap the escaped JSON reference in bytes, reserving room for instructions, audio and result.
         // One UTF-8 byte per token is a conservative bound, not a token estimator.

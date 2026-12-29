@@ -131,7 +131,7 @@ import SwiftUI
 
     @ViewBuilder private var shortcuts: some View {
         if FeishuConflictDetector.usesPlainFn(model.settings.shortcuts) {
-            feishuConflictBanner
+            fnCompatibilityBanner
         }
 
         HTSettingsGroup(l.text("触发手势", "Trigger Gesture")) {
@@ -220,22 +220,18 @@ import SwiftUI
         }
     }
 
-    private var feishuConflictBanner: some View {
-        let detected = FeishuConflictDetector.isFeishuInstalledOrRunning()
-        return VStack(alignment: .leading, spacing: 10) {
+    private var fnCompatibilityBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: detected ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                    .foregroundStyle(detected ? .orange : HTTheme.accent)
-                Text(detected
-                     ? l.text("检测到本机安装了飞书 / Lark（飞书 143+ 默认占用「按住 fn 说话」）",
-                              "Feishu / Lark detected (Feishu 143+ binds “Hold Fn to Talk” by default)")
-                     : l.text("快捷键兼容提示：如同时使用飞书 143+，可一键改为右 Option 或右 Command",
-                              "Compatibility tip: If you use Feishu 143+, you can rebind Fn to Right Option or Right Command"))
+                Image(systemName: "info.circle.fill")
+                    .foregroundStyle(HTTheme.accent)
+                Text(l.text("快捷键兼容提示：单键 Fn 可能与其他应用的语音或输入法快捷键同时触发",
+                            "Shortcut tip: Solo Fn may also trigger dictation or IME shortcuts in other apps"))
                     .font(.system(size: 13, weight: .semibold))
             }
             Text(l.text(
-                "避免与飞书内置语音快捷键同时触发，建议将 HeyType 的单键 Fn 一键切换为「右 Option」或「右 Command」（同样支持短按锁定与长按松手即停），也可在飞书设置中关闭「按住 fn 说话」。",
-                "To avoid triggering both apps at once, switch HeyType's solo Fn trigger to Right Option or Right Command (both support Tap and Hold-to-Talk), or disable Hold Fn in Feishu settings."
+                "若同时使用系统听写/输入法切换、飞书、微信输入法、豆包、Typeless 等同样监听 Fn 键的功能，可将单键 Fn 一键改为「右 Option」或「右 Command」（同样支持短按锁定与长按松手即停），或在对应应用中关闭 Fn 快捷键。",
+                "If macOS Dictation/Input Source switching, Feishu, WeType, Doubao, Typeless, or another tool also listens to Fn, you can switch HeyType's solo Fn trigger to Right Option or Right Command (both support Tap and Hold-to-Talk), or disable Fn in the other app."
             ))
             .font(.callout)
             .foregroundStyle(HTTheme.muted)
@@ -252,7 +248,7 @@ import SwiftUI
             }
         }
         .padding(12)
-        .background((detected ? Color.orange.opacity(0.11) : HTTheme.mint), in: RoundedRectangle(cornerRadius: 11))
+        .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 11))
     }
 
     private func rebindPlainFn(to replacement: ShortcutBinding) {

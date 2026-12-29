@@ -602,31 +602,14 @@ import SwiftUI
     @ViewBuilder private var byokHotwordCapabilityNote: some View {
         switch provider {
         case .google:
-            let dictateID = model.settings.modelID(.google, .dictate)
-            if ModelCatalog.isTranscriptionModel(dictateID) {
-                note(l.text("当前专用转写模型与逐字转写最多参考最近添加的 1,000 个词条。",
-                            "Dedicated transcription models use up to 1,000 of the most recently added terms."))
-            } else {
-                note(l.text("逐字转写最多参考最近添加的 1,000 个词条；通用多模态听写最多参考 5,000 个词条。",
-                            "Verbatim uses up to 1,000 recent terms; multimodal dictation uses up to 5,000 terms."))
-            }
+            note(l.text("多模态听写、二段润色与静默文字指令最多参考 5,000 个词条；第一段流式/专用转写模型与逐字转写最多注入最近 1,000 个热词。",
+                        "Multimodal dictation, Stage-2 polish, and silent text commands use up to 5,000 terms; Stage-1 streaming/dedicated transcription and Verbatim inject up to 1,000 recent hotwords."))
         case .qwen:
-            let dictateID = model.settings.modelID(.qwen, .dictate)
-            if ModelCatalog.isTranscriptionModel(dictateID) {
-                note(l.text("ASR 转写阶段最多注入最近 2,000 个有效热词，随后使用润色模型整理。",
-                            "ASR stage injects up to 2,000 recent eligible hotwords before polishing."))
-            } else {
-                note(l.text("逐字转写最多使用最近 2,000 个有效热词。",
-                            "Verbatim uses up to 2,000 recent eligible terms."))
-            }
+            note(l.text("多模态听写、二段润色与静默文字指令最多参考 5,000 个词条；第一段流式/专用 ASR 与逐字转写最多注入最近 2,000 个有效热词。",
+                        "Multimodal dictation, Stage-2 polish, and silent text commands use up to 5,000 terms; Stage-1 streaming/dedicated ASR and Verbatim inject up to 2,000 recent eligible hotwords."))
         case .openAI:
-            if model.settings.vocabulary.count > 997 {
-                note(l.text("OpenAI 逐字转写模型最多参考最近 998 条词条（指定语言时为 997 条）。",
-                            "OpenAI transcription models use up to 998 recent terms (997 with a language hint)."))
-            } else {
-                note(l.text("支持从预设列表切换模型或输入自定义模型 ID（流式专用模型与整段请求模型自动隔离校验）。",
-                            "Switch between preset models or enter a custom model ID (streaming and batch IDs are validated separately)."))
-            }
+            note(l.text("多模态听写、二段润色与静默文字指令最多参考 5,000 个词条；第一段流式转写与逐字转写最多注入最近 998 个热词（指定语言时为 997 个）。",
+                        "Multimodal dictation, Stage-2 polish, and silent text commands use up to 5,000 terms; Stage-1 streaming transcription and Verbatim inject up to 998 recent hotwords (997 with a language hint)."))
         }
     }
 

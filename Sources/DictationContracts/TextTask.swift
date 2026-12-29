@@ -143,7 +143,8 @@ public struct TextTaskRequest: Sendable {
     public let writingVariant: String?
     public let vocabulary: [String]
     public let options: RequestOptions
-    /// The BYOK model. HeyType Cloud chooses its own.
+    /// The BYOK provider & model. HeyType Cloud chooses its own.
+    public let provider: ProviderID
     public let modelID: String
     public let qwenEndpoint: QwenEndpoint?
     public let entryID: UUID?
@@ -176,6 +177,7 @@ public struct TextTaskRequest: Sendable {
         var options = settings.requestOptions(context: context)
         options.textPreset = self.preset
         self.options = options
+        provider = settings.provider
         modelID = settings.modelID(settings.provider, .text)
         qwenEndpoint = settings.qwenEndpoint
         self.entryID = entryID
@@ -377,8 +379,9 @@ public enum TextTaskPrompt {
             instruction = translateInstruction
         case .dictate, .verbatim: throw DictationError.unsupportedMode
         }
-        return try prompt(model: task.modelID, instruction: instruction, fields: fields, style: task.mode == .ask ? nil : task.style,
-                          variant: task.writingVariant, terms: task.vocabulary, options: task.options, endpoint: task.qwenEndpoint)
+        return try prompt(model: task.modelID, provider: task.provider, instruction: instruction, fields: fields,
+                          style: task.mode == .ask ? nil : task.style, variant: task.writingVariant,
+                          terms: task.vocabulary, options: task.options, endpoint: task.qwenEndpoint)
     }
 
     private static let askInstruction = """
@@ -392,8 +395,31 @@ public enum TextTaskPrompt {
     Preserve names, identifiers, numbers, dates and negation. final_text is the translation only.
     """
 
+    private static func selectTerms(_ source: [String], provider: ProviderID?, model: String) -> [String] {
+        let isOpenAI = provider == .openAI || model.lowercased().hasPrefix("gpt-")
+        let budget = isOpenAI ? 80_000 : 800_000
+        var seen = Set<String>()
+        var chosen: [String] = []
+        var bytes = 0
+        for raw in source.reversed() {
+            guard let term = DictionaryVocabulary.term(raw) else { continue }
+            guard seen.insert(DictionaryVocabulary.matchKey(term)).inserted else { continue }
+            if chosen.count == DictionaryVocabulary.capacity { break }
+            bytes += term.utf8.reduce(3) { n, byte in
+                switch byte {
+                case 34, 92, 47: n + 2
+                case 60, 62: n + 6
+                default: n + 1
+                }
+            }
+            if bytes > budget { break }
+            chosen.append(term)
+        }
+        return Array(chosen.reversed())
+    }
+
     static func afterTranscription(_ transcript: String, request: ProviderRequest, model: String, provider: ProviderID) throws -> TextPrompt {
-        let terms = Array(request.vocabulary.suffix(DictionaryVocabulary.transcribeLimit))
+        let terms = selectTerms(request.vocabulary, provider: provider, model: model)
         switch request.mode {
         case .dictate:
             let input = try DictationPrompt.qwenPolishInput(transcript: transcript, terms: terms, style: request.style,
@@ -405,12 +431,12 @@ public enum TextTaskPrompt {
         case .ask:
             var fields: [String: Any] = ["question": transcript]
             if let selection = request.selectedText, !selection.isEmpty { fields["selected_text"] = String(selection.prefix(4_000)) }
-            return try prompt(model: model, instruction: askInstruction, fields: fields, style: nil, variant: request.writingVariant,
-                              terms: terms, options: request.options, endpoint: request.qwenEndpoint)
+            return try prompt(model: model, provider: provider, instruction: askInstruction, fields: fields, style: nil,
+                              variant: request.writingVariant, terms: terms, options: request.options, endpoint: request.qwenEndpoint)
         case .translate:
             let language = request.targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !language.isEmpty else { throw DictationError.invalidRequest }
-            return try prompt(model: model, instruction: translateInstruction,
+            return try prompt(model: model, provider: provider, instruction: translateInstruction,
                               fields: ["source_text": transcript, "target_language": String(language.prefix(64))],
                               style: request.style, variant: request.writingVariant, terms: terms, options: request.options,
                               endpoint: request.qwenEndpoint)
@@ -418,14 +444,15 @@ public enum TextTaskPrompt {
         }
     }
 
-    private static func prompt(model: String, instruction: String, fields: [String: Any], style: String?, variant: String?,
-                               terms: [String], options: RequestOptions, endpoint: QwenEndpoint?) throws -> TextPrompt {
+    private static func prompt(model: String, provider: ProviderID?, instruction: String, fields: [String: Any],
+                               style: String?, variant: String?, terms: [String], options: RequestOptions,
+                               endpoint: QwenEndpoint?) throws -> TextPrompt {
         var fields = fields
         if let style = style?.trimmingCharacters(in: .whitespacesAndNewlines), !style.isEmpty {
             fields["writing_style"] = String(style.prefix(300))
         }
         if let variant = DictationPrompt.languageTag(variant) { fields["writing_variant"] = variant }
-        let words = Array(terms.suffix(DictionaryVocabulary.transcribeLimit)).compactMap(DictionaryVocabulary.term)
+        let words = selectTerms(terms, provider: provider, model: model)
         if !words.isEmpty { fields["preferred_spellings"] = words }
         fields.merge(DictationPrompt.contextFields(options.context)) { old, _ in old }
         let system = [instruction, "Apply writing_style to presentation only and writing_variant to the matching language.",

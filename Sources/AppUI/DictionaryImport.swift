@@ -96,10 +96,20 @@ struct DictionaryCapacity {
                 "词条上限：本机词典最多保存 \(limitText) 个词条（离线语音识别每次优先向系统识别器注入最近 \(injected) 条并对全部启用词条执行专名大小写纠偏；当前 \(activeText) 条\(disabledNote)）。",
                 "Term limit: up to \(limitText) terms stored locally (Apple on-device speech prioritizes the newest \(injected) terms for acoustic hints and normalizes casing across all active terms; \(activeText) active\(disabledNote))."
             )
+        } else if serviceRoute == .byok && provider == .google {
+            limitLine = l.text(
+                "词条上限：Google 最多支持 \(limitText) 个词条（逐字转写与第一段流式 ASR 受接口限制最多注入最近 1,000 条；手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
+                "Term limit: Google supports up to \(limitText) terms (up to the newest 1,000 in Verbatim and Stage-1 streaming ASR; shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."
+            )
+        } else if serviceRoute == .byok && provider == .qwen {
+            limitLine = l.text(
+                "词条上限：Qwen 最多支持 \(limitText) 个词条（逐字转写与第一段流式 ASR 受接口限制最多注入最近 2,000 条有效热词；手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
+                "Term limit: Qwen supports up to \(limitText) terms (up to the newest 2,000 eligible hotwords in Verbatim and Stage-1 streaming ASR; shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."
+            )
         } else if serviceRoute == .byok && provider == .openAI {
             limitLine = l.text(
-                "词条上限：OpenAI 最多支持 \(limitText) 个词条（逐字转写模式受接口限制最多参考最近 998 条；手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
-                "Term limit: OpenAI supports up to \(limitText) terms (up to the newest 998 in Verbatim mode; shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."
+                "词条上限：OpenAI 最多支持 \(limitText) 个词条（逐字转写与第一段流式转写受接口限制最多参考最近 998 条；手动添加、导入与自动学习共用，当前 \(activeText) 条\(disabledNote)）。",
+                "Term limit: OpenAI supports up to \(limitText) terms (up to the newest 998 in Verbatim and Stage-1 streaming transcription; shared across manual, imported, and auto-learned, \(activeText) active\(disabledNote))."
             )
         } else {
             limitLine = l.text(

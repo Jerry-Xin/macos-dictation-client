@@ -344,34 +344,6 @@ struct HomeAction {
                     }
                     .buttonStyle(.plain)
                 }
-                if FeishuConflictDetector.isFeishuInstalledOrRunning()
-                    && FeishuConflictDetector.usesPlainFn(model.settings.shortcuts) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(l.text("检测到飞书（143+ 默认占用「按住 fn 说话」），建议一键避让：",
-                                    "Feishu detected (uses Hold Fn by default). Quick rebind:"))
-                            .font(.callout)
-                        Spacer()
-                        Button(l.text("改为右 Option", "Use Right Option")) {
-                            var next = model.settings.shortcuts
-                            for mode in DictationMode.allCases {
-                                guard var list = next[mode] else { continue }
-                                for i in list.indices where list[i].matches(FunctionShortcutGesture.fnOnly) {
-                                    list[i] = FunctionShortcutGesture.rightOption
-                                }
-                                next[mode] = list
-                            }
-                            model.settings.shortcuts = next
-                        }
-                        .buttonStyle(HTButtonStyle(primary: true))
-                        Button(l.text("更多…", "More…")) {
-                            model.settingsPage = .shortcuts
-                        }
-                    }
-                    .padding(12)
-                    .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
-                }
                 VStack(spacing: 0) {
                     ForEach(HomeAction.rows(in: l), id: \.mode) { row in
                         if row.mode != .dictate { Divider().padding(.leading, 67) }

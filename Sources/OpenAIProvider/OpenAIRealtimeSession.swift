@@ -83,8 +83,9 @@ struct OpenAIRealtimeCodec: RealtimeCodec {
         models = [model]
         let code = SpokenDialect.upstreamHint(request.languageHint)?.split(separator: "-").first?.lowercased()
         hint = ["cmn", "zho"].contains(code) ? "zh" : code
+        let keywordLimit = hint == nil ? 998 : 997
         terms = Array(request.vocabulary.compactMap(DictionaryVocabulary.term)
-            .filter { !$0.contains(where: { "<>".contains($0) }) }.suffix(998))
+            .filter { !$0.contains(where: { "<>".contains($0) }) }.suffix(keywordLimit))
     }
 
     private var transcribes: Bool { family == .openAITranscription }

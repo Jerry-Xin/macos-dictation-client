@@ -90,7 +90,7 @@ public struct QwenSpeechProvider: SpeechProvider, CorrectionProvider {
         let messages: [[String: Any]] = [["role": "user", "content": content]]
         var parameters: [String: Any] = ["format": "wav", "sample_rate": String(SpeechAudio.sampleRate), "keep_dialect": true]
         if let language = asrLanguage(hint) { parameters["language_hints"] = [language] }
-        let eligible = terms.filter(SpeechRoute.isValidQwenHotword)
+        let eligible = Array(terms.filter(SpeechRoute.isValidQwenHotword).suffix(DictionaryVocabulary.qwenHotwordLimit))
         if !eligible.isEmpty { parameters["vocabulary"] = Dictionary(uniqueKeysWithValues: eligible.map { ($0, 4) }) }
         return ["model": model, "input": ["messages": messages], "parameters": parameters]
     }

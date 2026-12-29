@@ -269,7 +269,7 @@ final class ProviderTests: XCTestCase {
                     XCTAssertEqual(parts.last?["data"], "UklGRg==")
                     let input = try XCTUnwrap(parts.first?["text"])
                     let context = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any])
-                    XCTAssertEqual(context["preferred_spellings"] as? [String], Array(words.suffix(1000)))
+                    XCTAssertEqual(context["preferred_spellings"] as? [String], words)
                     XCTAssertEqual(context["target_language"] as? String, translating ? "Japanese" : nil)
                     XCTAssertEqual(context["writing_style"] as? String, translating ? "formal" : nil)
                     XCTAssertEqual(context["selected_text"] as? String, translating ? nil : "private selection")
@@ -1000,7 +1000,7 @@ extension ProviderTests {
                         return (200, Self.interactionText("测试"))
                     }
                     let fields = try Self.reference(in: XCTUnwrap(parts.first?["text"]))
-                    XCTAssertTrue(fields["preferred_spellings"] as? [String] == Array(words.suffix(1000)))
+                    XCTAssertTrue(fields["preferred_spellings"] as? [String] == words)
                     return (200, try Self.flashResponse(expected))
                 }
                 if mode == .verbatim {
@@ -1277,8 +1277,11 @@ extension ProviderTests {
             XCTAssertEqual(req.trace.models, ["qwen3.5-omni-plus"])
         }
 
-        // 2. Two-stage qwen-audio-3.1-asr-flash + qwen3.8-flash smart dictation
+        // 2. Two-stage qwen-audio-3.1-asr-flash + qwen3.8-flash smart dictation:
+        //    Stage 1 ASR slices newest 2,000 valid hotwords; Stage 2 LLM receives all up to 5,000 terms (including >15-char terms).
         let longTerm = String(repeating: "长", count: 16)
+        let extraTerms = (1...2_500).map { "热词\($0)" }
+        let fullTerms = extraTerms + ["姜明", longTerm]
         nonisolated(unsafe) var step = 0
         let polishSession = makeSession { wire in
             step += 1
@@ -1287,7 +1290,11 @@ extension ProviderTests {
                 XCTAssertEqual(wire.url?.path, "/api/v1/services/aigc/multimodal-generation/generation")
                 XCTAssertEqual(body["model"] as? String, "qwen-audio-3.1-asr-flash")
                 let params = try XCTUnwrap(body["parameters"] as? [String: Any])
-                XCTAssertEqual(params["vocabulary"] as? [String: Int], ["姜明": 4])
+                let asrVocab = try XCTUnwrap(params["vocabulary"] as? [String: Int])
+                XCTAssertEqual(asrVocab.count, 2_000)
+                XCTAssertEqual(asrVocab["姜明"], 4)
+                XCTAssertNil(asrVocab["热词1"])
+                XCTAssertNil(asrVocab[longTerm])
                 return (200, #"{"output":{"text":"第一个就是和江哥开会，第二个是讨论方案。"}}"#)
             }
             XCTAssertEqual(wire.url?.path, "/compatible-mode/v1/chat/completions")
@@ -1296,11 +1303,12 @@ extension ProviderTests {
             let msgs = try XCTUnwrap(body["messages"] as? [[String: Any]])
             let userContent = try XCTUnwrap(msgs.last?["content"] as? String)
             XCTAssertTrue(userContent.contains("姜明"))
+            XCTAssertTrue(userContent.contains("热词1"))
             XCTAssertTrue(userContent.contains(longTerm))
             return (200, #"{"choices":[{"finish_reason":"stop","message":{"content":"{\"final_text\":\"1. 和姜哥开会；\\n2. 讨论方案。\"}"}}]}"#)
         }
         let req2 = ProviderRequest(
-            audio: audio, mode: .dictate, vocabulary: ["姜明", longTerm],
+            audio: audio, mode: .dictate, vocabulary: fullTerms,
             qwenModel: .asrPolish, qwenEndpoint: Self.beijing
         )
         let out = try await QwenSpeechProvider(session: polishSession) { Self.beijing }.process(req2, apiKey: "fixture")
