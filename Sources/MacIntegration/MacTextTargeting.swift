@@ -672,37 +672,43 @@ public final class MacTextTargeting: StreamingTextTargeting {
             return outcome
         }
 
-        // Path B: Backspace suffix + Unicode typing (single-line <= 32 chars) or clipboard paste (multiline / > 32 chars).
+        // Path B: Single-line edits always stay in the FIFO Unicode CGEvent stream (never touching NSPasteboard,
+        // eliminating any race with old clipboard contents). Only multi-line edits use paced Backspace drain +
+        // verified clipboard paste so '\n' never triggers IM Enter-to-send.
         guard !state.disturbed,
               isStreamingFocusValid(state),
               state.simulated || keyboardEventPoster != nil || CGPreflightPostEventAccess() else {
             return .previewRequired
         }
 
+        let requiresPaste = !state.simulated && keyboardEventPoster == nil && edit.insert.contains(where: \.isNewline)
+
         if edit.deleteCount > 0 {
-            postStreamingEvents(Self.makeStreamingEvents(deleteCount: edit.deleteCount, insert: "", allowNewlines: false))
+            let deleteEvents = Self.makeStreamingEvents(deleteCount: edit.deleteCount, insert: "", allowNewlines: false)
+            await postPacedStreamingEvents(deleteEvents, simulated: state.simulated)
         }
 
         if !edit.insert.isEmpty {
-            let requiresPaste = !state.simulated && (
-                edit.insert.contains(where: \.isNewline) || edit.insert.count > Self.maxTypedSuffixCharacters
-            )
             if requiresPaste {
                 if edit.deleteCount > 0 {
-                    await waitForDelivery(milliseconds: 25)
+                    await waitForBackspaceDrain(
+                        deleteCount: edit.deleteCount,
+                        previouslyWritten: previouslyWritten,
+                        in: state.target
+                    )
                 }
-                let pasteOutcome = await pasteStreamingSuffix(edit.insert, into: state.target)
+                let pasteOutcome = await pasteStreamingSuffix(edit.insert, final: final, into: state.target)
                 if pasteOutcome == .inserted || pasteOutcome == .pasteRequested {
                     armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: true)
                 }
                 return pasteOutcome
             } else {
-                // In simulated mode or short single-line suffix, synthesize Unicode CGEvents directly.
-                postStreamingEvents(Self.makeStreamingEvents(
+                let insertEvents = Self.makeStreamingEvents(
                     deleteCount: 0,
                     insert: edit.insert,
                     allowNewlines: state.simulated
-                ))
+                )
+                await postPacedStreamingEvents(insertEvents, simulated: state.simulated)
             }
         }
 
@@ -719,7 +725,8 @@ public final class MacTextTargeting: StreamingTextTargeting {
         if removingText, !state.disturbed, isStreamingFocusValid(state) {
             let undo = state.plan.removeAll()
             if undo.deleteCount > 0 {
-                postStreamingEvents(Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false))
+                let events = Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false)
+                await postPacedStreamingEvents(events, simulated: state.simulated)
             }
         }
     }
@@ -731,7 +738,8 @@ public final class MacTextTargeting: StreamingTextTargeting {
         guard !state.disturbed, isStreamingFocusValid(state) else { return false }
         let undo = state.plan.removeAll()
         if undo.deleteCount > 0 {
-            postStreamingEvents(Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false))
+            let events = Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false)
+            await postPacedStreamingEvents(events, simulated: state.simulated)
         }
         if !state.simulated {
             snapshot = state.target
@@ -899,7 +907,77 @@ public final class MacTextTargeting: StreamingTextTargeting {
         return .unknown
     }
 
-    private func pasteStreamingSuffix(_ suffix: String, into target: Snapshot) async -> DeliveryResult {
+    private func waitForBackspaceDrain(
+        deleteCount: Int,
+        previouslyWritten: String,
+        in target: Snapshot
+    ) async {
+        guard deleteCount > 0 else { return }
+        let remainingPrefix = String(previouslyWritten.dropLast(min(deleteCount, previouslyWritten.count)))
+        let expectedCaretUTF16: Int? = {
+            guard let initial = target.state.selection, initial.length == 0 else { return nil }
+            return initial.location + remainingPrefix.utf16.count
+        }()
+        // Allow enough time for Electron / Chromium / IM editors to drain queued Backspace events
+        // before Cmd+V enters the input queue.
+        let budgetMS = max(90, min(650, 45 + deleteCount * 5))
+        let stepMS = 25
+        var elapsed = 0
+        var consecutiveStableCaret = 0
+        var lastCaretLocation: Int?
+
+        while elapsed < budgetMS, !Task.isCancelled {
+            await waitForDelivery(milliseconds: stepMS)
+            elapsed += stepMS
+            guard let current = currentStreamingFocus(target) else { return }
+            if let expectedCaretUTF16,
+               let caret = selectionRange(in: current.field),
+               caret.length == 0 {
+                if caret.location == expectedCaretUTF16 {
+                    // One additional settle tick ensures the target app's JS/UI state caught up.
+                    await waitForDelivery(milliseconds: 20)
+                    return
+                }
+                if lastCaretLocation == caret.location {
+                    consecutiveStableCaret += 1
+                    if consecutiveStableCaret >= 3 && elapsed >= 100 {
+                        return
+                    }
+                } else {
+                    consecutiveStableCaret = 0
+                    lastCaretLocation = caret.location
+                }
+            }
+        }
+    }
+
+    private func awaitStreamingPasteReadback(
+        suffix: String,
+        final: String,
+        into target: Snapshot
+    ) async {
+        // Keep `suffix` on NSPasteboard until AX read-back confirms insertion or the full
+        // browser/Electron grace window (~900 ms) finishes, preventing Cmd+V from ever
+        // reading a prematurely restored old clipboard.
+        let normalizedSuffix = target.web ? normalizeWebLineEndings(suffix) : suffix
+        for delay in [120, 180, 260, 340] {
+            await waitForDelivery(milliseconds: delay)
+            if Task.isCancelled { continue }
+            guard let current = currentStreamingFocus(target) else { return }
+            if let contents = boundedEditorContents(in: current.field, readWebChildren: target.web) {
+                let normalizedContents = target.web ? normalizeWebLineEndings(contents) : contents
+                if let before = target.textAtCapture,
+                   editorReceipt(final, before: before, after: contents, range: target.state.selection).confirmsInsertion {
+                    return
+                }
+                if !normalizedSuffix.isEmpty, normalizedContents.contains(normalizedSuffix) {
+                    return
+                }
+            }
+        }
+    }
+
+    private func pasteStreamingSuffix(_ suffix: String, final: String, into target: Snapshot) async -> DeliveryResult {
         let preferKeyboard = !target.menuOnly && CGPreflightPostEventAccess() && PasteShortcut.currentKeyCode() != nil
         let menuItem = preferKeyboard ? nil : pasteMenuItem(pid: target.focus.pid)
         if menuItem == nil {
@@ -921,7 +999,7 @@ public final class MacTextTargeting: StreamingTextTargeting {
             if let menuItem, self.attribute(kAXEnabledAttribute, in: menuItem) as? Bool == true {
                 let status = AXUIElementPerformAction(menuItem, kAXPressAction as CFString)
                 if status == .success || status == .cannotComplete {
-                    await self.waitForDelivery(milliseconds: 120)
+                    await self.awaitStreamingPasteReadback(suffix: suffix, final: final, into: target)
                     return status == .success ? .inserted : .unknown
                 }
                 guard canUseKeyPasteAfterMenuError(status) else { return .unknown }
@@ -934,8 +1012,29 @@ public final class MacTextTargeting: StreamingTextTargeting {
             }
             events.down.post(tap: .cgSessionEventTap)
             events.up.post(tap: .cgSessionEventTap)
-            await self.waitForDelivery(milliseconds: 120)
+            await self.awaitStreamingPasteReadback(suffix: suffix, final: final, into: target)
             return .inserted
+        }
+    }
+
+    /// Posts CGEvent batches with brief pacing every 12 key pairs during real HID injection so
+    /// 100+ Backspace bursts on long dictations never overflow WindowServer or Electron event queues.
+    private func postPacedStreamingEvents(_ events: [CGEvent], simulated: Bool) async {
+        if simulated || keyboardEventPoster != nil || events.count <= 24 {
+            postStreamingEvents(events)
+            return
+        }
+        let batchSize = 24 // 12 keyDown/keyUp pairs per slice
+        var index = 0
+        while index < events.count {
+            let end = min(index + batchSize, events.count)
+            for i in index..<end {
+                events[i].post(tap: .cgSessionEventTap)
+            }
+            index = end
+            if index < events.count {
+                await waitForDelivery(milliseconds: 6)
+            }
         }
     }
 

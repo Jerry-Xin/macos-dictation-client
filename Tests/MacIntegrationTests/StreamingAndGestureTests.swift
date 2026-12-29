@@ -433,6 +433,47 @@ final class StreamingAndGestureTests: XCTestCase {
         XCTAssertEqual(observer.activeImplicitSelection(at: 145)?.currentText, "今天下午四点开会，请准时参加。")
         XCTAssertNil(observer.activeImplicitSelection(at: 161), "Implicit selection must expire after the 60s window")
     }
+
+    @MainActor
+    func testLongSingleLineStreamingPolishTypesViaFIFOUnicodeEventsWithoutTouchingClipboard() async throws {
+        let targeting = MacTextTargeting()
+        targeting.simulatedStreamingFocusValid = { true }
+        var postedEvents: [CGEvent] = []
+        targeting.keyboardEventPoster = { postedEvents.append($0) }
+
+        let anchor = FocusAnchor(id: UUID(), appName: "TestEditor", bundleIdentifier: "com.example.editor", isEditable: true)
+        XCTAssertTrue(targeting.beginStreaming(at: anchor))
+
+        // Simulate a 34-second long dictation draft (>100 Chinese characters) where polish changes word #3 near the start.
+        let rawLongDraft = "嗯那个我们今天主要讨论一下新版语音输入法在各种桌面编辑器里面的流式边说边上屏体验以及松手之后二段润色整理的速度和稳定性看看还有没有什么边界问题需要处理"
+        targeting.updateStreaming(StreamingTranscript(committed: rawLongDraft, tail: ""))
+        postedEvents.removeAll()
+
+        let polishedLong = "我们今天主要讨论新版语音输入法在各类桌面编辑器中的流式边说边上屏体验，以及松手后二段润色整理的速度与稳定性，看看是否还有边界问题需要处理。"
+        let result = await targeting.finishStreaming(polishedLong)
+        XCTAssertEqual(result, .inserted)
+
+        // Verify Backspaces come strictly before Unicode insert events in the FIFO CGEvent stream, and NO Cmd+V event is posted.
+        var sawUnicodeInsert = false
+        var deleteKeyDowns = 0
+        var unicodeText = ""
+        for ev in postedEvents where ev.type == .keyDown {
+            XCTAssertEqual(ev.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]), [],
+                           "Long single-line polish must never post Cmd+V or carry modifier flags")
+            if ev.getIntegerValueField(.keyboardEventKeycode) == Int64(51) { // kVK_Delete
+                XCTAssertFalse(sawUnicodeInsert, "All Backspaces must precede Unicode typing in FIFO order")
+                deleteKeyDowns += 1
+            } else {
+                sawUnicodeInsert = true
+                var length = 0
+                var chars = [UniChar](repeating: 0, count: 64)
+                ev.keyboardGetUnicodeString(maxStringLength: chars.count, actualStringLength: &length, unicodeString: &chars)
+                unicodeText += String(utf16CodeUnits: chars, count: length)
+            }
+        }
+        XCTAssertEqual(deleteKeyDowns, rawLongDraft.count)
+        XCTAssertEqual(unicodeText, polishedLong)
+    }
 }
 
 // MARK: - Test Doubles

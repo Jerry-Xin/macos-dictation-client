@@ -90,8 +90,11 @@ import SwiftUI
         .overlay {
             if confirmClear {
                 ConfirmationHUD(
-                    title: l.text("永久删除全部 \(model.historyIndex.count) 条历史及关联录音？词典将保留。",
-                                  "Permanently delete all \(model.historyIndex.count) entries and their recordings? The dictionary will be kept."),
+                    title: model.historyIndex.isEmpty && model.historyError != nil
+                        ? l.text("清空本机无法解密的旧历史归档并重新初始化？词典与云端已同步的历史将保留。",
+                                 "Reset the unreadable local history archive on this Mac? Your dictionary and cloud-synced history will be kept.")
+                        : l.text("永久删除全部 \(model.historyIndex.count) 条历史及关联录音？词典将保留。",
+                                 "Permanently delete all \(model.historyIndex.count) entries and their recordings? The dictionary will be kept."),
                     actionTitle: l.text("清空历史", "Clear History"), language: l,
                     onCancel: { confirmClear = false },
                     onConfirm: {
@@ -449,7 +452,7 @@ import SwiftUI
                     .buttonStyle(HTButtonStyle(primary: true))
                     .disabled(localCount == 0)
                 Button(l.text("清空历史…", "Clear History…")) { confirmClear = true }
-                    .disabled(model.historyIndex.isEmpty)
+                    .disabled(model.historyIndex.isEmpty && model.historyError == nil)
             }
             if let error = model.historyError { Text(error).foregroundStyle(.red) }
         }
