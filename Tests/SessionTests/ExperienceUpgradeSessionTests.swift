@@ -475,6 +475,27 @@ final class ExperienceUpgradeSessionTests: XCTestCase {
         await waitCondition { !bar.isOpen && target.deliveries.count == 2 }
         XCTAssertEqual(target.deliveries.last?.0, "上海市浦东新区张江高科技园区")
         XCTAssertEqual(target.deliveries.last?.1, false)
+
+        // 3. Read-only selection (e.g. chat message bubble / web page / PDF): clicking "中英互译" translates immediately
+        // and uses copy-on-commit without attempting editable field writeback.
+        target.anchor = FocusAnchor(
+            appName: "Orca",
+            bundleIdentifier: "com.stablyai.orca",
+            isEditable: false,
+            selectedText: "对，只改频道副本数。我来写 Python 脚本。"
+        )
+        bar.open()
+        XCTAssertTrue(bar.hasSelection)
+        XCTAssertFalse(bar.canWriteBackToAnchor, "Read-only selection must show Enter: Copy rather than Replace")
+        bar.selectChip(.translateToggle)
+        await waitCondition { bar.phase == .ready }
+        XCTAssertEqual(executedRequests.last?.mode, .translate)
+        XCTAssertEqual(executedRequests.last?.targetLanguage, "English")
+
+        let copyOutcome = await bar.commitWriteback()
+        XCTAssertEqual(copyOutcome, .previewRequired)
+        XCTAssertFalse(bar.isOpen)
+        XCTAssertEqual(target.deliveries.count, 2, "Read-only selection must never attempt editable writeback")
     }
 
     // MARK: - P1-1 & P2-4 CredentialVault Isolation for Primary Session vs Clipboard Key vs Temporary Pairing

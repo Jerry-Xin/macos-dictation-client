@@ -90,6 +90,10 @@ public final class CommandBarController: ObservableObject {
         return !sel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    public var canWriteBackToAnchor: Bool {
+        capturedAnchor?.isEditable == true && capturedAnchor?.isProtected != true
+    }
+
     public var matchingSnippets: [SnippetEntry] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let needle: String
@@ -455,12 +459,15 @@ public struct CommandBarView: View {
                 if controller.phase == .running {
                     ProgressView().controlSize(.small)
                 } else if controller.phase == .ready {
-                    HUDActionButton(
-                        controller.hasSelection
+                    let actionTitle: String = {
+                        guard controller.canWriteBackToAnchor else {
+                            return language.text("回车复制", "Enter: Copy")
+                        }
+                        return controller.hasSelection
                             ? language.text("回车替换", "Enter: Replace")
-                            : language.text("回车写入", "Enter: Insert"),
-                        emphasized: true
-                    ) {
+                            : language.text("回车写入", "Enter: Insert")
+                    }()
+                    HUDActionButton(actionTitle, emphasized: true) {
                         Task { _ = await controller.commitWriteback() }
                     }
                 }

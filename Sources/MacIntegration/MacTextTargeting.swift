@@ -49,6 +49,10 @@ public final class MacTextTargeting: StreamingTextTargeting {
               app != preparedApplication || preparedApplication?.isTerminated == true else { return }
         let element = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(element, 0.12)
+        if isSettable("AXManualAccessibility", in: element),
+           attribute("AXManualAccessibility", in: element) as? Bool != true {
+            _ = AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
         if attribute(kAXRoleAttribute, in: element) != nil {
             preparedApplication = app
         }
@@ -99,6 +103,11 @@ public final class MacTextTargeting: StreamingTextTargeting {
             resolvedFocus = focusedField(in: application, diagnosticID: anchorID)
         }
         guard let focus = resolvedFocus else {
+            if includeSelection,
+               let readOnly = readReadOnlySelection(in: application, focus: nil, allowMenuCopyFallback: true) {
+                logger.info("capture read-only selection without focused field: anchor=\(anchorID.uuidString, privacy: .public) chars=\(readOnly.count, privacy: .public)")
+                return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: false, selectedText: readOnly)
+            }
             logger.notice("capture skipped: focused field or window unavailable anchor=\(anchorID.uuidString, privacy: .public)")
             return unidentified
         }
@@ -110,6 +119,11 @@ public final class MacTextTargeting: StreamingTextTargeting {
         let web = usesWebEditor(focus)
         let capability = writebackCapability(of: focus.field, web: web)
         guard capability != .denied else {
+            if includeSelection,
+               let readOnly = readReadOnlySelection(in: application, focus: focus, allowMenuCopyFallback: true) {
+                logger.info("capture read-only selection: anchor=\(anchorID.uuidString, privacy: .public) chars=\(readOnly.count, privacy: .public)")
+                return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: false, selectedText: readOnly)
+            }
             let role = attribute(kAXRoleAttribute, in: focus.field) as? String
             logger.notice("capture skipped: field is not eligible for editing anchor=\(anchorID.uuidString, privacy: .public) role=\(role ?? "unknown", privacy: .private)")
             return unidentified
@@ -119,12 +133,34 @@ public final class MacTextTargeting: StreamingTextTargeting {
         guard let state = fieldState(in: focus.field, web: web, includeSelection: includeSelection, diagnosticID: anchorID)
         else {
             logger.notice("capture skipped: caret could not be verified anchor=\(anchorID.uuidString, privacy: .public) web=\(web, privacy: .public)")
+            if includeSelection,
+               let readOnly = readReadOnlySelection(in: application, focus: focus, allowMenuCopyFallback: true) {
+                logger.info("capture unverified-caret selection as read-only: anchor=\(anchorID.uuidString, privacy: .public) chars=\(readOnly.count, privacy: .public)")
+                return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: false, selectedText: readOnly)
+            }
             if web, !includeSelection {
                 deferredEditor = DeferredEditor(id: anchorID, focus: focus,
                                                 contents: boundedEditorContents(in: focus.field, readWebChildren: true))
                 return FocusAnchor(id: anchorID, appName: appName, bundleIdentifier: bundle, isEditable: true)
             }
             return unidentified
+        }
+        if includeSelection,
+           (state.selectionText == nil || state.selectionText?.isEmpty == true),
+           let externalSelection = readReadOnlySelection(
+               in: application,
+               focus: focus,
+               excludingEditor: focus.field,
+               allowMenuCopyFallback: false
+           ) {
+            logger.info("capture external page selection outside collapsed editor: anchor=\(anchorID.uuidString, privacy: .public) chars=\(externalSelection.count, privacy: .public)")
+            return FocusAnchor(
+                id: anchorID,
+                appName: appName,
+                bundleIdentifier: bundle,
+                isEditable: false,
+                selectedText: externalSelection
+            )
         }
         let anchor = FocusAnchor(
             id: anchorID,
@@ -1601,16 +1637,24 @@ public final class MacTextTargeting: StreamingTextTargeting {
         // Some renderers activate their basic accessibility tree when an
         // assistive client reads the application's standard role attribute.
         let canReadAppRole = attribute(kAXRoleAttribute, in: app) != nil
+        var enabledManual = false
+        if isSettable("AXManualAccessibility", in: app) {
+            if attribute("AXManualAccessibility", in: app) as? Bool == true {
+                enabledManual = true
+            } else if AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success {
+                enabledManual = true
+            }
+        }
         let name = "AXEnhancedUserInterface"
         if attribute(name, in: app) as? Bool == true { return true }
         let receiver = isSettable(name, in: app)
             ? app
             : element(kAXFocusedWindowAttribute, in: app).flatMap { isSettable(name, in: $0) ? $0 : nil }
-        guard let receiver else { return canReadAppRole }
+        guard let receiver else { return canReadAppRole || enabledManual }
         if attribute(name, in: receiver) as? Bool == true { return true }
         let status = AXUIElementSetAttributeValue(receiver, name as CFString, kCFBooleanTrue)
         logger.notice("capture requested enhanced accessibility anchor=\(anchorID.uuidString, privacy: .public) status=\(status.rawValue, privacy: .public)")
-        return canReadAppRole || status == .success
+        return canReadAppRole || enabledManual || status == .success
     }
 
     private func focusedField(in application: NSRunningApplication, diagnosticID: UUID? = nil) -> Focus? {
@@ -1690,7 +1734,7 @@ public final class MacTextTargeting: StreamingTextTargeting {
               let end = markerElement(AXTextMarkerRangeCopyEndMarker(range), in: area)
         else { return nil }
         var candidate = start
-        for _ in 0..<8 {
+        for _ in 0..<24 {
             guard !CFEqual(candidate, area), belongsToWindow(candidate, pid: focus.pid, window: focus.window) else { return nil }
             if isSecureField(candidate) { return candidate }
             if looksLikeEditor(candidate), isWithin(end, ancestor: candidate) { return candidate }
@@ -1767,7 +1811,7 @@ public final class MacTextTargeting: StreamingTextTargeting {
 
     private func webArea(above field: AXUIElement, window: AXUIElement? = nil) -> AXUIElement? {
         var current = field
-        for _ in 0..<12 {
+        for _ in 0..<32 {
             guard let parent = element(kAXParentAttribute, in: current),
                   !CFEqual(current, parent), window.map({ !CFEqual(parent, $0) }) ?? true else { return nil }
             if attribute(kAXRoleAttribute, in: parent) as? String == "AXWebArea" { return parent }
@@ -1778,12 +1822,201 @@ public final class MacTextTargeting: StreamingTextTargeting {
 
     private func isWithin(_ element: AXUIElement, ancestor: AXUIElement) -> Bool {
         var current = element
-        for _ in 0..<8 {
+        for _ in 0..<24 {
             if CFEqual(current, ancestor) { return true }
             guard let parent = self.element(kAXParentAttribute, in: current), !CFEqual(current, parent) else { return false }
             current = parent
         }
         return false
+    }
+
+    private func isUsableSelection(_ text: String?) -> String? {
+        guard let text,
+              !text.isEmpty,
+              text.utf16.count <= maximumSelectionLength,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return text
+    }
+
+    private func readSelectionFromElement(_ candidate: AXUIElement) -> String? {
+        guard !isSecureField(candidate) else { return nil }
+        if let range = selectionRange(in: candidate),
+           range.length > 0,
+           range.length <= maximumSelectionLength,
+           let ranged = isUsableSelection(readText(in: candidate, range: range, info: textInfo(in: candidate))) {
+            return ranged
+        }
+        if let direct = isUsableSelection(attribute(kAXSelectedTextAttribute, in: candidate) as? String) {
+            return direct
+        }
+        if let markerRange = selectedMarkerRange(in: candidate),
+           let marked = isUsableSelection(
+               parameterizedAttribute("AXStringForTextMarkerRange", in: candidate, parameter: markerRange) as? String
+           ) {
+            return marked
+        }
+        return nil
+    }
+
+    /// Reads user-selected text from read-only surfaces (web pages, Electron/WebView chat bubbles, PDFs,
+    /// static text views, or custom canvases with an enabled Edit > Copy menu item) when `includeSelection`
+    /// is requested by Command Bar or selection-aware voice tasks.
+    private func readReadOnlySelection(
+        in application: NSRunningApplication,
+        focus: Focus?,
+        excludingEditor: AXUIElement? = nil,
+        allowMenuCopyFallback: Bool
+    ) -> String? {
+        let pid = application.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.12)
+
+        func isExcluded(_ el: AXUIElement) -> Bool {
+            if let excludingEditor, CFEqual(el, excludingEditor) { return true }
+            return false
+        }
+
+        let reportedByApp = element(kAXFocusedUIElementAttribute, in: appElement)
+        let sysFocused: AXUIElement? = {
+            guard let el = systemFocusedElement() else { return nil }
+            var owner: pid_t = 0
+            return AXUIElementGetPid(el, &owner) == .success && owner == pid ? el : nil
+        }()
+        let window = focus?.window
+            ?? element(kAXFocusedWindowAttribute, in: appElement)
+            ?? reportedByApp.flatMap { element(kAXWindowAttribute, in: $0) }
+            ?? focusedOrOnlyWindow(in: appElement)
+        let windowFocused = window.flatMap { element(kAXFocusedUIElementAttribute, in: $0) }
+
+        var seeds: [AXUIElement] = []
+        for candidate in [focus?.field, reportedByApp, sysFocused, windowFocused].compactMap({ $0 }) {
+            if !seeds.contains(where: { CFEqual($0, candidate) }) {
+                seeds.append(candidate)
+            }
+        }
+
+        // 1. Direct focused elements
+        for seed in seeds where !isExcluded(seed) {
+            if let found = readSelectionFromElement(seed) {
+                return found
+            }
+        }
+
+        // 2. Walk up ancestors up to 32 hops (reaches deeply nested Electron/React AXWebArea containers)
+        for seed in seeds {
+            var current = seed
+            for _ in 0..<32 {
+                guard let parent = element(kAXParentAttribute, in: current),
+                      !CFEqual(parent, current) else { break }
+                if let window, CFEqual(parent, window) { break }
+                if !isExcluded(parent), let found = readSelectionFromElement(parent) {
+                    return found
+                }
+                current = parent
+            }
+        }
+
+        // 3. Bounded depth-first search in the focused window for AXWebArea / text containers (<= 160 nodes, <= 80 ms)
+        if let window {
+            let clock = ContinuousClock()
+            let deadline = clock.now + .milliseconds(80)
+            var stack: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+            var visited = 0
+            while let (node, depth) = stack.popLast(), visited < 160, clock.now < deadline {
+                visited += 1
+                let role = attribute(kAXRoleAttribute, in: node) as? String
+                if role == kAXMenuBarRole || role == kAXToolbarRole { continue }
+                if depth > 0,
+                   !isExcluded(node),
+                   (role == "AXWebArea" || role == kAXStaticTextRole || isTextEntryRole(role)),
+                   let found = readSelectionFromElement(node) {
+                    return found
+                }
+                guard depth < 24 else { continue }
+                let kids = children(of: node, limit: 16)
+                for child in kids.reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+
+        // 4. Universal read-only fallback for custom-rendered views (e.g. WeChat 4.2 message canvas):
+        // press Edit > Copy ONLY when the app explicitly reports Copy as enabled, inside ClipboardPauseGate,
+        // and immediately restore the user's previous clipboard snapshot.
+        if allowMenuCopyFallback,
+           excludingEditor == nil,
+           !IsSecureEventInputEnabled(),
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           let copyItem = copyMenuItem(pid: pid),
+           attribute(kAXEnabledAttribute, in: copyItem) as? Bool == true {
+            return readSelectionViaEnabledCopyMenuItem(copyItem)
+        }
+        return nil
+    }
+
+    private func readSelectionViaEnabledCopyMenuItem(_ copyItem: AXUIElement) -> String? {
+        let pasteboard = NSPasteboard.general
+        MacClipboardPauseGate.shared.beginPause()
+        defer { MacClipboardPauseGate.shared.endPause(currentChangeCount: pasteboard.changeCount) }
+        guard let saved = try? ClipboardSnapshot.capture(pasteboard) else { return nil }
+        let beforeCount = pasteboard.changeCount
+        let status = AXUIElementPerformAction(copyItem, kAXPressAction as CFString)
+        guard status == .success || status == .cannotComplete else { return nil }
+        var copiedCount = pasteboard.changeCount
+        for _ in 0..<4 where copiedCount == beforeCount {
+            usleep(15_000) // 15 ms * 4 = 60 ms max
+            copiedCount = pasteboard.changeCount
+        }
+        guard copiedCount != beforeCount else { return nil }
+        let copied = isUsableSelection(pasteboard.string(forType: .string))
+        saved.restore(on: pasteboard, ifUnchanged: copiedCount)
+        return copied
+    }
+
+    private func copyMenuItem(pid: pid_t) -> AXUIElement? {
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.12)
+        guard let bar = element(kAXMenuBarAttribute, in: application) else { return nil }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(220)
+        let menus = children(of: bar, limit: 16)
+        var remaining: [AXUIElement] = []
+
+        for menu in menus where clock.now < deadline {
+            let title = attribute(kAXTitleAttribute, in: menu) as? String
+            if ["Edit", "编辑", "編輯"].contains(title) {
+                return copyMenuItem(in: menu, pid: pid, before: deadline)
+            }
+            remaining.append(menu)
+        }
+        for menu in remaining where clock.now < deadline {
+            if let candidate = copyMenuItem(in: menu, pid: pid, before: deadline) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func copyMenuItem(
+        in menuBarItem: AXUIElement, pid: pid_t, before deadline: ContinuousClock.Instant
+    ) -> AXUIElement? {
+        let clock = ContinuousClock()
+        guard let menu = children(of: menuBarItem, limit: 2).first(where: {
+            attribute(kAXRoleAttribute, in: $0) as? String == kAXMenuRole
+        }) else { return nil }
+        for item in children(of: menu, limit: 32) {
+            guard clock.now < deadline else { return nil }
+            guard let character = attribute(kAXMenuItemCmdCharAttribute, in: item) as? String,
+                  standardEditShortcut(character,
+                      modifiers: attribute(kAXMenuItemCmdModifiersAttribute, in: item) as? Int) == .copy,
+                  attribute(kAXRoleAttribute, in: item) as? String == kAXMenuItemRole else { continue }
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(item, &owner) == .success, owner == pid, isLeafMenuItem(item) else { continue }
+            return item
+        }
+        return nil
     }
 
     private func pasteMenuItem(pid: pid_t) -> AXUIElement? {
