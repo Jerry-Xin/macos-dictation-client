@@ -30,10 +30,12 @@ public final class MacTextTargeting: StreamingTextTargeting {
 
     /// Original, submitted span, chronological anchor IDs, enter/send/search.
     /// Unmodified submissions are eligible for history without dictionary work.
-    public var onSubmission: ((String, String, [UUID], String) -> Void)? {
-        didSet { if onSubmission == nil { stopObservingCorrection() } }
+    public var onSubmission: ((String, String, [UUID], String) -> Void)?
+    public var observationSeconds: Int = 60 {
+        didSet { if observationSeconds <= 0 { stopObservingCorrection() } }
     }
-    public var observationSeconds: Int = 60
+
+    var shouldObservePostInsertion: Bool { observationSeconds > 0 }
 
     public init() {}
 
@@ -137,7 +139,7 @@ public final class MacTextTargeting: StreamingTextTargeting {
             ?? boundedEditorContents(in: focus.field, readWebChildren: web)
         snapshot = Snapshot(id: anchor.id, focus: focus, state: state, web: web, menuOnly: menuOnly,
                             textAtCapture: textAtCapture)
-        if onSubmission != nil {
+        if shouldObservePostInsertion {
             snapshot?.placeholder = attribute("AXPlaceholderValue", in: focus.field) as? String
         }
         logger.info("capture ready: anchor=\(anchor.id.uuidString, privacy: .public) web=\(web, privacy: .public) menuOnly=\(menuOnly, privacy: .public) caret=\(state.caret.kind, privacy: .public)")
@@ -1037,7 +1039,7 @@ public final class MacTextTargeting: StreamingTextTargeting {
     }
 
     private func armCorrectionObservation(for text: String, in target: Snapshot, awaitingPasteReadback: Bool = false) {
-        guard onSubmission != nil else { return }
+        guard shouldObservePostInsertion else { return }
         let inserted = target.web ? normalizeWebLineEndings(text) : text
         let insertionSpan: DictatedCorrectionSpan?
         var needsReadback = awaitingPasteReadback

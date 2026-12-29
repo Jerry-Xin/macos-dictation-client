@@ -393,6 +393,46 @@ final class StreamingAndGestureTests: XCTestCase {
         watcher.pollOnce()
         XCTAssertEqual(observed.last, .text("fresh-user-copy"))
     }
+
+    @MainActor
+    func testImplicitRewriteObservationRemainsEnabledWithoutSubmissionCallback() throws {
+        let targeting = MacTextTargeting()
+        targeting.onSubmission = nil
+        XCTAssertTrue(
+            targeting.shouldObservePostInsertion,
+            "P1-2 60s no-selection implicit rewrite must keep post-insertion span observation active even when dictionary learning & submission history are disabled"
+        )
+        targeting.observationSeconds = 0
+        XCTAssertFalse(targeting.shouldObservePostInsertion)
+        targeting.observationSeconds = 60
+        XCTAssertTrue(targeting.shouldObservePostInsertion)
+
+        let dictated = "今天下午三点开会，请准时参加。"
+        let span = try XCTUnwrap(DictatedCorrectionSpan(inserting: dictated, into: "前缀：", at: "前缀：".utf16.count))
+        let group = ObservedDictation(insertion: span, id: UUID(), prior: nil, before: "前缀：")
+        var currentDraft = "前缀：" + dictated
+        let observer = MacCorrectionObservation(
+            group: group,
+            observationSeconds: 60,
+            delayedInsertion: nil,
+            canRead: { true },
+            readDraft: { _ in CorrectionEditorRead(text: currentDraft) },
+            readSubmittedDraft: { CorrectionEditorRead(text: currentDraft) },
+            submitButtonAtPoint: { _ in nil },
+            keyboardSearch: false,
+            readPageState: { _ in (false, nil) },
+            onSubmission: { _, _, _, _ in },
+            onEnd: { _ in },
+            startedAt: 100
+        )
+        let active = try XCTUnwrap(observer.activeImplicitSelection(at: 130))
+        XCTAssertEqual(active.currentText, dictated)
+        XCTAssertEqual(active.fullContents, "前缀：" + dictated)
+
+        currentDraft = "前缀：今天下午四点开会，请准时参加。"
+        XCTAssertEqual(observer.activeImplicitSelection(at: 145)?.currentText, "今天下午四点开会，请准时参加。")
+        XCTAssertNil(observer.activeImplicitSelection(at: 161), "Implicit selection must expire after the 60s window")
+    }
 }
 
 // MARK: - Test Doubles
