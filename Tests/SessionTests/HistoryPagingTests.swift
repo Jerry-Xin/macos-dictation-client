@@ -316,4 +316,46 @@ extension HistoryPagingTests {
         XCTAssertNil(model.history.first?.correctionPair())
         XCTAssertNil(learning.retry(entry.id))
     }
+
+    @MainActor func testRebuildArchiveRecoversFromLostDeviceKeyClearsErrorAndSavesNewEntries() async throws {
+        // 1. Write history encrypted with old Secure Enclave key (e.g. previous Mac or old signing identity).
+        try store.save(rows(3), retention: .forever)
+
+        // 2. Open the same archive with a new device key whose old hardware key is missing (kAKSReturnNotFound).
+        let newKey = P256.KeyAgreement.PrivateKey()
+        let migratedDevice = DeviceAgreement { existingRep, peer in
+            if existingRep != nil && existingRep != Data([2]) {
+                throw CredentialError.unavailable
+            }
+            return (Data([2]), try newKey.sharedSecretFromKeyAgreement(with: peer))
+        }
+        let migratedStore = LocalHistory(fileURL: root.appendingPathComponent("history.json"), device: migratedDevice)
+        let model = PreferencesModel(settings: .init())
+        model.page = .history
+        let controller = HistoryController(model: model, store: migratedStore)
+        var rebuiltNotifications = 0
+        controller.onArchiveRebuilt = { rebuiltNotifications += 1 }
+
+        controller.enqueue()
+        await wait(controller)
+        XCTAssertNotNil(model.historyError, "Unreadable old hardware key must surface historyError")
+        XCTAssertTrue(model.historyIndex.isEmpty)
+
+        // 3. Rebuild archive via the new self-healing action.
+        model.onRebuildHistory()
+        await wait(controller)
+        XCTAssertNil(model.historyError, "Rebuilding archive must clear historyError immediately")
+        XCTAssertEqual(rebuiltNotifications, 1, "onArchiveRebuilt must fire once to trigger cloud restore")
+
+        // 4. Subsequent dictations & remote cloud restores write and reload cleanly under the new device key.
+        let fresh = HistoryEntry(date: Date(), mode: .dictate, provider: .qwen, appName: "Notes", text: "重建后新听写正常保存", audioDuration: 1.5)
+        controller.enqueue(.begin(fresh, nil))
+        var attempt = HistoryAttempt(provider: .qwen, mode: .dictate, text: "重建后新听写正常保存", status: .success)
+        attempt.route = .cloud
+        controller.enqueue(.complete(fresh.id, attempt))
+        await wait(controller)
+
+        XCTAssertNil(model.historyError)
+        XCTAssertEqual(model.history.map(\.text), ["重建后新听写正常保存"])
+    }
 }

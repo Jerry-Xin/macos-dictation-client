@@ -659,4 +659,108 @@ final class CryptoAndP1P2Tests: XCTestCase {
         XCTAssertFalse(sawCancelled, "Re-scheduling SyncEngine must not cancel an in-flight sync pass")
         XCTAssertGreaterThanOrEqual(calls, 2, "Second immediate trigger should run cleanly after the first completes")
     }
+
+    func testPrepareArchiveRestorePullsOwnAndOtherDeviceHistoryWithoutRedundantReupload() async throws {
+        actor MemoryRestoreStore: HistorySyncStore {
+            var records: [UUID: HistoryEntry] = [:]
+            let localDevice: UUID
+            init(localDevice: UUID) { self.localDevice = localDevice }
+            func localEntries() async throws -> [HistoryEntry] {
+                records.values.filter { $0.deviceID == nil || $0.deviceID == localDevice }
+            }
+            func saveRemote(_ entries: [HistoryEntry]) async throws {
+                for var entry in entries {
+                    entry.hasAudio = false
+                    records[entry.id] = entry
+                }
+            }
+            func deleteRemote(_ ids: [UUID]) async throws {
+                for id in ids { records[id] = nil }
+            }
+            func removeAllRemote() async throws {
+                records = records.filter { $0.value.deviceID == nil || $0.value.deviceID == localDevice }
+            }
+            func allValues() -> [HistoryEntry] { Array(records.values) }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sync-restore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let syncState = SyncStateStore(root: dir.appendingPathComponent("Sync", isDirectory: true), userID: "u1")
+        syncState.update { $0.historyCursor = 88 }
+
+        let (client, _) = stubStack()
+        await client.account.setAccessTokenForTesting("tok", expiresAt: Date().addingTimeInterval(600).cloudMillis)
+
+        let thisDevice = UUID()
+        let otherDevice = UUID()
+        let ownID = UUID()
+        let otherID = UUID()
+        let pushCalls = Box(0)
+        let pulledCursors = Box<[String]>([])
+
+        StubProtocol.install { req, _ in
+            switch (req.httpMethod ?? "", req.url?.path ?? "") {
+            case ("POST", "/v1/sync/history"):
+                pushCalls.mutate { $0 += 1 }
+                return .init(status: 200, json: ["accepted": 0, "cursor": 90])
+            case ("GET", "/v1/sync/history"):
+                let comps = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
+                let cur = comps?.queryItems?.first(where: { $0.name == "cursor" })?.value ?? "?"
+                pulledCursors.mutate { $0.append(cur) }
+                if cur == "0" {
+                    return .init(status: 200, json: [
+                        "changes": [
+                            [
+                                "id": ownID.uuidString.lowercased(),
+                                "device_id": thisDevice.uuidString.lowercased(),
+                                "created_at": 1_700_000_100_000,
+                                "updated_at": 1_700_000_100_000,
+                                "mode": "dictate",
+                                "status": "success",
+                                "route": "cloud",
+                                "provider": "qwen",
+                                "text": "本机曾同步到云端的历史文字",
+                                "attempts": "[]",
+                            ],
+                            [
+                                "id": otherID.uuidString.lowercased(),
+                                "device_id": otherDevice.uuidString.lowercased(),
+                                "created_at": 1_700_000_200_000,
+                                "updated_at": 1_700_000_200_000,
+                                "mode": "dictate",
+                                "status": "success",
+                                "route": "cloud",
+                                "provider": "qwen",
+                                "text": "手机端同步到云端的历史文字",
+                                "attempts": "[]",
+                            ],
+                        ],
+                        "cursor": 90,
+                        "has_more": false,
+                    ])
+                }
+                return .init(status: 200, json: ["changes": [], "cursor": 90, "has_more": false])
+            default:
+                return apiError(404, "not_found")
+            }
+        }
+
+        let memStore = MemoryRestoreStore(localDevice: thisDevice)
+        let historySync = HistorySync(client: client, store: memStore, state: syncState, deviceID: thisDevice)
+        historySync.prepareArchiveRestore()
+        XCTAssertTrue(syncState.state.restoreOwnHistoryOnNextPull)
+
+        let firstReport = try await historySync.run()
+        XCTAssertEqual(firstReport.pulled, 2, "Must pull both own-device and other-device records after archive rebuild")
+        XCTAssertFalse(syncState.state.restoreOwnHistoryOnNextPull, "Flag must clear once cursor-0 restore finishes")
+        XCTAssertEqual(syncState.state.historyCursor, 90)
+        let restored = await memStore.allValues()
+        XCTAssertEqual(Set(restored.map(\.id)), [ownID, otherID])
+
+        // Next sync run must NOT redundantly re-upload the restored own-device record!
+        let secondReport = try await historySync.run()
+        XCTAssertEqual(secondReport.uploaded, 0)
+        XCTAssertEqual(pushCalls.value, 0, "Restored own-device records must already have matching uploaded fingerprints")
+        XCTAssertEqual(pulledCursors.value, ["0", "90"])
+    }
 }

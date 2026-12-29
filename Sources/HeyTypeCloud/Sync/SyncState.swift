@@ -21,6 +21,9 @@ public struct SyncState: Codable, Sendable, Equatable {
     public var uploaded: [UUID: String] = [:]
     /// Records the user deleted on this device that still need a `delete` push (ID → time).
     public var pendingHistoryDeletes: [UUID: Int64] = [:]
+    /// Set after rebuilding an unreadable local history archive so the next pull from cursor 0
+    /// also restores this device's own cloud-backed text records.
+    public var restoreOwnHistoryOnNextPull: Bool = false
 
     public var snippetsCursor: Int64 = 0
     /// Snippet ID → fingerprint of the content last confirmed by the server.
@@ -34,7 +37,7 @@ public struct SyncState: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case dictionaryCursor, links, rejected
-        case historyCursor, uploaded, pendingHistoryDeletes
+        case historyCursor, uploaded, pendingHistoryDeletes, restoreOwnHistoryOnNextPull
         case snippetsCursor, uploadedSnippets, pendingSnippetDeletes, rejectedSnippets
     }
 
@@ -46,6 +49,7 @@ public struct SyncState: Codable, Sendable, Equatable {
         historyCursor = (try? c.decodeIfPresent(Int64.self, forKey: .historyCursor)) ?? 0
         uploaded = (try? c.decodeIfPresent([UUID: String].self, forKey: .uploaded)) ?? [:]
         pendingHistoryDeletes = (try? c.decodeIfPresent([UUID: Int64].self, forKey: .pendingHistoryDeletes)) ?? [:]
+        restoreOwnHistoryOnNextPull = (try? c.decodeIfPresent(Bool.self, forKey: .restoreOwnHistoryOnNextPull)) ?? false
         snippetsCursor = (try? c.decodeIfPresent(Int64.self, forKey: .snippetsCursor)) ?? 0
         uploadedSnippets = (try? c.decodeIfPresent([UUID: String].self, forKey: .uploadedSnippets)) ?? [:]
         pendingSnippetDeletes = (try? c.decodeIfPresent([UUID: Int64].self, forKey: .pendingSnippetDeletes)) ?? [:]

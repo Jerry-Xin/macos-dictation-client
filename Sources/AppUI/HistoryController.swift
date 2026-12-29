@@ -152,6 +152,17 @@ private actor HistoryWorker {
     }
 
     func wav(_ id: UUID) throws -> Data { try store.wav(for: id) }
+
+    func resetArchive() throws {
+        try store.resetArchive()
+        hasOpened = true
+        index = []
+        cache.removeAll()
+        matches.removeAll()
+        cachedQuery = nil
+        bytes = store.sizeOnDisk
+    }
+
     func export(_ ids: [UUID], to folder: URL) throws {
         let requested = Set(ids)
         // The dataset is built around recordings: other devices' copies are never exported.
@@ -183,6 +194,8 @@ private actor HistoryWorker {
     public var onUserDeletion: (UUID) -> Void = { _ in }
     /// Called when a local record is created or updated (triggers debounced history sync push).
     public var onLocalMutation: () -> Void = {}
+    /// Called after an unreadable local archive is rebuilt so cloud history sync can restore remote transcripts.
+    public var onArchiveRebuilt: () -> Void = {}
     /// Called when a cloud history retry fails so account/consent/quota notices can be shown.
     public var onFailure: (Error) -> Void = { _ in }
 
@@ -210,6 +223,9 @@ private actor HistoryWorker {
             self?.model.cancelHistoryLearning(nil)
             self?.retries.values.forEach { $0.cancel() }
             self?.enqueue(.clear)
+        }
+        model.onRebuildHistory = { [weak self] in
+            self?.rebuildArchive()
         }
         model.onFlag = { [weak self] in self?.enqueue(.flag($0)) }
         model.onShowExport = { [weak model] in model?.exporting = true }
@@ -282,6 +298,45 @@ private actor HistoryWorker {
         schedule(event, readOnly: false)
     }
 
+    public func rebuildArchive() {
+        model.cancelHistoryLearning(nil)
+        retries.values.forEach { $0.cancel() }
+        expiryTask?.cancel()
+        revision += 1
+        let current = revision
+        pending += 1
+        model.loadingHistory = true
+        last = Task { [weak self, previous = last, worker] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                pending -= 1
+                if pending == 0 {
+                    model.loadingHistory = false
+                    last = nil
+                    let waiting = completions
+                    completions.removeAll()
+                    waiting.forEach { $0() }
+                }
+            }
+            do {
+                try await worker.resetArchive()
+                guard current == revision else { return }
+                model.history = []
+                model.hasMoreHistory = false
+                model.historyIndex = []
+                model.storageBytes = 0
+                model.historyError = nil
+                onArchiveRebuilt()
+            } catch {
+                guard current == revision else { return }
+                model.hasMoreHistory = false
+                model.historyError = model.settings.interfaceLanguage.text(
+                    "历史记录读写失败。请检查磁盘空间和本机加密服务。", "History unavailable. Check storage and device encryption.")
+            }
+        }
+    }
+
     private func schedule(_ event: HistoryEvent?, readOnly: Bool) {
         let retention = model.settings.historyRetention
         if retention == .disabled {
@@ -325,7 +380,11 @@ private actor HistoryWorker {
                 model.hasMoreHistory = result.more
                 model.historyIndex = result.index
                 model.storageBytes = result.bytes
-                if event == nil { model.historyError = nil }
+                let clearedArchive: Bool = {
+                    if case .clear = event { return true }
+                    return false
+                }()
+                if event == nil || clearedArchive { model.historyError = nil }
                 for (id, task) in retries where !result.index.contains(where: { $0.id == id }) { task.cancel() }
                 scheduleExpiry()
             } catch {

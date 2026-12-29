@@ -76,6 +76,28 @@ public final class LocalHistory: @unchecked Sendable {
         try unlinkFile(legacyFile)
     }
 
+    /// Resets an unreadable or migrated local archive (whose hardware Secure Enclave key is no longer
+    /// available on this Mac) so a fresh device-bound archive can be initialized immediately.
+    public func resetArchive() throws {
+        try lock.withLock {
+            guard let directory, legacyFile != nil else { throw HistoryStoreError.storage }
+            var info = stat()
+            if lstat(directory.path, &info) == 0 {
+                guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid() else {
+                    throw HistoryStoreError.storage
+                }
+                if info.st_mode & 0o077 != 0 {
+                    guard Darwin.chmod(directory.path, 0o700) == 0 else {
+                        throw HistoryStoreError.storage
+                    }
+                }
+            } else if errno != ENOENT {
+                throw HistoryStoreError.storage
+            }
+            try clear()
+        }
+    }
+
     private func unlinkFile(_ url: URL) throws {
         if unlink(url.path) == -1 && errno != ENOENT { throw HistoryStoreError.storage }
     }

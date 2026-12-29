@@ -89,17 +89,28 @@ import SwiftUI
         .accessibilityHidden(keyEditor.removing != nil || confirmClear)
         .overlay {
             if confirmClear {
+                let isRebuild = model.historyIndex.isEmpty && model.historyError != nil
                 ConfirmationHUD(
-                    title: model.historyIndex.isEmpty && model.historyError != nil
-                        ? l.text("清空本机无法解密的旧历史归档并重新初始化？词典与云端已同步的历史将保留。",
-                                 "Reset the unreadable local history archive on this Mac? Your dictionary and cloud-synced history will be kept.")
+                    title: isRebuild
+                        ? (model.cloud.canRestoreHistoryFromCloud
+                           ? l.text("重建本机无法解密的旧历史归档，并从云端自动恢复已同步的历史文字？词典保持不变。",
+                                    "Rebuild the unreadable local history archive and automatically restore cloud-synced history? Your dictionary will be kept.")
+                           : l.text("清空本机无法解密的旧历史归档并重新初始化？词典将保留。",
+                                    "Reset the unreadable local history archive on this Mac? Your dictionary will be kept."))
                         : l.text("永久删除全部 \(model.historyIndex.count) 条历史及关联录音？词典将保留。",
                                  "Permanently delete all \(model.historyIndex.count) entries and their recordings? The dictionary will be kept."),
-                    actionTitle: l.text("清空历史", "Clear History"), language: l,
+                    actionTitle: isRebuild
+                        ? l.text("重建历史库", "Rebuild Archive")
+                        : l.text("清空历史", "Clear History"),
+                    language: l,
                     onCancel: { confirmClear = false },
                     onConfirm: {
                         confirmClear = false
-                        model.onClearHistory()
+                        if isRebuild {
+                            model.onRebuildHistory()
+                        } else {
+                            model.onClearHistory()
+                        }
                     }
                 )
             } else if let provider = keyEditor.removing {
@@ -451,7 +462,11 @@ import SwiftUI
                 Button(l.text("导出语料…", "Export dataset…"), action: model.onShowExport)
                     .buttonStyle(HTButtonStyle(primary: true))
                     .disabled(localCount == 0)
-                Button(l.text("清空历史…", "Clear History…")) { confirmClear = true }
+                Button(model.historyIndex.isEmpty && model.historyError != nil
+                       ? (model.cloud.canRestoreHistoryFromCloud
+                          ? l.text("重建并从云端恢复…", "Rebuild & Restore…")
+                          : l.text("重建历史库…", "Rebuild Archive…"))
+                       : l.text("清空历史…", "Clear History…")) { confirmClear = true }
                     .disabled(model.historyIndex.isEmpty && model.historyError == nil)
             }
             if let error = model.historyError { Text(error).foregroundStyle(.red) }

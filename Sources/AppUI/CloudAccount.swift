@@ -112,6 +112,9 @@ import SessionCore
     /// Device filters appear only with two or more devices on the account.
     public var hasSeveralDevices: Bool { signedIn && activeDevices.count >= 2 }
     public var historySyncOn: Bool { account?.historySync == true }
+    public var canRestoreHistoryFromCloud: Bool {
+        signedIn && (historySyncOn || account?.consentVersion(.historySync) != nil)
+    }
     public var dictionarySyncActive: Bool { signedIn && dictionarySyncWanted && featureAvailable(.dictionarySync) }
 
     public func resendRemainingSeconds(at now: Date = Date()) -> Int {
@@ -404,6 +407,18 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
         }
         history.onLocalMutation = { [weak self] in
             self?.scheduleSync()
+        }
+        history.onArchiveRebuilt = { [weak self] in
+            guard let self else { return }
+            self.historySync?.prepareArchiveRestore()
+            guard self.cloud.signedIn else { return }
+            if self.cloud.historySyncOn {
+                if let engine = self.engine {
+                    Task { await engine.syncNow(.manual) }
+                }
+            } else if self.cloud.account?.consentVersion(.historySync) != nil {
+                Task { await self.restoreCloudHistoryAfterArchiveRebuild() }
+            }
         }
         activation = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil,
                                                             queue: .main) { [weak self] _ in
@@ -1335,6 +1350,19 @@ final class MacHistorySyncStore: HistorySyncStore, @unchecked Sendable {
             self?.refresh()
             if let engine = self?.engine { Task { await engine.syncNow(.manual) } }
         }
+    }
+
+    private func restoreCloudHistoryAfterArchiveRebuild() async {
+        guard let historySync else { return }
+        do {
+            guard await requireConsent(.historySync) else { return }
+            try await historySync.enable(restoreOwnHistory: true)
+            await engine?.syncNow(.manual)
+        } catch {
+            cloud.notice = (CloudErrorMapping.dictationError(error) as? DictationError)?.description(in: model.settings.interfaceLanguage)
+                ?? error.localizedDescription
+        }
+        refresh()
     }
 
     private func setHistorySync(_ enabled: Bool, removeCopies: Bool) async {

@@ -73,6 +73,7 @@ import SwiftUI
     public var onStartMode: (DictationMode) -> Void = { _ in }
     public var onCheckUpdates: () -> Void = {}
     public var onClearHistory: () -> Void = {}
+    public var onRebuildHistory: () -> Void = {}
     public var onClearOfflineCache: () -> Void = {}
     public var onDownloadZipformer: () -> Void = {}
     public var onCancelZipformerDownload: () -> Void = {}

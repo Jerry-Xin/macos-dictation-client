@@ -49,11 +49,23 @@ public struct HistorySync: Sendable {
 
     /// Turns sync on for this device (the `history_sync` consent must already be granted) and
     /// uploads every local record on the next run.
-    public func enable() async throws {
+    public func enable(restoreOwnHistory: Bool = false) async throws {
         try await client.setHistorySync(true)
         state.update {
             $0.uploaded = [:]
             $0.historyCursor = 0
+            $0.restoreOwnHistoryOnNextPull = restoreOwnHistory
+        }
+    }
+
+    /// Marks the sync state so the next sync pass pulls the full cloud history from cursor 0,
+    /// including text records originally uploaded by this device (e.g. after rebuilding an
+    /// unreadable local Secure Enclave archive on a migrated or re-signed machine).
+    public func prepareArchiveRestore() {
+        state.update {
+            $0.uploaded = [:]
+            $0.historyCursor = 0
+            $0.restoreOwnHistoryOnNextPull = true
         }
     }
 
@@ -71,6 +83,7 @@ public struct HistorySync: Sendable {
             $0.uploaded = [:]
             $0.pendingHistoryDeletes = [:]
             $0.historyCursor = 0
+            $0.restoreOwnHistoryOnNextPull = false
         }
     }
 
@@ -131,27 +144,45 @@ public struct HistorySync: Sendable {
     }
 
     func pull(_ report: inout HistorySyncReport) async throws {
-        var cursor = state.state.historyCursor
+        let includeOwnDevice = state.state.restoreOwnHistoryOnNextPull
+        var cursor = includeOwnDevice ? 0 : state.state.historyCursor
         while true {
             let page = try await client.pull("history", cursor: cursor, limit: 500, as: LossyRemoteHistory.self)
             var upserts: [HistoryEntry] = [], deletions: [UUID] = []
+            var restoredOwnPrints: [UUID: String] = [:]
+            var deletedOwnIDs: [UUID] = []
             for change in page.changes {
                 guard let remote = change.value else { report.skipped += 1; continue }
-                guard remote.deviceId.lowercased() != deviceID.uuidString.lowercased() else { continue }
+                let isOwnDevice = remote.deviceId.lowercased() == deviceID.uuidString.lowercased()
+                if isOwnDevice && !includeOwnDevice { continue }
                 if remote.deleted == true {
-                    if let id = UUID(uuidString: remote.id) { deletions.append(id) }
+                    if let id = UUID(uuidString: remote.id) {
+                        deletions.append(id)
+                        if isOwnDevice { deletedOwnIDs.append(id) }
+                    }
                     continue
                 }
                 guard let entry = Self.local(remote, fallbackProvider: fallbackProvider) else { report.skipped += 1; continue }
                 upserts.append(entry)
+                if isOwnDevice {
+                    restoredOwnPrints[entry.id] = Self.fingerprint(Self.remote(entry, device: deviceID))
+                }
             }
             if !deletions.isEmpty { try await store.deleteRemote(deletions) }
             if !upserts.isEmpty { try await store.saveRemote(upserts) }
             report.pulled += upserts.count
             report.removed += deletions.count
             cursor = page.cursor
-            state.update { $0.historyCursor = cursor }
-            if !page.hasMore || page.changes.isEmpty { break }
+            let finished = !page.hasMore || page.changes.isEmpty
+            state.update { s in
+                for (id, print) in restoredOwnPrints { s.uploaded[id] = print }
+                for id in deletedOwnIDs { s.uploaded[id] = nil }
+                s.historyCursor = cursor
+                if finished && includeOwnDevice {
+                    s.restoreOwnHistoryOnNextPull = false
+                }
+            }
+            if finished { break }
         }
     }
 

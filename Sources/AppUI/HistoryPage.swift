@@ -218,6 +218,7 @@ struct HistoryPage: View {
     @State private var details: HistoryEntry?
     @State private var retry: HistoryEntry?
     @State private var removing: HistoryEntry?
+    @State private var confirmRebuild = false
     private var l: InterfaceLanguage { model.settings.interfaceLanguage }
 
     private var showDeviceFilter: Bool {
@@ -279,7 +280,20 @@ struct HistoryPage: View {
                     deviceFilterMenu
                 }
             }
-            if let error = model.historyError { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if let error = model.historyError {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    if model.historyIndex.isEmpty {
+                        Button(model.cloud.canRestoreHistoryFromCloud
+                               ? l.text("重建并从云端恢复…", "Rebuild & Restore from Cloud…")
+                               : l.text("重建本机历史库…", "Rebuild Local History…")) {
+                            confirmRebuild = true
+                        }
+                        .buttonStyle(HTButtonStyle(primary: true))
+                        .disabled(model.loadingHistory)
+                    }
+                }
+            }
             records
         }
         .padding(.horizontal, 24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -288,6 +302,28 @@ struct HistoryPage: View {
         }
         .sheet(item: $retry) { item in
             RetryView(entry: item, model: model)
+        }
+        .disabled(confirmRebuild)
+        .accessibilityHidden(confirmRebuild)
+        .overlay {
+            if confirmRebuild {
+                ConfirmationHUD(
+                    title: model.cloud.canRestoreHistoryFromCloud
+                        ? l.text("重建无法解密的本机历史归档，并从云端自动恢复已同步的历史文字记录？词典保持不变。",
+                                 "Rebuild the unreadable local history archive and automatically restore your cloud-synced text history? Your dictionary will be kept.")
+                        : l.text("清理本机无法解密的旧历史归档并用当前设备密钥重新初始化？词典保持不变。",
+                                 "Clear the unreadable local history archive and reinitialize it with a new device key? Your dictionary will be kept."),
+                    actionTitle: model.cloud.canRestoreHistoryFromCloud
+                        ? l.text("重建并恢复", "Rebuild & Restore")
+                        : l.text("重建历史库", "Rebuild Archive"),
+                    language: l,
+                    onCancel: { confirmRebuild = false },
+                    onConfirm: {
+                        confirmRebuild = false
+                        model.onRebuildHistory()
+                    }
+                )
+            }
         }
         .alert(l.text("删除这条转录？", "Delete transcript?"),
                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
