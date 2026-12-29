@@ -479,6 +479,42 @@ final class StreamingAndGestureTests: XCTestCase {
         XCTAssertEqual(deleteKeyDowns, rawLongDraft.count)
         XCTAssertEqual(unicodeText, polishedLong)
     }
+
+    @MainActor
+    func testShortSuffixPolishUsesUnifiedCGEventPipelineWithoutDroppingCharacters() async throws {
+        let targeting = MacTextTargeting()
+        var virtualEditor = ""
+        targeting.simulatedStreamingFocusValid = { true }
+        var postedEvents: [CGEvent] = []
+        targeting.keyboardEventPoster = { event in
+            postedEvents.append(event)
+            guard event.type == .keyDown else { return }
+            let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            if keyCode == kVK_Delete {
+                if !virtualEditor.isEmpty { virtualEditor.removeLast() }
+            } else {
+                var len = 0
+                var buf = [UniChar](repeating: 0, count: 64)
+                event.keyboardGetUnicodeString(maxStringLength: buf.count, actualStringLength: &len, unicodeString: &buf)
+                virtualEditor += String(decoding: buf.prefix(len), as: UTF16.self)
+            }
+        }
+
+        // Non-web native/Electron controlled editor where a short <= 32-char suffix changes on post-polish
+        let anchor = FocusAnchor(id: UUID(), appName: "ControlledEditor", bundleIdentifier: "com.example.controlled", isEditable: true)
+        XCTAssertTrue(targeting.beginStreaming(at: anchor))
+
+        let draft = "第二次按下快捷键之后看看后处理结果"
+        targeting.updateStreaming(StreamingTranscript(committed: draft, tail: ""))
+        XCTAssertEqual(virtualEditor, draft)
+        postedEvents.removeAll()
+
+        let polished = "第二次按下快捷键之后，看看后处理后的完整结果。"
+        let delivery = await targeting.finishStreaming(polished)
+        XCTAssertEqual(delivery, .inserted)
+        XCTAssertEqual(virtualEditor, polished, "Short suffix polish must keep every character via CGEvent Backspace + Unicode typing")
+        XCTAssertGreaterThan(postedEvents.count, 0)
+    }
 }
 
 // MARK: - Test Doubles

@@ -147,7 +147,12 @@ public final class MacAudioRecorder: AudioRecorder {
     }
 
     public func flushStreamingChunk() -> Data? {
-        streamProcessor?.flushRemaining()
+        if let engine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            self.engine = nil
+        }
+        return streamProcessor?.flushRemaining()
     }
 
     private func removeObservers() {
@@ -251,9 +256,7 @@ public final class LiveStreamProcessor: @unchecked Sendable {
                 }
             }
             if let tail = framer.flush(), !tail.isEmpty {
-                let bytes = RealtimeAudio.data(tail)
-                onChunk?(bytes)
-                tailData = bytes
+                tailData = RealtimeAudio.data(tail)
             }
         }
         return tailData

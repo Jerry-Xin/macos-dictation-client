@@ -249,6 +249,8 @@ private actor LiveRealtimeBridge {
         let request: RealtimeRequest
         let route: ServiceRoute?
         let offlineEngine: OfflineEngine?
+        let pcmContinuation: AsyncStream<Data>.Continuation
+        var pcmFeedTask: Task<Void, Never>?
         var openTask: Task<Void, Never>?
         var updatesTask: Task<Void, Never>?
         var directFieldStreaming: Bool
@@ -263,6 +265,14 @@ private actor LiveRealtimeBridge {
             self.route = route
             self.offlineEngine = offlineEngine
             self.directFieldStreaming = directFieldStreaming
+            let (stream, continuation) = AsyncStream<Data>.makeStream()
+            self.pcmContinuation = continuation
+            let bridge = self.bridge
+            self.pcmFeedTask = Task {
+                for await chunk in stream {
+                    await bridge.enqueue(chunk)
+                }
+            }
         }
     }
 
@@ -712,8 +722,11 @@ private actor LiveRealtimeBridge {
             directFieldStreaming: canDirectStream
         )
         let bridge = rtState.bridge
+        let pcmContinuation = rtState.pcmContinuation
         recorder.onStreamingChunk = { chunk in
-            Task { await bridge.enqueue(chunk) }
+            if !chunk.isEmpty {
+                pcmContinuation.yield(chunk)
+            }
         }
 
         let sessionID = pending.id
@@ -819,14 +832,16 @@ private actor LiveRealtimeBridge {
         guard snapshot.phase == .recording, var current = session else { return }
         timer?.cancel()
         recordingStart = nil
+        if let rt = current.realtime {
+            if let tailChunk = recorder.flushStreamingChunk(), !tailChunk.isEmpty {
+                rt.pcmContinuation.yield(tailChunk)
+            }
+            rt.pcmContinuation.finish()
+        }
+        recorder.onStreamingChunk = nil
         if recorder.hasDetectedWhisper {
             current.detectedWhisper = true
             session = current
-        }
-        recorder.onStreamingChunk = nil
-        if let rt = current.realtime, let tailChunk = recorder.flushStreamingChunk(), !tailChunk.isEmpty {
-            let bridge = rt.bridge
-            Task { await bridge.enqueue(tailChunk) }
         }
         do {
             let convert = try recorder.detachRecording()
@@ -927,6 +942,7 @@ private actor LiveRealtimeBridge {
             guard let self, !Task.isCancelled, let current = self.session, current.id == sessionID else { return }
             do {
                 _ = await rt.openTask?.value
+                await rt.pcmFeedTask?.value
                 guard !Task.isCancelled, self.session?.id == sessionID else { return }
                 let rtResult = try await rt.bridge.finish()
                 _ = await rt.updatesTask?.value
@@ -1350,6 +1366,8 @@ private actor LiveRealtimeBridge {
     private func teardownActiveRealtime(removingStreamedDraft: Bool) {
         recorder.onStreamingChunk = nil
         if let rt = session?.realtime {
+            rt.pcmContinuation.finish()
+            rt.pcmFeedTask?.cancel()
             rt.openTask?.cancel()
             rt.updatesTask?.cancel()
             let bridge = rt.bridge

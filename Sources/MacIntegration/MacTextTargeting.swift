@@ -609,8 +609,18 @@ public final class MacTextTargeting: StreamingTextTargeting {
     }
 
     public func updateStreaming(_ text: StreamingTranscript) {
-        guard let state = streamingState, !state.disturbed else { return }
+        guard let state = streamingState, !state.disturbed, !state.finishing else { return }
         state.latestTranscript = text
+        guard state.flushTask == nil else { return }
+        scheduleOrRunStreamingFlush(state)
+    }
+
+    private func scheduleOrRunStreamingFlush(_ state: StreamingSessionState) {
+        guard streamingState === state,
+              !state.disturbed,
+              !state.finishing,
+              state.flushTask == nil,
+              state.latestTranscript != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = now - state.lastFlushAt
         if elapsed >= Self.streamingThrottleInterval {
@@ -632,15 +642,29 @@ public final class MacTextTargeting: StreamingTextTargeting {
     }
 
     public func finishStreaming(_ final: String) async -> DeliveryResult {
-        guard let state = streamingState else { return .previewRequired }
+        guard let state = streamingState, !state.finishing else { return .previewRequired }
+        state.finishing = true
+        state.throttleTimer?.invalidate()
+        state.throttleTimer = nil
+        if let inFlight = state.flushTask {
+            await inFlight.value
+            if !state.simulated && keyboardEventPoster == nil {
+                await waitForDelivery(milliseconds: 2)
+            }
+        }
         teardownStreamingMonitors(state)
-        streamingState = nil
+        if streamingState === state {
+            streamingState = nil
+        }
         guard !Task.isCancelled else { return .previewRequired }
 
         if final.isEmpty {
             if !state.disturbed, isStreamingFocusValid(state) {
                 let undo = state.plan.removeAll()
-                postStreamingEvents(Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false))
+                if undo.deleteCount > 0 {
+                    let events = Self.makeStreamingEvents(deleteCount: undo.deleteCount, insert: "", allowNewlines: false)
+                    await postPacedStreamingEvents(events, simulated: state.simulated)
+                }
             }
             return .inserted
         }
@@ -654,7 +678,7 @@ public final class MacTextTargeting: StreamingTextTargeting {
         let edit = state.plan.finish(final)
         if edit.isEmpty {
             if !state.simulated {
-                armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: false)
+                armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: true)
             }
             return .inserted
         }
@@ -662,19 +686,11 @@ public final class MacTextTargeting: StreamingTextTargeting {
         delivering = true
         defer { delivering = false }
 
-        // Path A: Native verified AXSelectedText suffix replacement with mandatory read-back check.
-        if !state.simulated,
-           !state.target.web,
-           let outcome = await tryNativeSelectedTextSuffixFix(edit: edit, previouslyWritten: previouslyWritten, final: final, target: state.target) {
-            if outcome == .inserted {
-                armCorrectionObservation(for: final, in: state.target, awaitingPasteReadback: false)
-            }
-            return outcome
-        }
-
-        // Path B: Single-line edits always stay in the FIFO Unicode CGEvent stream (never touching NSPasteboard,
-        // eliminating any race with old clipboard contents). Only multi-line edits use paced Backspace drain +
-        // verified clipboard paste so '\n' never triggers IM Enter-to-send.
+        // Always finish on the unified CGEvent keyboard pipeline used during live streaming:
+        // controlled DOM / Electron / RichText editors can acknowledge AXSelectedText mutations
+        // synchronously at delay=0 and then discard or revert them on their next render tick (<105 ms),
+        // losing polished characters. Single-line edits stay strictly in paced FIFO Unicode CGEvents
+        // (never touching NSPasteboard); multi-line edits drain Backspaces first and paste via Cmd+V.
         guard !state.disturbed,
               isStreamingFocusValid(state),
               state.simulated || keyboardEventPoster != nil || CGPreflightPostEventAccess() else {
@@ -703,6 +719,9 @@ public final class MacTextTargeting: StreamingTextTargeting {
                 }
                 return pasteOutcome
             } else {
+                if edit.deleteCount > 0 && !state.simulated && keyboardEventPoster == nil {
+                    await waitForDelivery(milliseconds: 2)
+                }
                 let insertEvents = Self.makeStreamingEvents(
                     deleteCount: 0,
                     insert: edit.insert,
@@ -719,9 +738,20 @@ public final class MacTextTargeting: StreamingTextTargeting {
     }
 
     public func abortStreaming(removingText: Bool) async {
-        guard let state = streamingState else { return }
+        guard let state = streamingState, !state.finishing else { return }
+        state.finishing = true
+        state.throttleTimer?.invalidate()
+        state.throttleTimer = nil
+        if let inFlight = state.flushTask {
+            await inFlight.value
+            if !state.simulated && keyboardEventPoster == nil {
+                await waitForDelivery(milliseconds: 2)
+            }
+        }
         teardownStreamingMonitors(state)
-        streamingState = nil
+        if streamingState === state {
+            streamingState = nil
+        }
         if removingText, !state.disturbed, isStreamingFocusValid(state) {
             let undo = state.plan.removeAll()
             if undo.deleteCount > 0 {
@@ -732,9 +762,20 @@ public final class MacTextTargeting: StreamingTextTargeting {
     }
 
     public func retractStreamingForBatchFallback() async -> Bool {
-        guard let state = streamingState else { return false }
+        guard let state = streamingState, !state.finishing else { return false }
+        state.finishing = true
+        state.throttleTimer?.invalidate()
+        state.throttleTimer = nil
+        if let inFlight = state.flushTask {
+            await inFlight.value
+            if !state.simulated && keyboardEventPoster == nil {
+                await waitForDelivery(milliseconds: 2)
+            }
+        }
         teardownStreamingMonitors(state)
-        streamingState = nil
+        if streamingState === state {
+            streamingState = nil
+        }
         guard !state.disturbed, isStreamingFocusValid(state) else { return false }
         let undo = state.plan.removeAll()
         if undo.deleteCount > 0 {
@@ -753,6 +794,9 @@ public final class MacTextTargeting: StreamingTextTargeting {
 
     private func teardownStreamingState() {
         if let state = streamingState {
+            state.finishing = true
+            state.flushTask?.cancel()
+            state.flushTask = nil
             teardownStreamingMonitors(state)
             streamingState = nil
         }
@@ -812,6 +856,8 @@ public final class MacTextTargeting: StreamingTextTargeting {
     private func flushStreamingTick() {
         guard let state = streamingState,
               !state.disturbed,
+              !state.finishing,
+              state.flushTask == nil,
               let latest = state.latestTranscript else { return }
         guard isStreamingFocusValid(state) else {
             noteStreamingDisturbance(reason: "focus_invalid")
@@ -819,8 +865,27 @@ public final class MacTextTargeting: StreamingTextTargeting {
         }
         guard let edit = state.plan.update(latest.text) else { return }
         let events = Self.makeStreamingEvents(deleteCount: edit.deleteCount, insert: edit.insert, allowNewlines: false)
-        postStreamingEvents(events)
-        state.lastFlushAt = ProcessInfo.processInfo.systemUptime
+        if state.simulated || keyboardEventPoster != nil || events.count <= 2 {
+            postStreamingEvents(events)
+            state.lastFlushAt = ProcessInfo.processInfo.systemUptime
+        } else {
+            let consumedText = latest.text
+            state.flushTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.postPacedStreamingEvents(events, simulated: state.simulated) {
+                    state.disturbed || Task.isCancelled
+                }
+                state.flushTask = nil
+                state.lastFlushAt = ProcessInfo.processInfo.systemUptime
+                if self.streamingState === state,
+                   !state.disturbed,
+                   !state.finishing,
+                   let newest = state.latestTranscript,
+                   newest.text != consumedText {
+                    self.scheduleOrRunStreamingFlush(state)
+                }
+            }
+        }
     }
 
     private func isStreamingFocusValid(_ state: StreamingSessionState) -> Bool {
@@ -845,66 +910,6 @@ public final class MacTextTargeting: StreamingTextTargeting {
             return nil
         }
         return current
-    }
-
-    private func tryNativeSelectedTextSuffixFix(
-        edit: TextEdit,
-        previouslyWritten: String,
-        final: String,
-        target: Snapshot
-    ) async -> DeliveryResult? {
-        guard let current = currentStreamingFocus(target),
-              isSettable(kAXSelectedTextRangeAttribute, in: current.field),
-              isSettable(kAXSelectedTextAttribute, in: current.field),
-              let caret = selectionRange(in: current.field),
-              caret.length == 0 else {
-            return nil
-        }
-        let deletedSuffix = String(previouslyWritten.suffix(edit.deleteCount))
-        let deleteUTF16 = deletedSuffix.utf16.count
-        guard caret.location >= deleteUTF16 else { return nil }
-        let replaceStart = caret.location - deleteUTF16
-        if deleteUTF16 > 0 {
-            let info = textInfo(in: current.field)
-            guard readText(in: current.field, range: CFRange(location: replaceStart, length: deleteUTF16), info: info) == deletedSuffix else {
-                return nil
-            }
-            var range = CFRange(location: replaceStart, length: deleteUTF16)
-            guard let rangeValue = AXValueCreate(.cfRange, &range),
-                  AXUIElementSetAttributeValue(current.field, kAXSelectedTextRangeAttribute as CFString, rangeValue) == .success,
-                  let selected = selectionRange(in: current.field),
-                  selected.location == replaceStart,
-                  selected.length == deleteUTF16 else {
-                return nil
-            }
-        }
-        let status = AXUIElementSetAttributeValue(current.field, kAXSelectedTextAttribute as CFString, edit.insert as CFString)
-        if status != .success {
-            return canUsePasteAfterSelectedTextError(status) ? nil : .unknown
-        }
-        // Mandatory read-back verification (`Mac V1.2 §3.4` / Sprint 0): never double-write if unconfirmed.
-        let insertedLen = edit.insert.utf16.count
-        for delay in [0, 80] {
-            if delay > 0 { await waitForDelivery(milliseconds: delay) }
-            guard let checkFocus = currentStreamingFocus(target) else { return .unknown }
-            if insertedLen == 0 {
-                if let afterCaret = selectionRange(in: checkFocus.field),
-                   afterCaret.location == replaceStart && afterCaret.length == 0 {
-                    return .inserted
-                }
-            } else {
-                let info = textInfo(in: checkFocus.field)
-                if readText(in: checkFocus.field, range: CFRange(location: replaceStart, length: insertedLen), info: info) == edit.insert {
-                    return .inserted
-                }
-            }
-            if let before = target.textAtCapture,
-               let after = boundedEditorContents(in: checkFocus.field, readWebChildren: false),
-               editorReceipt(final, before: before, after: after, range: target.state.selection).confirmsInsertion {
-                return .inserted
-            }
-        }
-        return .unknown
     }
 
     private func waitForBackspaceDrain(
@@ -1017,23 +1022,29 @@ public final class MacTextTargeting: StreamingTextTargeting {
         }
     }
 
-    /// Posts CGEvent batches with brief pacing every 12 key pairs during real HID injection so
-    /// 100+ Backspace bursts on long dictations never overflow WindowServer or Electron event queues.
-    private func postPacedStreamingEvents(_ events: [CGEvent], simulated: Bool) async {
-        if simulated || keyboardEventPoster != nil || events.count <= 24 {
+    /// Posts CGEvent key pairs (`keyDown` + `keyUp`) with ~2 ms pacing during real HID injection
+    /// (matching Sprint 0's 1.5 ms per-key-pair pacing across AppKit, WebKit, and Electron editors)
+    /// so neither Backspace bursts nor chunked Unicode typing events are dropped or coalesced.
+    private func postPacedStreamingEvents(
+        _ events: [CGEvent],
+        simulated: Bool,
+        abortWhen: (() -> Bool)? = nil
+    ) async {
+        if simulated || keyboardEventPoster != nil || events.count <= 2 {
             postStreamingEvents(events)
             return
         }
-        let batchSize = 24 // 12 keyDown/keyUp pairs per slice
+        let batchSize = 2 // 1 keyDown/keyUp pair per slice
         var index = 0
         while index < events.count {
+            if abortWhen?() == true { return }
             let end = min(index + batchSize, events.count)
             for i in index..<end {
                 events[i].post(tap: .cgSessionEventTap)
             }
             index = end
             if index < events.count {
-                await waitForDelivery(milliseconds: 6)
+                await waitForDelivery(milliseconds: 2)
             }
         }
     }
@@ -1434,10 +1445,12 @@ public final class MacTextTargeting: StreamingTextTargeting {
         var plan = StreamingTextPlan()
         var latestTranscript: StreamingTranscript?
         var throttleTimer: Timer?
+        var flushTask: Task<Void, Never>?
         var lastFlushAt: TimeInterval = 0
         var eventMonitor: Any?
         var localMonitor: Any?
         var disturbed = false
+        var finishing = false
 
         init(anchor: FocusAnchor, target: Snapshot, simulated: Bool = false) {
             self.anchor = anchor

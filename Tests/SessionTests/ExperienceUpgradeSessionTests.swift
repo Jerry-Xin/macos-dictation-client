@@ -1,4 +1,5 @@
 import AppUI
+import AudioCapture
 import CryptoKit
 import DictationContracts
 import Foundation
@@ -76,6 +77,68 @@ final class ExperienceUpgradeSessionTests: XCTestCase {
         XCTAssertEqual(completes.count, 1)
         XCTAssertEqual(begins.first, completes.first?.0)
         XCTAssertEqual(completes.first?.1.text, "今天下午 3:00 开会。")
+    }
+
+    @MainActor func testStopDrainsAllStreamingChunksAndTailInStrictFIFOOrderBeforeFinish() async throws {
+        // 1. Verify LiveStreamProcessor emits full 100 ms frames via onChunk and returns the < 100 ms tail once (zero duplication).
+        let emittedFrames = LockedBox<[Data]>([])
+        let processor = try LiveStreamProcessor(sourceRate: 48_000) { frame in
+            emittedFrames.withValue { $0.append(frame) }
+        }
+        // 250 ms at 48 kHz = 12,000 float samples -> 2 full 100 ms (3,200 B) frames + ~1,600 B tail
+        let sine: [Float] = (0..<12_000).map { i in sin(Float(i) * 0.1) * 0.25 }
+        processor.enqueue(sine)
+        let tail = processor.flushRemaining()
+        XCTAssertEqual(emittedFrames.value.count, 2)
+        XCTAssertTrue(emittedFrames.value.allSatisfy { $0.count == RealtimeAudio.frameBytes })
+        let unwrappedTail = try XCTUnwrap(tail)
+        XCTAssertGreaterThan(unwrappedTail.count, 0)
+        XCTAssertLessThan(unwrappedTail.count, RealtimeAudio.frameBytes)
+
+        // 2. Verify SessionCoordinator.stop() drains every live chunk + tailChunk in exact FIFO sequence BEFORE finish().
+        let recorder = UpgradeRecorderDouble()
+        recorder.tailChunk = Data([99, 100])
+        let target = UpgradeStreamingTargetDouble()
+        target.anchor = FocusAnchor(appName: "Notes", bundleIdentifier: "com.apple.Notes", isEditable: true)
+
+        let rtSession = FakeRealtimeSession(
+            partials: [StreamingTranscript(committed: "测试尾音不丢字", tail: "")],
+            finalOutcome: .success(RealtimeResult(
+                rawTranscript: "测试尾音不丢字",
+                finalText: "测试尾音不丢字。",
+                models: ["qwen-audio-3.1-asr-flash-streaming", "qwen3.8-flash"]
+            ))
+        )
+        let rtProvider = FakeRealtimeProvider(session: rtSession)
+        let batchProvider = UpgradeBatchProviderDouble { _ in "" }
+
+        let coordinator = SessionCoordinator(
+            recorder: recorder,
+            target: target,
+            providers: [batchProvider],
+            realtimeProviders: [.qwen: rtProvider],
+            keyForProvider: { _ in "test-qwen-key" }
+        )
+
+        var settings = DictationSettings()
+        settings.provider = .qwen
+        settings.realtimeStreamingEnabled = true
+
+        coordinator.toggle(settings: settings)
+        XCTAssertEqual(coordinator.snapshot.phase, .recording)
+
+        for tag: UInt8 in 1...8 {
+            recorder.emitChunk(Data([tag]))
+        }
+        // Immediately press hotkey a second time to stop without artificial sleep:
+        // every queued chunk + tailChunk must still arrive in exact FIFO order before finish().
+        coordinator.toggle(settings: settings)
+        await waitCondition { coordinator.snapshot.phase == .idle }
+
+        let receivedBeforeFinish = await rtSession.chunksBeforeFinish
+        let expected = (1...8).map { Data([UInt8($0)]) } + [Data([99, 100])]
+        XCTAssertEqual(receivedBeforeFinish, expected, "Every live PCM frame plus the final <100ms tail must reach WebSocket in strict FIFO order before finish()")
+        XCTAssertEqual(target.finishedFinals, ["测试尾音不丢字。"])
     }
 
     @MainActor func testMidStreamWebSocketDisconnectRetractsDraftAndFallsBackToBatchWithSameEntryID() async throws {
@@ -505,9 +568,15 @@ private final class UpgradeRecorderDouble: AudioRecorder {
     var isWhispering = false
     var hasDetectedWhisper = false
     var onStreamingChunk: (@Sendable (Data) -> Void)?
+    var tailChunk: Data?
     var wav = Data([1, 2, 3, 4])
 
     func start() throws { starts += 1 }
+
+    func flushStreamingChunk() -> Data? {
+        defer { tailChunk = nil }
+        return tailChunk
+    }
 
     func stop() throws -> AudioRecording {
         stops += 1
@@ -602,6 +671,8 @@ private actor FakeRealtimeSession: RealtimeSpeechSession {
     private let continuation: AsyncStream<StreamingTranscript>.Continuation
     nonisolated let updates: AsyncStream<StreamingTranscript>
     private(set) var receivedChunkCount = 0
+    private(set) var chunksBeforeFinish: [Data] = []
+    private var finished = false
     private var emittedPartials = false
 
     init(partials: [StreamingTranscript], finalOutcome: Result<RealtimeResult, Error>) {
@@ -623,11 +694,15 @@ private actor FakeRealtimeSession: RealtimeSpeechSession {
     func send(_ pcm16k: Data) async throws {
         if !pcm16k.isEmpty {
             receivedChunkCount += 1
+            if !finished {
+                chunksBeforeFinish.append(pcm16k)
+            }
         }
         startEmitting()
     }
 
     func finish() async throws -> RealtimeResult {
+        finished = true
         startEmitting()
         continuation.finish()
         return try finalOutcome.get()
