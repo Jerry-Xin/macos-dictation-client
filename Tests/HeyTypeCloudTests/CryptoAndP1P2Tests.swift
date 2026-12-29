@@ -594,4 +594,69 @@ final class CryptoAndP1P2Tests: XCTestCase {
         XCTAssertEqual(store.matching(trigger: "hy", exact: true).first?.content, "会议纪要模板")
         XCTAssertEqual(store.matching(trigger: "yx", exact: true).first?.content, "contact@example.com")
     }
+
+    func testSyncEngineScheduleDoesNotCancelInFlightRun() async throws {
+        actor SlowHistoryStore: HistorySyncStore {
+            var calls = 0
+            var sawCancelled = false
+            func localEntries() async throws -> [HistoryEntry] {
+                calls += 1
+                if calls == 1 {
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    if Task.isCancelled { sawCancelled = true }
+                }
+                return []
+            }
+            func saveRemote(_ entries: [HistoryEntry]) async throws {}
+            func deleteRemote(_ ids: [UUID]) async throws {}
+            func removeAllRemote() async throws {}
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sync-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let syncState = SyncStateStore(root: dir.appendingPathComponent("Sync", isDirectory: true), userID: "u1")
+        let (client, _) = stubStack()
+        await client.account.setAccessTokenForTesting("tok", expiresAt: Date().addingTimeInterval(600).cloudMillis)
+
+        StubProtocol.install { req, _ in
+            switch (req.httpMethod ?? "", req.url?.path ?? "") {
+            case ("GET", "/v1/config"):
+                return .init(status: 200, json: [
+                    "features": ["history_sync": true, "dictionary_sync": true, "snippets_sync": true],
+                    "consent_versions": ["privacy": "v1"],
+                ])
+            case ("GET", "/v1/me"):
+                return .init(status: 200, json: [
+                    "user": ["id": "u1", "email": "a@example.com", "display_name": "", "created_at": 0],
+                    "device": ["id": "d1", "name": "Mac", "history_sync": true],
+                    "consents": ["privacy": "v1", "history_sync": "v1"],
+                ])
+            case ("GET", "/v1/sync/history"):
+                return .init(status: 200, json: ["changes": [], "cursor": 1, "has_more": false])
+            default:
+                return apiError(404, "not_found")
+            }
+        }
+
+        let slowStore = SlowHistoryStore()
+        let historySync = HistorySync(client: client, store: slowStore, state: syncState, deviceID: UUID())
+        let engine = SyncEngine(
+            client: client,
+            dictionary: nil,
+            history: historySync,
+            snippets: nil,
+            wanted: { (false, true, false) }
+        )
+
+        // Start immediate sync (`after: 0`), then re-schedule while the first run is mid-flight.
+        await engine.schedule(.manual, after: 0)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await engine.schedule(.foreground, after: 0)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let sawCancelled = await slowStore.sawCancelled
+        let calls = await slowStore.calls
+        XCTAssertFalse(sawCancelled, "Re-scheduling SyncEngine must not cancel an in-flight sync pass")
+        XCTAssertGreaterThanOrEqual(calls, 2, "Second immediate trigger should run cleanly after the first completes")
+    }
 }

@@ -294,7 +294,11 @@ final class TestDevice: @unchecked Sendable {
         history = MemoryHistoryStore()
     }
 
-    deinit { try? FileManager.default.removeItem(at: dir) }
+    deinit {
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
 
     @discardableResult
     func signIn(_ email: String) async throws -> SignInResult {

@@ -377,6 +377,8 @@ struct HomeAction {
                         if row.mode != .dictate { Divider().padding(.leading, 67) }
                         action(row.mode, row.icon, row.subtitle)
                     }
+                    Divider().padding(.leading, 67)
+                    commandBarRow
                 }
                 .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(HTTheme.line).allowsHitTesting(false) }
 
@@ -439,6 +441,45 @@ struct HomeAction {
                                     .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(HTTheme.line) }
                             }
                         }
+                    }
+                }
+                .font(.system(size: 12, weight: .medium))
+            }
+            .buttonStyle(.plain)
+            .help(l.text("编辑快捷键", "Edit shortcuts"))
+        }
+        .padding(16)
+    }
+
+    private var commandBarRow: some View {
+        let title = l.text("文字指令浮条", "Command Bar")
+        let subtitle = l.text("无需开口，静默改写选区、翻译、提问或输入 / 展开常用语", "Silently rewrite selections, translate, ask, or expand /snippets")
+        let binding = model.settings.commandBarShortcut ?? MacHotkeyMonitor.defaultCommandBarShortcut
+        return HStack(spacing: 10) {
+            Button { model.onOpenCommandBar() } label: {
+                HStack(spacing: 13) {
+                    Image(systemName: "command.square")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(HTTheme.accent)
+                        .frame(width: 38, height: 38)
+                        .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 12))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(HTTheme.ink)
+                        Text(subtitle).font(.system(size: 13)).foregroundStyle(HTTheme.muted)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(l.text("打开文字指令浮条", "Open Command Bar"))
+            .help(l.text("打开文字指令浮条", "Open Command Bar"))
+            Button { model.settingsPage = .shortcuts } label: {
+                HStack(spacing: 4) {
+                    ForEach(Array(binding.label.components(separatedBy: " + ").enumerated()), id: \.offset) { _, key in
+                        Text(key).padding(.horizontal, 8).frame(minHeight: 25)
+                            .background(HTTheme.rail, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(HTTheme.line) }
                     }
                 }
                 .font(.system(size: 12, weight: .medium))

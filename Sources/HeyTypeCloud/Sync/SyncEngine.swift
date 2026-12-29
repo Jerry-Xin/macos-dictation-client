@@ -35,6 +35,7 @@ public actor SyncEngine {
     /// Whether the user enabled each kind on this device/account.
     private let wanted: FullSettings
     private var pending: Task<Void, Never>?
+    private var active: Task<SyncStatus, Never>?
     private var running = false
     private var again = false
     public private(set) var status = SyncStatus()
@@ -73,18 +74,42 @@ public actor SyncEngine {
     }
 
     /// Runs after `delay` seconds; further triggers within the delay are merged (debounce).
+    /// Scheduling a new trigger never cancels an already-running `syncNow` pass mid-request.
     public func schedule(_ trigger: SyncTrigger, after delay: TimeInterval = 5) {
         pending?.cancel()
+        if delay <= 0 {
+            pending = nil
+            launchSync(trigger)
+            return
+        }
         pending = Task { [weak self] in
-            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            _ = await self?.syncNow(trigger)
+            await self?.fireScheduled(trigger)
+        }
+    }
+
+    private func fireScheduled(_ trigger: SyncTrigger) {
+        pending = nil
+        launchSync(trigger)
+    }
+
+    private func launchSync(_ trigger: SyncTrigger) {
+        if running {
+            again = true
+            return
+        }
+        active = Task { [weak self] in
+            guard let self else { return SyncStatus() }
+            return await self.syncNow(trigger)
         }
     }
 
     public func cancel() {
         pending?.cancel()
         pending = nil
+        active?.cancel()
+        active = nil
     }
 
     /// Fetches `/v1/config` and runs the enabled sync kinds once.

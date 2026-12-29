@@ -180,6 +180,9 @@ import SwiftUI
                 }
                 Spacer()
                 HStack(spacing: 8) {
+                    Button(l.text("打开浮条", "Open")) {
+                        model.onOpenCommandBar()
+                    }
                     ShortcutCaptureButton(
                         title: l.text("修改快捷键", "Change Shortcut"),
                         value: model.settings.commandBarShortcut ?? MacHotkeyMonitor.defaultCommandBarShortcut,
