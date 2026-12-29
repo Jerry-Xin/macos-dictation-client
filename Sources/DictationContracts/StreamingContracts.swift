@@ -136,7 +136,11 @@ public enum StreamingDiff {
 /// Decides what may be written into the field while the user speaks. No I/O: the caller performs each edit
 /// it gets, or drops the whole session.
 public struct StreamingTextPlan: Equatable, Sendable {
-    public static let maximumBacktrack = 10
+    public static let maximumBacktrack = 24
+    private static let continuationAnchorLength = 4
+    private static let maximumContinuationTailDrop = 6
+    private static let maximumAnchorShift = 16
+
     /// What this session has written into the field so far.
     public private(set) var written = ""
     /// A line break was reached: the rest is written once at the end.
@@ -144,7 +148,10 @@ public struct StreamingTextPlan: Equatable, Sendable {
 
     public init() {}
 
-    /// `nil` = nothing to do now. Never contains a line break and never deletes more than 10 characters.
+    /// `nil` = nothing to do now. Never contains a line break and never deletes more than `maximumBacktrack` characters.
+    /// When an upstream model retroactively inserts punctuation or revises a homophone deeper than `maximumBacktrack`
+    /// while the user keeps speaking, anchors on the recent tail of `written` so newly spoken words keep streaming
+    /// live and defers the deep prefix repair to `finish(_:)`.
     public mutating func update(_ text: String) -> TextEdit? {
         var visible = text
         if let newline = text.firstIndex(where: \.isNewline) {
@@ -154,11 +161,46 @@ public struct StreamingTextPlan: Equatable, Sendable {
             isPaused = false
         }
         let edit = StreamingDiff.edit(from: written, to: visible)
-        // A long revision waits for the final correction instead of making the text jump.
-        guard !edit.isEmpty, edit.deleteCount <= Self.maximumBacktrack else { return nil }
-        // The next character may still join the last one (combining marks, emoji sequences).
-        written = visible
-        return edit
+        guard !edit.isEmpty else { return nil }
+        if edit.deleteCount <= Self.maximumBacktrack {
+            // The next character may still join the last one (combining marks, emoji sequences).
+            written = visible
+            return edit
+        }
+        if let tailEdit = Self.continuationTailEdit(from: written, to: visible) {
+            written = tailEdit.applied(to: written)
+            return tailEdit
+        }
+        return nil
+    }
+
+    private static func continuationTailEdit(from old: String, to new: String) -> TextEdit? {
+        let oldChars = Array(old)
+        let newChars = Array(new)
+        let anchorLen = continuationAnchorLength
+        guard oldChars.count >= anchorLen, newChars.count >= anchorLen else { return nil }
+
+        let maxDrop = min(maximumContinuationTailDrop, oldChars.count - anchorLen)
+        for tailDrop in 0...maxDrop {
+            let anchorEnd = oldChars.count - tailDrop
+            let anchorStart = anchorEnd - anchorLen
+            let anchor = oldChars[anchorStart..<anchorEnd]
+
+            let minStart = max(0, anchorStart - maximumAnchorShift)
+            let maxStart = min(newChars.count - anchorLen, anchorStart + maximumAnchorShift)
+            guard minStart <= maxStart else { continue }
+
+            var candidate = maxStart
+            while candidate >= minStart {
+                if newChars[candidate..<(candidate + anchorLen)].elementsEqual(anchor) {
+                    let insertSlice = newChars[(candidate + anchorLen)...]
+                    guard insertSlice.count > tailDrop else { break }
+                    return TextEdit(deleteCount: tailDrop, insert: String(insertSlice))
+                }
+                candidate -= 1
+            }
+        }
+        return nil
     }
 
     /// The correction after the user stops, without a limit on its length.

@@ -86,17 +86,22 @@ final class StreamingAndGestureTests: XCTestCase {
         targeting.updateStreaming(StreamingTranscript(committed: "今天👍🏻", tail: "定稿"))
         XCTAssertEqual(virtualEditor, "今天👍🏻定稿")
 
-        // > 10-char backtrack is deferred during speech, then applied cleanly on finishStreaming
+        // > 24-char completely unrelated rewrite is deferred during speech, while continuing tail speech never freezes
         try? await Task.sleep(for: .milliseconds(115))
-        let longReplacement = "这是一段超过十个字符回退上限的全新润色终稿。"
-        let shortFirst = "铺垫超过十个字的草稿内容"
+        let longReplacement = "这是一段超过二十四个字符回退上限的全新润色终稿。"
+        let shortFirst = "铺垫超过二十四个字符回退上限的完整临时语音流草稿内容测试"
         targeting.updateStreaming(StreamingTranscript(committed: "", tail: "今天👍🏻" + shortFirst))
         XCTAssertEqual(virtualEditor, "今天👍🏻" + shortFirst)
 
         try? await Task.sleep(for: .milliseconds(115))
+        // Early comma inserted > 24 chars back while speaker adds "继续吐字" at the tail must keep typing live!
+        targeting.updateStreaming(StreamingTranscript(committed: "", tail: "今天，👍🏻" + shortFirst + "继续吐字"))
+        XCTAssertEqual(virtualEditor, "今天👍🏻" + shortFirst + "继续吐字")
+
+        try? await Task.sleep(for: .milliseconds(115))
         targeting.updateStreaming(StreamingTranscript(committed: longReplacement, tail: ""))
-        // Must still hold previous text during live speech because deleteCount > 10
-        XCTAssertEqual(virtualEditor, "今天👍🏻" + shortFirst)
+        // Completely unrelated whole-sentence rewrite waits until finishStreaming
+        XCTAssertEqual(virtualEditor, "今天👍🏻" + shortFirst + "继续吐字")
 
         let outcome = await targeting.finishStreaming(longReplacement)
         XCTAssertEqual(outcome, .inserted)

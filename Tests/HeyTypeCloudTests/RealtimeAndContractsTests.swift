@@ -19,15 +19,43 @@ final class RealtimeAndContractsTests: XCTestCase {
         XCTAssertEqual(edit2.deleteCount, 3)
         XCTAssertEqual(edit2.applied(to: "家庭👨‍👩‍👧测试"), "家庭👨‍👩‍👧‍👦完成")
 
-        // StreamingTextPlan: <= 10 backtrack allowed during speech; > 10 waits until finish; newlines pause live typing!
+        // StreamingTextPlan: <= 24 backtrack allowed during speech; completely unrelated > 24 rewrite waits until finish;
+        // deep early punctuation/homophone revision (> 24 chars back) continues streaming newly spoken tail without freezing!
         var plan = StreamingTextPlan()
         XCTAssertEqual(plan.update("明天周三下午"), TextEdit(deleteCount: 0, insert: "明天周三下午"))
         XCTAssertEqual(plan.update("明天周四下午三点在三楼会议室"), TextEdit(deleteCount: 3, insert: "四下午三点在三楼会议室"))
         XCTAssertEqual(plan.written, "明天周四下午三点在三楼会议室")
 
-        // Over 10 characters backtrack (14 chars) is deferred during live speech
-        XCTAssertNil(plan.update("完全重写整段话超过十个字回退"))
-        XCTAssertEqual(plan.written, "明天周四下午三点在三楼会议室")
+        // Mid-clause comma insertion 14 chars back (`<= 24`) updates live in-place
+        XCTAssertEqual(
+            plan.update("明天，周四下午三点在三楼会议室讨论项目"),
+            TextEdit(deleteCount: 12, insert: "，周四下午三点在三楼会议室讨论项目")
+        )
+        XCTAssertEqual(plan.written, "明天，周四下午三点在三楼会议室讨论项目")
+
+        // Completely unrelated > 24 characters rewrite is deferred during live speech
+        var rewritePlan = StreamingTextPlan()
+        _ = rewritePlan.update("一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未")
+        XCTAssertNil(rewritePlan.update("完全重写整段话没有任何相同锚点所以等待最终定稿一次性修正"))
+        XCTAssertEqual(rewritePlan.written, "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未")
+
+        // Deep early comma/homophone revision (> 24 chars back) while speaker keeps talking MUST NOT freeze live output!
+        var longPlan = StreamingTextPlan()
+        let initialLong = "我们今天测试一下新版可户端流式输出的效果看看为什么前面输出一小段文字"
+        XCTAssertEqual(longPlan.update(initialLong), TextEdit(deleteCount: 0, insert: initialLong))
+        // Model retroactively adds a comma 30 chars back AND fixes "可户端" -> "客户端", while speaker says "之后还会继续出字"
+        let continued1 = "我们今天，测试一下新版客户端流式输出的效果看看为什么前面输出一小段文字之后"
+        let contEdit1 = longPlan.update(continued1)
+        XCTAssertEqual(contEdit1, TextEdit(deleteCount: 0, insert: "之后"))
+        XCTAssertEqual(longPlan.written, initialLong + "之后")
+        // Speaker keeps talking and model tweaks last 2 chars "之后" -> "以后，后面也不会卡住"
+        let continued2 = "我们今天，测试一下新版客户端流式输出的效果看看为什么前面输出一小段文字以后，后面也不会卡住"
+        let contEdit2 = longPlan.update(continued2)
+        XCTAssertEqual(contEdit2, TextEdit(deleteCount: 2, insert: "以后，后面也不会卡住"))
+        // On stop, finish() repairs the deferred early comma + "客户端" so final screen text matches 100%!
+        let finalPolished = "我们今天，测试一下新版客户端流式输出的效果，看看为什么前面输出一小段文字以后，后面也不会卡住。"
+        let finishLongEdit = longPlan.finish(finalPolished)
+        XCTAssertEqual(finishLongEdit.applied(to: initialLong + "以后，后面也不会卡住"), finalPolished)
 
         // Multiline list pauses at first newline during speech so IM apps never receive Enter
         var listPlan = StreamingTextPlan()
