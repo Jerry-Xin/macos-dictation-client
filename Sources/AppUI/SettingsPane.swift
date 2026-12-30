@@ -153,6 +153,14 @@ import SwiftUI
         }
 
         HTSettingsGroup(l.text("语音模式快捷键（按 Esc 取消）", "Voice Mode Shortcuts (Press Esc to cancel)")) {
+            Text(l.text(
+                "录入规则：支持单按 Fn / 右 Option / 右 Command（或 Fn + 左 Shift），以及「修饰键（Fn / ⌃ / ⌥ / ⇧ / ⌘）+ 任意键」组合（如 ⌥ + Space、⌃ + Z、⌘ + ⇧ + K）。不支持无修饰键的单字母/空格（避免干扰正常打字），也不支持单独「⌘ + 单键」（保留系统 ⌘C / ⌘V 等快捷键）。",
+                "Rules: Solo Fn / Right Option / Right Command (or Fn + Left Shift), or any modifier (Fn / ⌃ / ⌥ / ⇧ / ⌘) + key chord (e.g. ⌥ + Space, ⌃ + Z, ⌘ + ⇧ + K). Unmodified single keys/Space and bare ⌘ + key chords are blocked so normal typing and system ⌘C/⌘V shortcuts stay intact."
+            ))
+            .font(.callout)
+            .foregroundStyle(HTTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
             ForEach(DictationMode.allCases) { mode in
                 HStack(alignment: .top) {
                     Text(mode.title(in: l)).font(.headline).padding(.top, 3)

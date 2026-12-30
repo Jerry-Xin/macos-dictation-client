@@ -32,7 +32,7 @@ public struct ShortcutCaptureButton: View {
 
     public var body: some View {
         let capturing = recorder.activeID == id
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .trailing, spacing: 4) {
             Button {
                 feedback = nil
                 if capturing {
@@ -43,7 +43,7 @@ public struct ShortcutCaptureButton: View {
                     }
                 }
             } label: {
-                Text(capturing ? language.text("按下快捷键…", "Press a shortcut…") : (value?.label ?? title))
+                Text(capturing ? language.text("按下修饰键组合…", "Press shortcut…") : (value?.label ?? title))
                     .font(.system(.callout, design: .monospaced))
             }
             .buttonStyle(.bordered)
@@ -57,6 +57,8 @@ public struct ShortcutCaptureButton: View {
                 Text(feedback)
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 320, alignment: .trailing)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -89,6 +91,8 @@ private final class ShortcutRecorder: ObservableObject {
     private var monitor: Any?
     private var functionGesture = FunctionShortcutGesture()
     private var pending: PendingKey?
+    private var sawModifierDuringChord = false
+    private var sawOrdinaryKeyDuringChord = false
     private var completionID: UUID?
     private var onCaptureChange: ((Bool) -> Void)?
     private var onCommit: ((ShortcutBinding) -> String?)?
@@ -139,6 +143,8 @@ private final class ShortcutRecorder: ObservableObject {
         self.monitor = nil
         functionGesture = FunctionShortcutGesture()
         pending = nil
+        sawModifierDuringChord = false
+        sawOrdinaryKeyDuringChord = false
         completionID = nil
         onCaptureChange = nil
         onCommit = nil
@@ -182,10 +188,27 @@ private final class ShortcutRecorder: ObservableObject {
         guard activeID != nil, completionID == nil else { return }
         switch type {
         case .flagsChanged:
+            let heldMods = FunctionShortcutGesture.modifiers(from: flags)
+            if heldMods != 0 {
+                sawModifierDuringChord = true
+            }
             if let modifierShortcut = functionGesture.flagsChanged(keyCode: key, flags: flags), pending == nil {
+                sawModifierDuringChord = false
+                sawOrdinaryKeyDuringChord = false
                 complete(.binding(modifierShortcut))
+            } else if heldMods == 0, pending == nil {
+                let hadUnsupportedSoloMod = sawModifierDuringChord && !sawOrdinaryKeyDuringChord
+                sawModifierDuringChord = false
+                sawOrdinaryKeyDuringChord = false
+                if hadUnsupportedSoloMod {
+                    complete(.invalid(language.text(
+                        "单修饰键仅支持 Fn / 右 Option / 右 Command；其他修饰键请按住后再按另一个键。",
+                        "Solo modifier shortcuts only support Fn, Right Option, or Right Command; hold other modifiers and press another key."
+                    )))
+                }
             }
         case .keyDown:
+            sawOrdinaryKeyDuringChord = true
             functionGesture.ordinaryKeyPressed(keyCode: key, flags: flags)
             if !repeated, pending == nil || key == UInt16(kVK_Escape) {
                 pending = PendingKey(
