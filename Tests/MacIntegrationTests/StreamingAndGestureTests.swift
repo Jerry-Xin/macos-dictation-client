@@ -425,6 +425,14 @@ final class StreamingAndGestureTests: XCTestCase {
         XCTAssertEqual(pasteboard.currentPayload, .text("fresh-user-copy"))
         watcher.pollOnce()
         XCTAssertEqual(observed.last, .text("fresh-user-copy"))
+        let countBeforeDup = observed.count
+
+        // 6. Repeated changeCount bumps with identical payload (e.g. RustDesk / clipboard manager) must NOT re-upload!
+        pasteboard.simulateUserCopy(.text("fresh-user-copy"))
+        watcher.pollOnce()
+        pasteboard.simulateUserCopy(.text("fresh-user-copy"))
+        watcher.pollOnce()
+        XCTAssertEqual(observed.count, countBeforeDup, "Consecutive identical payloads must be deduplicated")
     }
 
     @MainActor

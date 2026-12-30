@@ -81,19 +81,87 @@ public final class SystemMacPasteboardAdapter: MacPasteboardAccessing {
             return .text(text)
         }
         guard allowImages else { return nil }
-        if let png = pasteboard.data(forType: .png), !png.isEmpty, png.count <= Self.maxImageBytes {
-            return .image(mime: "image/png", data: png)
+        if let png = pasteboard.data(forType: .png), !png.isEmpty {
+            if let payload = Self.normalizedPNGPayload(from: png) {
+                return payload
+            }
         }
-        if let tiff = pasteboard.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]),
-           !png.isEmpty,
-           png.count <= Self.maxImageBytes {
-            return .image(mime: "image/png", data: png)
+        if let tiff = pasteboard.data(forType: .tiff), !tiff.isEmpty {
+            if let payload = Self.normalizedPNGPayload(from: tiff) {
+                return payload
+            }
         }
         let jpegType = NSPasteboard.PasteboardType("public.jpeg")
-        if let jpg = pasteboard.data(forType: jpegType), !jpg.isEmpty, jpg.count <= Self.maxImageBytes {
-            return .image(mime: "image/jpeg", data: jpg)
+        if let jpg = pasteboard.data(forType: jpegType), !jpg.isEmpty {
+            if let payload = Self.normalizedPNGPayload(from: jpg) {
+                return payload
+            }
+        }
+        // Fallback for chat apps (WeCom / WeChat) that place an image file URL without plain text or inline TIFF.
+        if let fileURLString = items.first?.string(forType: .fileURL),
+           let url = URL(string: fileURLString),
+           url.isFileURL,
+           Self.imageFileExtensions.contains(url.pathExtension.lowercased()),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+           fileSize > 0, fileSize <= 25 * 1024 * 1024,
+           let raw = try? Data(contentsOf: url),
+           let payload = Self.normalizedPNGPayload(from: raw) {
+            return payload
+        }
+        return nil
+    }
+
+    private static let imageFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "heic",
+    ]
+    private static let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+    /// Normalizes PNG / TIFF / JPEG image bytes into standard `image/png` (`<= 10 MB`),
+    /// progressively downscaling ultra-high-resolution photos so Windows `CF_DIB` always decodes them.
+    public static func normalizedPNGPayload(from rawData: Data) -> LocalClipboardRead? {
+        guard !rawData.isEmpty else { return nil }
+        if rawData.starts(with: pngMagic), rawData.count <= maxImageBytes {
+            return .image(mime: "image/png", data: rawData)
+        }
+        guard let rep = NSBitmapImageRep(data: rawData) else { return nil }
+        if let png = rep.representation(using: .png, properties: [:]),
+           !png.isEmpty,
+           png.count <= maxImageBytes {
+            return .image(mime: "image/png", data: png)
+        }
+        let srcW = rep.pixelsWide
+        let srcH = rep.pixelsHigh
+        guard srcW > 0, srcH > 0, let cgImage = rep.cgImage else { return nil }
+        for maxEdge in [2400, 1600, 1200, 800] {
+            let longest = max(srcW, srcH)
+            let scale = min(1.0, Double(maxEdge) / Double(longest))
+            let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+            let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+            guard let scaled = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: dstW,
+                pixelsHigh: dstH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .calibratedRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { continue }
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: scaled) {
+                NSGraphicsContext.current = ctx
+                ctx.cgContext.interpolationQuality = .high
+                ctx.cgContext.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            if let png = scaled.representation(using: .png, properties: [:]),
+               !png.isEmpty,
+               png.count <= maxImageBytes {
+                return .image(mime: "image/png", data: png)
+            }
         }
         return nil
     }
@@ -134,7 +202,7 @@ public final class MacClipboardWatcher {
 
     private var timer: Timer?
     private var lastObservedCount: Int
-    private var lastRemoteDigest: Data?
+    private var lastSeenDigest: Data?
 
     public init(
         pasteboard: any MacPasteboardAccessing = SystemMacPasteboardAdapter(),
@@ -150,6 +218,9 @@ public final class MacClipboardWatcher {
     public func start() {
         guard timer == nil else { return }
         lastObservedCount = pasteboard.changeCount
+        if let initial = pasteboard.readEligiblePayload(allowImages: allowImages) {
+            lastSeenDigest = Self.digest(of: initial)
+        }
         let t = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollOnce() }
         }
@@ -180,9 +251,10 @@ public final class MacClipboardWatcher {
             return
         }
         let digest = Self.digest(of: payload)
-        if digest == lastRemoteDigest {
+        if digest == lastSeenDigest {
             return
         }
+        lastSeenDigest = digest
         onLocalCopy?(payload)
     }
 
@@ -202,7 +274,7 @@ public final class MacClipboardWatcher {
             return false
         }
         lastObservedCount = writtenCount
-        lastRemoteDigest = Self.digest(of: payload)
+        lastSeenDigest = Self.digest(of: payload)
         return true
     }
 
