@@ -343,6 +343,12 @@ struct HomeAction {
                         .background(HTTheme.mint, in: RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
+                } else if let shortcutIssue = model.shortcutBlockingIssue {
+                    ShortcutBlockingIssueBanner(
+                        model: model,
+                        issue: shortcutIssue,
+                        showGoToShortcutsButton: true
+                    )
                 }
                 VStack(spacing: 0) {
                     ForEach(HomeAction.rows(in: l), id: \.mode) { row in

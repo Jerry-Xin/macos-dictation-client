@@ -551,6 +551,183 @@ final class StreamingAndGestureTests: XCTestCase {
         XCTAssertEqual(virtualEditor, polished, "Short suffix polish must keep every character via CGEvent Backspace + Unicode typing")
         XCTAssertGreaterThan(postedEvents.count, 0)
     }
+
+    func testMacShortcutHealthEvaluatorDetectsTranslocationTapFailureAndStuckSecureInputWithoutFalseAlarms() {
+        var evaluator = MacShortcutHealthEvaluator()
+
+        // 1. App Translocation & mounted .dmg paths take top priority
+        let translocated = "/private/var/folders/4k/abc/T/AppTranslocation/1234-5678/d/HeyType.app"
+        XCTAssertEqual(
+            evaluator.evaluate(
+                bundlePath: translocated,
+                accessibilityTrusted: true,
+                eventTapHealthy: true,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: false,
+                isOwnAppFrontmost: false,
+                isWorkspaceVisible: true,
+                now: 10
+            ),
+            .translocatedOrDiskImage(bundlePath: translocated)
+        )
+        XCTAssertEqual(
+            evaluator.evaluate(
+                bundlePath: "/Volumes/HeyType/HeyType.app",
+                accessibilityTrusted: false,
+                eventTapHealthy: false,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: false,
+                isOwnAppFrontmost: false,
+                isWorkspaceVisible: true,
+                now: 11
+            ),
+            .translocatedOrDiskImage(bundlePath: "/Volumes/HeyType/HeyType.app")
+        )
+
+        // 2. Accessibility not yet granted -> nil (standard onboarding handles it);
+        // Accessibility trusted yet CGEventTap failed -> flags eventTapCreationFailed with Input Monitoring bit
+        XCTAssertNil(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: false,
+                eventTapHealthy: false,
+                inputMonitoringAllowed: false,
+                secureInputEnabled: false,
+                isOwnAppFrontmost: true,
+                isWorkspaceVisible: true,
+                now: 12
+            )
+        )
+        XCTAssertEqual(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: true,
+                eventTapHealthy: false,
+                inputMonitoringAllowed: false,
+                secureInputEnabled: false,
+                isOwnAppFrontmost: false,
+                isWorkspaceVisible: true,
+                now: 13
+            ),
+            .eventTapCreationFailed(inputMonitoringAllowed: false)
+        )
+
+        // 3. Secure Event Input: brief password entry in another app (< 8s while HeyType is in background) -> no false alarm!
+        XCTAssertNil(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: true,
+                eventTapHealthy: true,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: true,
+                isOwnAppFrontmost: false,
+                isWorkspaceVisible: true,
+                now: 100,
+                resolveSecureInputOwner: { (99999, "Safari") }
+            )
+        )
+        // Stuck >= 8s while HeyType window is visible -> flags culprit app & PID!
+        XCTAssertEqual(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: true,
+                eventTapHealthy: true,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: true,
+                isOwnAppFrontmost: false,
+                isWorkspaceVisible: true,
+                now: 109,
+                resolveSecureInputOwner: { (99999, "iTerm2") }
+            ),
+            .secureInputLocked(ownerPID: 99999, ownerAppName: "iTerm2")
+        )
+        // Clears immediately when Secure Input is released
+        XCTAssertNil(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: true,
+                eventTapHealthy: true,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: false,
+                isOwnAppFrontmost: true,
+                isWorkspaceVisible: true,
+                now: 110
+            )
+        )
+        // Immediate alert when HeyType itself is frontmost while another app holds Secure Input,
+        // EXCEPT when our own PID holds Secure Input (e.g. focusing an API key field inside HeyType).
+        XCTAssertEqual(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: true,
+                eventTapHealthy: true,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: true,
+                isOwnAppFrontmost: true,
+                isWorkspaceVisible: true,
+                now: 120,
+                resolveSecureInputOwner: { (77777, "1Password") }
+            ),
+            .secureInputLocked(ownerPID: 77777, ownerAppName: "1Password")
+        )
+        XCTAssertNil(
+            evaluator.evaluate(
+                bundlePath: "/Applications/HeyType.app",
+                accessibilityTrusted: true,
+                eventTapHealthy: true,
+                inputMonitoringAllowed: true,
+                secureInputEnabled: true,
+                isOwnAppFrontmost: true,
+                isWorkspaceVisible: true,
+                now: 121,
+                resolveSecureInputOwner: { (getpid(), "HeyType") }
+            )
+        )
+    }
+
+    func testMacShortcutSignalProbeDistinguishesRealFnFromExternalFirmwareOnlyFn() {
+        XCTAssertEqual(
+            MacShortcutHealthEvaluator.classifyProbeEvent(
+                type: .flagsChanged,
+                keyCode: UInt16(kVK_Function),
+                flags: .maskSecondaryFn
+            ),
+            .receivedFunctionSignal(summary: "Fn")
+        )
+        XCTAssertEqual(
+            MacShortcutHealthEvaluator.classifyProbeEvent(
+                type: .keyDown,
+                keyCode: UInt16(kVK_Space),
+                flags: .maskSecondaryFn
+            ),
+            .receivedFunctionSignal(summary: "Fn + Space")
+        )
+        // External keyboard whose Fn is handled in keyboard firmware: user holds Fn + Space, macOS receives bare Space!
+        XCTAssertEqual(
+            MacShortcutHealthEvaluator.classifyProbeEvent(
+                type: .keyDown,
+                keyCode: UInt16(kVK_Space),
+                flags: []
+            ),
+            .receivedBareKeyWithoutFunction(keyLabel: "Space")
+        )
+        XCTAssertEqual(
+            MacShortcutHealthEvaluator.classifyProbeEvent(
+                type: .flagsChanged,
+                keyCode: UInt16(kVK_RightOption),
+                flags: .maskAlternate
+            ),
+            .receivedNonFunctionShortcut(summary: "Right Option")
+        )
+        XCTAssertEqual(
+            MacShortcutHealthEvaluator.classifyProbeEvent(
+                type: .keyDown,
+                keyCode: UInt16(kVK_ANSI_V),
+                flags: .maskAlternate
+            ),
+            .receivedNonFunctionShortcut(summary: "⌥V")
+        )
+    }
 }
 
 // MARK: - Test Doubles

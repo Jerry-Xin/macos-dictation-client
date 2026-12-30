@@ -2,6 +2,7 @@ import Combine
 import DictationContracts
 import Foundation
 import HeyTypeCloud
+import MacIntegration
 import SwiftUI
 
 @MainActor public final class PreferencesModel: ObservableObject {
@@ -33,6 +34,11 @@ import SwiftUI
     @Published public var accessibilityPermission: PermissionStep = .request
     public var microphoneAllowed: Bool { microphonePermission == .allowed }
     public var accessibilityAllowed: Bool { accessibilityPermission == .allowed }
+    @Published public var shortcutBlockingIssue: MacShortcutBlockingIssue?
+    @Published public var shortcutTapHealthy = false
+    @Published public var shortcutSignalProbeActive = false
+    @Published public var shortcutSignalProbeMessage: String?
+    @Published public var shortcutSignalProbeIsWarning = false
     @Published public var writebackTestMessage: String?
     @Published public var writebackTestRunning = false
     @Published public var configuredProviders = Set<ProviderID>()
@@ -96,6 +102,13 @@ import SwiftUI
     public var onOpenCommandBar: () -> Void = {}
     public var onRequestMicrophone: () -> Void = {}
     public var onRequestAccessibility: () -> Void = {}
+    public var onOpenAccessibilitySettings: () -> Void = {}
+    public var onOpenInputMonitoringSettings: () -> Void = {}
+    public var onOpenApplicationsFolder: () -> Void = {}
+    public var onActivateProcess: (Int32) -> Void = { _ in }
+    public var onRetryShortcutMonitor: () -> Void = {}
+    public var onToggleShortcutSignalProbe: () -> Void = {}
+    public var onStopShortcutSignalProbe: () -> Void = {}
     public var onTestWriteback: () -> Void = {}
     public var onSettingsChange: (DictationSettings) -> Void = { _ in }
 

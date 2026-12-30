@@ -229,6 +229,14 @@ public final class MacHotkeyMonitor {
             }
         }
     }
+    /// Optional 5-second diagnostic signal probe callback used by Settings -> Shortcuts to verify whether
+    /// physical keys (especially external-keyboard `Fn`) actually reach HeyType's event tap.
+    public var diagnosticProbeReceiver: ((CGEventType, UInt16, CGEventFlags) -> Bool)? {
+        didSet {
+            cancelPendingHold(downgradeToLock: false)
+            functionGesture = FunctionShortcutGesture()
+        }
+    }
     public var bindings: [DictationMode: [ShortcutBinding]] = [:] {
         didSet {
             if oldValue != bindings {
@@ -292,9 +300,38 @@ public final class MacHotkeyMonitor {
 
     public static var isTrusted: Bool { AXIsProcessTrusted() }
 
+    public static var isInputMonitoringAllowed: Bool { CGPreflightListenEventAccess() }
+
+    @discardableResult
+    public static func requestInputMonitoring() -> Bool { CGRequestListenEventAccess() }
+
     public static func requestTrust() {
         let option = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
+    }
+
+    /// Reports whether the active `CGEventTap` Mach port is still valid and enabled in WindowServer.
+    public var isEventTapHealthy: Bool {
+        guard let tap else { return false }
+        return CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap)
+    }
+
+    /// Re-enables a disabled event tap if its Mach port is still valid; returns `false` if the tap must be recreated.
+    @discardableResult
+    public func ensureHealthyIfStarted() -> Bool {
+        guard let tap else { return false }
+        guard CFMachPortIsValid(tap) else {
+            if let runLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, CFRunLoopMode.commonModes)
+            }
+            self.tap = nil
+            self.runLoopSource = nil
+            return false
+        }
+        if !CGEvent.tapIsEnabled(tap: tap), Self.isTrusted {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        return CGEvent.tapIsEnabled(tap: tap)
     }
 
     @discardableResult
@@ -646,6 +683,12 @@ public final class MacHotkeyMonitor {
         guard let key = UInt16(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return pass }
         if IsSecureEventInputEnabled() {
             resetEventState()
+            return pass
+        }
+        if !isCapturingShortcut, let probe = diagnosticProbeReceiver {
+            if probe(type, key, event.flags) {
+                return nil
+            }
             return pass
         }
         if isCapturingShortcut, let receive = MacShortcutCaptureRouting.receive {

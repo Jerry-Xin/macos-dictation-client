@@ -130,6 +130,8 @@ import SwiftUI
     }
 
     @ViewBuilder private var shortcuts: some View {
+        ShortcutHealthAndProbeCard(model: model)
+
         if FeishuConflictDetector.usesPlainFn(model.settings.shortcuts) {
             fnCompatibilityBanner
         }

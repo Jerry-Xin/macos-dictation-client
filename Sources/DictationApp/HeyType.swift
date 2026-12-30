@@ -2,6 +2,7 @@ import AppKit
 import AppleProvider
 import AppUI
 import AudioCapture
+import Carbon
 import Combine
 import DictationContracts
 import GoogleProvider
@@ -145,6 +146,8 @@ import ZipformerProvider
     private var dismissLearnedTermTask: Task<Void, Never>?
     private var hotkeyStarted = false
     private var hotkeyStartFailureReported = false
+    private var shortcutHealthEvaluator = MacShortcutHealthEvaluator()
+    private var shortcutProbeTask: Task<Void, Never>?
     private var microphonePromptActive = false
     private var accessibilityRequested = false
     private var statusItem: NSStatusItem?
@@ -299,10 +302,33 @@ import ZipformerProvider
             )
         }
         preferences.onRequestAccessibility = { [weak self] in self?.requestAccessibility() }
+        preferences.onOpenAccessibilitySettings = { [weak self] in self?.openSystemSettings("Privacy_Accessibility") }
+        preferences.onOpenInputMonitoringSettings = { [weak self] in
+            _ = MacHotkeyMonitor.requestInputMonitoring()
+            self?.openSystemSettings("Privacy_ListenEvent")
+        }
+        preferences.onOpenApplicationsFolder = {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications", isDirectory: true))
+        }
+        preferences.onActivateProcess = { pid in
+            _ = NSRunningApplication(processIdentifier: pid)?.activate()
+        }
+        preferences.onRetryShortcutMonitor = { [weak self] in
+            guard let self else { return }
+            self.hotkey.stop()
+            self.hotkeyStarted = false
+            self.hotkeyStartFailureReported = false
+            self.refreshPermissions()
+        }
+        preferences.onToggleShortcutSignalProbe = { [weak self] in self?.toggleShortcutSignalProbe() }
+        preferences.onStopShortcutSignalProbe = { [weak self] in self?.stopShortcutSignalProbe(clearMessage: false) }
         preferences.onTestWriteback = { [weak self] in self?.testWriteback() }
         preferences.onTestConnection = { [weak self] provider in self?.testBYOKConnection(provider) }
         preferences.onOpenCommandBar = { [weak self] in self?.commandBar.toggle() }
-        preferences.onCaptureShortcut = { [weak self] in self?.hotkey.isCapturingShortcut = $0 }
+        preferences.onCaptureShortcut = { [weak self] capturing in
+            if capturing { self?.stopShortcutSignalProbe(clearMessage: true) }
+            self?.hotkey.isCapturingShortcut = capturing
+        }
         preferences.onSetLoginEnabled = { [weak self] in self?.setLoginEnabled($0) }
         learning.onAdded = { [weak self] in self?.showLearnedTerm($0, ids: $1) }
         preferences.onStartMode = { [weak self] in self?.performToggle(mode: $0) }
@@ -514,6 +540,11 @@ import ZipformerProvider
             if !accessibilityAllowed { textTarget.stopObservingCorrection() }
         }
         if settingsWindow?.isVisible == true { refreshWindowServices() }
+        if accessibilityAllowed, hotkeyStarted, !hotkey.ensureHealthyIfStarted() {
+            logger.notice("global shortcut monitor Mach port invalidated; recreating event tap")
+            hotkey.stop()
+            hotkeyStarted = false
+        }
         if accessibilityAllowed, !hotkeyStarted {
             hotkeyStarted = hotkey.start(
                 onToggle: { [weak self] mode in self?.performToggle(mode: mode) },
@@ -532,12 +563,100 @@ import ZipformerProvider
                 logger.notice("global shortcut monitor started")
                 hotkeyStartFailureReported = false
             } else if !hotkeyStartFailureReported {
-                logger.error("global shortcut monitor failed to start")
+                logger.error("global shortcut monitor failed to start (inputMonitoring=\(MacHotkeyMonitor.isInputMonitoringAllowed, privacy: .public))")
                 hotkeyStartFailureReported = true
             }
         } else if !accessibilityAllowed, hotkeyStarted {
+            stopShortcutSignalProbe(clearMessage: true)
             hotkey.stop()
             hotkeyStarted = false
+        }
+
+        let tapHealthy = accessibilityAllowed && hotkeyStarted && hotkey.isEventTapHealthy
+        if preferences.shortcutTapHealthy != tapHealthy {
+            preferences.shortcutTapHealthy = tapHealthy
+        }
+        let issue = shortcutHealthEvaluator.evaluate(
+            bundlePath: Bundle.main.bundleURL.path,
+            accessibilityTrusted: accessibilityAllowed,
+            eventTapHealthy: tapHealthy,
+            inputMonitoringAllowed: MacHotkeyMonitor.isInputMonitoringAllowed,
+            secureInputEnabled: IsSecureEventInputEnabled(),
+            isOwnAppFrontmost: NSApp.isActive,
+            isWorkspaceVisible: settingsWindow?.isVisible == true,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        if preferences.shortcutBlockingIssue != issue {
+            if let issue {
+                logger.notice("shortcut health blocking issue detected: \(String(describing: issue), privacy: .public)")
+            }
+            preferences.shortcutBlockingIssue = issue
+        }
+    }
+
+    private func toggleShortcutSignalProbe() {
+        if preferences.shortcutSignalProbeActive {
+            stopShortcutSignalProbe(clearMessage: true)
+            return
+        }
+        stopShortcutSignalProbe(clearMessage: true)
+        preferences.shortcutSignalProbeActive = true
+        hotkey.diagnosticProbeReceiver = { [weak self] type, keyCode, flags in
+            guard let self else { return false }
+            if type == .keyDown, keyCode == UInt16(kVK_Escape) {
+                self.stopShortcutSignalProbe(clearMessage: true)
+                return true
+            }
+            if let obs = MacShortcutHealthEvaluator.classifyProbeEvent(type: type, keyCode: keyCode, flags: flags) {
+                let l = self.preferences.settings.interfaceLanguage
+                switch obs {
+                case .receivedFunctionSignal(let summary):
+                    self.preferences.shortcutSignalProbeIsWarning = false
+                    self.preferences.shortcutSignalProbeMessage = l.text(
+                        "✅ 已成功收到系统 Fn 按键信号（\(summary)）！键盘硬件与全局热键监听均正常。",
+                        "✅ Received system Fn signal (\(summary))! Both your keyboard and the global shortcut listener are working properly."
+                    )
+                case .receivedBareKeyWithoutFunction(let keyLabel):
+                    self.preferences.shortcutSignalProbeIsWarning = true
+                    self.preferences.shortcutSignalProbeMessage = l.text(
+                        "⚠️ 仅收到普通键「\(keyLabel)」，未收到任何 Fn 信号！若你刚才按住了外接键盘的 Fn 键，说明该键盘的 Fn 仅在键盘硬件内部生效、不会发给 macOS。请点击下方「一键改为右 Option（推荐）」或改绑 Option / Ctrl 组合键。",
+                        "⚠️ Received bare '\(keyLabel)' without any Fn flag! If you were holding Fn on an external keyboard, its Fn key operates inside keyboard firmware only and is never sent to macOS. Click 'Switch to Right Option' below or use an Option/Ctrl chord."
+                    )
+                case .receivedNonFunctionShortcut(let summary):
+                    self.preferences.shortcutSignalProbeIsWarning = false
+                    self.preferences.shortcutSignalProbeMessage = l.text(
+                        "✅ 已成功收到按键信号「\(summary)」，全局热键监听工作正常。",
+                        "✅ Received shortcut signal '\(summary)' — global shortcut listener is working properly."
+                    )
+                }
+                self.stopShortcutSignalProbe(clearMessage: false)
+                return true
+            }
+            return type == .keyDown || type == .keyUp
+        }
+        shortcutProbeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.preferences.shortcutSignalProbeActive else { return }
+            let l = self.preferences.settings.interfaceLanguage
+            self.preferences.shortcutSignalProbeIsWarning = true
+            self.preferences.shortcutSignalProbeMessage = l.text(
+                "⚠️ 5 秒内未收到任何按键信号：1) 若使用外接机械键盘，其 Fn 键通常只切键盘硬件层、不会发给 macOS，建议点击下方「一键改为右 Option（推荐）」；2) 若使用 Mac 自带键盘，请检查「系统设置 → 键盘 → 键盘快捷键 → 修饰键」中 🌐(Fn) 键是否被设为“无操作”，或被 Karabiner 等改键软件拦截。",
+                "⚠️ No key signal received in 5 seconds: 1) External mechanical keyboards usually handle Fn inside firmware without sending it to macOS — click 'Switch to Right Option' below; 2) On a built-in Mac keyboard, check System Settings → Keyboard → Modifier Keys to ensure Globe/Fn isn't set to 'No Action' or intercepted by Karabiner."
+            )
+            self.stopShortcutSignalProbe(clearMessage: false)
+        }
+    }
+
+    private func stopShortcutSignalProbe(clearMessage: Bool) {
+        shortcutProbeTask?.cancel()
+        shortcutProbeTask = nil
+        hotkey.diagnosticProbeReceiver = nil
+        if preferences.shortcutSignalProbeActive {
+            preferences.shortcutSignalProbeActive = false
+        }
+        if clearMessage {
+            preferences.shortcutSignalProbeMessage = nil
+            preferences.shortcutSignalProbeIsWarning = false
         }
     }
 
